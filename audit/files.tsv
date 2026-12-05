@@ -1,0 +1,24 @@
+path	baseline_bytes	final_bytes	kind
+.env.example	4664	4664	operator config template
+.visualizations/tiktok-to-telegram.html	15950	15950	architecture diagram
+CONTRIBUTING.md	3704	1361	public guide or historical report
+LICENSE.md	1569	1569	legal text
+README.md	23584	4038	public guide or historical report
+THIRD_PARTY_NOTICES.md	3118	3118	legal text
+docs/device-catalog.md	20093	4842	public guide or historical report
+docs/dokploy.md	12882	5613	public guide or historical report
+docs/fixtures/operation-partial.ndjson	0	1443	structured protocol fixture
+docs/fixtures/operation-rejected.ndjson	0	372	structured protocol fixture
+docs/fixtures/operation-success.ndjson	660	660	structured protocol fixture
+docs/fixtures/operation-timeout.ndjson	406	406	structured protocol fixture
+docs/fixtures/operation-unknown.ndjson	438	438	structured protocol fixture
+docs/instagram-account-imports.md	23230	7966	public guide or historical report
+docs/instagram-app.md	31870	5659	public guide or historical report
+docs/migration.md	4303	1485	public guide or historical report
+docs/reviews/tiktok-download-reliability-2026-11-05.md	9561	690	public guide or historical report
+docs/tiktok-app.md	5316	0	public guide or historical report
+docs/tiktok-operation.md	8682	3529	public guide or historical report
+internal/media/testdata/static.webp.LICENSE	1545	1545	legal text
+openapi.json	100365	100365	public machine-readable spec with rendered prose
+audit/protocol.md	0	3122	new audit evidence
+audit/report.md	0	7773	new audit evidence
