@@ -40,6 +40,6 @@ The [consumer regressions](consumer_regressions.py) exercise five recurring miss
 
 ## Verification and replay
 
-`make check` passed with disposable PostgreSQL 18.7, including the full race-enabled suite and production build. The Swarm tests and staticcheck passed. The existing govulncheck gate failed on GO-2026-6865 in the baseline indirect dependency github.com/klauspost/compress v1.20.1. The dependency graph was unchanged.
+`make check` passed with disposable PostgreSQL 18.7, including the full race-enabled suite and production build. The Swarm tests and staticcheck passed. The baseline govulncheck run flagged GO-2026-6865 in github.com/klauspost/compress v1.20.1. The shipping branch updates that indirect dependency to v1.20.2.
 
 From the root, run `python3 -B audit/replay.py --stress` on Linux with Go to rebuild every submitted artifact and compare individual probe outcomes. Binary hash reproduction used Go 1.27.4 on linux/amd64. To conduct a new trial, `python3 audit/prepare.py /path/to/new-private-directory` creates nine opaque handles in launch order. Use the registered task, one fresh session per handle, and the worker interface. Keep the key outside the judge packet until ratings are locked.
