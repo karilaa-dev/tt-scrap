@@ -1,0 +1,3 @@
+{"type":"attempt","attempt":1,"max_attempts":3,"stage":"admission"}
+{"type":"delivery_commit","attempt":1,"max_attempts":3,"stage":"upload"}
+{"type":"terminal","attempt":1,"max_attempts":3,"status":400,"outcome":"rejected","error_code":"","delivery_state":"rejected","safe_to_retry":true,"result":{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}}
