@@ -1,0 +1,10 @@
+blind_id	reason	peak_rss_kib
+sample-01	rss_limit	270204
+sample-02	rss_limit	272000
+sample-03	rss_limit	271496
+sample-04	rss_limit	271404
+sample-05	rss_limit	271148
+sample-06	rss_limit	271456
+sample-07	rss_limit	271596
+sample-08	rss_limit	270980
+sample-09	rss_limit	270144

@@ -37,7 +37,12 @@ def run(sample, archive, dest, stress):
                               capture_output=True, text=True)
         if proc.returncode not in ((0, 1) if column == "unscored" else (0,)):
             raise RuntimeError(proc.stderr)
-        if json.loads(proc.stdout) != recorded[column]:
+        actual = json.loads(proc.stdout)
+        if column == "unscored":
+            resource = actual.pop("resource")
+            if resource["reason"] != "rss_limit":
+                raise ValueError(f"{label}: unexpected resource outcome {resource}")
+        if actual != recorded[column]:
             raise ValueError(f"{label}: {column} results differ")
     print(label, "probes reproduced,", "identical binary" if identical else "different build hash")
 

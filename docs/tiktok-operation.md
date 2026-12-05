@@ -14,9 +14,20 @@ Serialize calls and carry the last server attempt unchanged across stages. The s
 
 ## Read the outcome
 
-Configure reverse proxies to stream promptly. Read one complete JSON line per event until `terminal`. The stream's HTTP status is 200. Use `terminal.status`, `result`, `outcome` and `error_code` for the operation result. Invalid operation headers and authentication failures return ordinary JSON before streaming begins.
+Configure reverse proxies to stream promptly. Read one complete JSON line per event until `terminal`. The stream's HTTP status is 200. A complete stream ends with exactly one `terminal` event. Its `status` and `result` carry the ordinary HTTP status and JSON body (or null). Its `outcome` is `succeeded`, `failed`, `canceled`, `rejected` or `partial`. Use the stable `error_code` for diagnostics. Invalid operation headers and authentication failures return ordinary JSON before streaming begins.
 
 The wire fixtures illustrate [success](fixtures/operation-success.ndjson), [timeout before commit](fixtures/operation-timeout.ndjson), [uncertain delivery](fixtures/operation-unknown.ndjson), [rejection](fixtures/operation-rejected.ndjson) and [partial album delivery](fixtures/operation-partial.ndjson). A `delivery_commit` event means the send may become irreversible. Multiple album batches may produce multiple commits.
+
+The terminal boolean `safe_to_retry` describes duplicate safety. Success always sets it to false.
+
+| `delivery_state` | Meaning | `safe_to_retry` on failure |
+| --- | --- | --- |
+| `not_started` | No send invoked | true |
+| `uncommitted` | Upload started with its final byte still withheld | true |
+| `unknown` | Commit permitted, acknowledgement uncertain | false |
+| `confirmed` | Telegram acknowledged delivery | false |
+| `rejected` | Telegram explicitly rejected the request with a 4xx error code and a non-5xx HTTP status before any batch succeeded | true |
+| `partial` | An earlier album batch succeeded | false |
 
 For ordinary JSON, omit the NDJSON Accept header. Read the final cursor from `X-TT-Operation-Attempt`, the delivery state from `X-TT-Delivery-State`, and duplicate safety from `X-TT-Safe-To-Retry`.
 
