@@ -1,0 +1,10 @@
+blind_id	markdown_opened	markdown_bytes_served	openapi_opened	total_input_tokens	cached_input_tokens	output_tokens
+sample-01	docs/tiktok-operation.md	8682	True	338954	289280	2885
+sample-02		0	True	374078	335232	3037
+sample-03		0	True	417819	371840	3239
+sample-04	docs/tiktok-operation.md	8682	True	333180	302976	2509
+sample-05	docs/tiktok-operation.md	8682	True	363968	339328	2759
+sample-06	docs/tiktok-operation.md	8682	False	341563	315520	2947
+sample-07		0	True	357156	333312	2635
+sample-08	docs/tiktok-operation.md	8682	False	320342	296320	2687
+sample-09	docs/tiktok-operation.md	8682	True	294272	270848	2365

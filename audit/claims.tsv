@@ -1,0 +1,356 @@
+path	baseline_lines	claim	class	evidence	disposition
+CONTRIBUTING.md	3	Go version and native build dependencies	enforceable	go.mod; Dockerfile; .github/workflows/ci.yml	CI builds; keep dependency pointer for installation
+CONTRIBUTING.md	5-13	Format and verify changes before submission	enforceable	Makefile check and lint; CI test job	keep local entry points
+CONTRIBUTING.md	15	Formatting, module checks, vet, race, lint tools, build and run steps	restatement	Makefile	check targets replace enumeration
+CONTRIBUTING.md	15	Explicit editing of embedded API contract	restatement	openapi.go; internal/httpapi/api_test.go TestAPIServesOpenAPIWithIdentityPreparation	remove observation about formatter
+CONTRIBUTING.md	17,31	Isolated test schemas, optional DB and URL precedence	restatement	internal/identity/pool_test.go testDatabase; internal/instagramapp/store_test.go testStore	remove DB lookup narrative
+CONTRIBUTING.md	17-31	Choose disposable DB, wait for readiness and provide schema permissions	judgment	CI PostgreSQL service; local Docker setup	keep contributor reproduction
+CONTRIBUTING.md	33	Local fixtures and opt-in live execution	restatement	internal/platform/app_live_test.go; internal/platform/instagram_live_test.go	remove stale single-switch description
+CONTRIBUTING.md	35-48	Directory responsibilities and embedded API contract	restatement	go list ./...; openapi.go	remove path index
+CONTRIBUTING.md	50-56	Benchmark commands, DB setup, concurrency, fixture pipeline and exclusions	restatement	Makefile bench; internal/identity/*benchmark_test.go	keep entry point; remove implementation recital
+CONTRIBUTING.md	56	Repeated comparable measurements; distinguish fixture timing from upstream capacity	judgment	internal/identity/delivery_benchmark_test.go	keep interpretation for contributors
+CONTRIBUTING.md	58-62	Throttled delivery fixture throughput, size and invocation	restatement	internal/httpapi/throughput_benchmark_test.go	keep separate invocation outside make bench
+CONTRIBUTING.md	64	Store benchmark output outside checkout	judgment	optional local output path	remove incidental preference
+LICENSE.md	1-13	Project license and conditional share/adapt grants	human-only	original license declaration	preserve legal text
+LICENSE.md	15-21	Attribution, noncommercial use and restrictions on adding restrictions	human-only	original license terms	preserve legal text
+LICENSE.md	23-32	Exceptions, limitations, warranty, other rights and license link	human-only	original license notices	preserve legal text
+LICENSE.md	34	tt-bot attribution	human-only	original attribution	preserve
+README.md	3	Service purpose and supported platforms	human-only	cmd/tt-scrap/main.go	keep one-line orientation
+README.md	3	Existing contracts continue and identity preparation is in OpenAPI	restatement	openapi.json; internal/httpapi/preparation_test.go	remove historical summary
+README.md	5	Single Go process with native protocol handling, libheif decoding, audio in app videos and MP4 validation	restatement	Dockerfile; internal/tiktokapp; internal/media/heif_cgo.go; internal/platform/mp4.go	remove implementation summary
+README.md	9-18	Install toolchain, HEIC/AVIF codec packages, configure environment, build and run	human-only	go.mod; Dockerfile; Makefile	keep runnable quickstart; refer to go.mod for version
+README.md	20	API key minimum, TikTok database, Instagram seed files, legacy/fallback key and environment precedence	restatement	internal/core/config.go; internal/core/instagram_config_test.go; internal/core/config_test.go	keep startup inputs; correct optional seed-file wording
+README.md	22	Proxy bootstrap, saved addresses, direct host, direct CDN mode, optional account	restatement	.env.example; internal/identity/proxy.go; internal/identity/media_batch_test.go	remove details; retain fresh database setup
+README.md	26	Documentation and health are public; every versioned operation requires bearer credentials	enforceable	internal/httpapi/api_test.go TestHTTPContract; internal/httpapi/routes_readme_test.go	check registered versioned operations against embedded spec and missing/wrong credentials; keep client header
+README.md	28-37	Route, HTTP method and purpose for resolution, extraction, music, delivery, preparation, assets	restatement	openapi.json; internal/httpapi/routes_readme_test.go	delete incomplete route table
+README.md	39	Download length, MIME, digest, ETag, attachment headers, structured errors and exact numeric IDs	enforceable	internal/httpapi/api_test.go; internal/platform/download_hash_test.go	use existing checks
+README.md	39	Preflight albums, split batches with no singleton tail, 207 partial outcome, no automatic repeat after ambiguous send	enforceable	internal/httpapi/telegram_test.go; internal/httpapi/stream_test.go	remove algorithm; retain consequence for callers
+README.md	43,45	Import formats, credential combinations, CSV TOTP field, updates preserve prior credentials	restatement	docs/instagram-account-imports.md; internal/httpapi/instagram_accounts_test.go	remove duplicate; retain guide link
+README.md	45	Proxy selection, preferred cookies, private recovery, saved device/route across restarts, shared IPs, new device profiles and selectable catalog	restatement	internal/instagramapp; docs/instagram-account-imports.md	remove duplicate setup narrative
+README.md	45	Oldest healthy accounts, configurable active limit, replacement by reserves, listing without secrets and failed imports not saved	restatement	internal/instagramapp/store_test.go; internal/instagramapp/scheduler_test.go; docs/instagram-account-imports.md	remove duplicate pool description
+README.md	45	Static egress for stable IP; historical development-account verification	human-only	docs/instagram-app.md; docs/instagram-account-imports.md	remove repeated platform-specific guidance and historical result
+README.md	47	Legacy attempt history includes failures and excludes cache hits	restatement	internal/platform/instagram_attempts_test.go; internal/instagramapp/store_test.go	remove
+README.md	49	Obtain metadata then fetch asset URL using bearer credentials	human-only	openapi.json; internal/platform/instagram_download_test.go	keep one usage sentence
+README.md	49	Media order, optional metadata/nulls, per-child dimensions and duration, shortcode source ID, opaque upstream and account details	restatement	openapi.json; internal/platform/instagram_app_test.go	remove schema transcription
+README.md	51	Legacy selection, fallback switch and key, successful method and readiness conditions	restatement	internal/platform/instagram_app_test.go; internal/httpapi/api_test.go TestInstagramReadinessUsesSelectedBackend; .env.example	keep required setup; link detailed configuration
+README.md	55	tt-bot persistence and tt-scrap volatile responses and assets	human-only	docs/migration.md; internal/core/cache.go	remove repeated integration background
+README.md	55	RAM authoritative after startup; balancing, reads and coalesced asynchronous TikTok saves; synchronous Instagram imports, dead-state and fresh attempt writes	restatement	internal/identity/pool_test.go; internal/identity/store_test.go; internal/instagramapp/store.go; internal/platform/instagram_attempts_test.go	remove implementation narrative
+README.md	57,59	Raw environment-only session, reset by restart and disabled by empty value; no old cookie files	restatement	.env.example; internal/core/config_test.go; internal/identity/account_test.go	keep startup/restart instruction
+README.md	57	Anonymous first, eligible restrictions trigger isolated retry; generic failures and inaccessible posts do not gain access	enforceable	internal/identity/account_test.go	remove duplicate of tested rules
+README.md	61,74	10 slots per proxy, separate workers and pacing, reused registrations, lazy signing/refresh and no listener on incomplete startup	restatement	internal/identity/preparation_test.go; cmd/tt-scrap/main.go	remove counts and implementation; retain startup consequence
+README.md	61	Failure-specific recovery, bounded waits, cooldowns and shutdown cancellation	enforceable	internal/identity/recovery_test.go; internal/identity/preparation_test.go	remove tested behavior
+README.md	63	Exclusive lock, keep connection across failed save, timed checks, capped exponential retry, schema/privilege handling, return 503 while ready	restatement	internal/identity/store.go; internal/identity/store_test.go	condense to operator diagnosis
+README.md	63	Lost connection handling, in-flight work, checkpoint replay, identify orphan by PID and start, ownership token and slot conflict, supervised restart	enforceable	internal/identity/store_test.go; internal/identity/pool_test.go	remove recovery implementation
+README.md	63	Bounded final save covers stalled work and reconnect; no reconnect without pending saves; existing devices retained	restatement	internal/identity/store_test.go; internal/identity/preparation_test.go	remove implementation; retain pending-state loss warning
+README.md	65-72	POST or poll preparation using authenticated curl	human-only	openapi.json; internal/httpapi/preparation_test.go	keep runnable example
+README.md	74	Preparation running/ready status codes, status fields, idempotent POST, memory reads, three attempts and preserved progress	enforceable	internal/httpapi/preparation_test.go; internal/identity/preparation_test.go	remove schema and algorithm
+README.md	78	Concurrent optional cover, bounded selection grace/timeout, cancel and join, disable by timeout, release replacement/batch buffers	restatement	.env.example; internal/httpapi/media_preparation_test.go; internal/httpapi/telegram.go	remove; link configuration
+README.md	80	Pooled connections, shared identical requests, early redirect termination and invalid-page rejection	enforceable	internal/platform/resolve_test.go; internal/platform/download_test.go; internal/platform/cache_test.go	remove
+README.md	82	Skip Telegram digest, validate content and ranges, retain raw download digest	enforceable	internal/httpapi/telegram_checksum_test.go; internal/platform/download_hash_test.go	remove
+README.md	84	Per-file and shared RAM limits, spill to unlinked temp files, unknown-length growth	restatement	internal/spool/spool_test.go; .env.example	keep disk sizing instruction
+README.md	84	Initial range size, bounded parallel parts/global slots, strong ETag and URL pinning, restart on changes or missing validator, dropped range continuation, retry delay/jitter	enforceable	internal/platform/download.go; internal/platform/download_test.go; internal/platform/download_timeout_test.go; internal/platform/retry_test.go	remove algorithm
+README.md	86	15-second opt-in budget, attempt limit, progress, ordinary JSON compatibility	restatement	docs/tiktok-operation.md; internal/core/operation_test.go; internal/httpapi/operation_test.go	keep link to client protocol
+README.md	88	Header and idle defaults, per-read progress, fresh per-part and per-source guard, shorter opt-in cap, cleanup	enforceable	internal/core/config_test.go; internal/platform/download_timeout_test.go; internal/identity/download_timeout_test.go; .env.example	remove
+README.md	90	Stream singles before validation, gate final bytes and multipart ending until validation/lease release; safe precommit restart but no resend after ambiguity	enforceable	internal/httpapi/stream_test.go; internal/httpapi/operation_test.go	remove implementation; keep ambiguous outcome guidance
+README.md	90	Use downloaded video dimensions, optional overrides, photo/document conversion and fully prepared albums	restatement	internal/httpapi/stream_test.go; internal/httpapi/document_test.go; internal/httpapi/telegram_test.go	remove
+README.md	90	Share lease and checkpoint for delivery, acquire without a download slot, separate bounded conversion, cancel network and preparation	enforceable	internal/identity/delivery_concurrency_test.go; internal/identity/media_batch_test.go; internal/httpapi/media_preparation_test.go	remove
+README.md	92	Rank metadata by pixels, FPS and bitrate; no CDN probes, validate bytes, retain clients and cookie jars	restatement	internal/platform/selection_test.go; internal/platform/platform_test.go; internal/identity/backend.go	remove
+README.md	94	Defaults and capacities for delivery, uploads, extraction, preparation, images, downloads, connections, legacy provider, active accounts	restatement	.env.example; internal/core/config.go; internal/instagramapp/scheduler_test.go	remove repeated defaults
+README.md	94	Tune parallel work for smaller hosts and fewer proxies	judgment	.env.example; operator must size host and bandwidth	keep one sizing sentence
+README.md	94	One send per delivery, streaming holds upload slot, thumbnail concurrency, per-file parts vs capacity, bounded queue returns 503	restatement	internal/httpapi/telegram.go; internal/platform/concurrency_test.go; internal/core/core_test.go; .env.example	remove implementation
+README.md	94	Buffer and image budgets, decoded pixel and HEIF estimates/reservations, metadata rejection, large-image exclusive admission, configured asset size limit	restatement	internal/media/images_test.go; internal/media/heif_test.go; internal/core/config.go	remove algorithms and numbers
+README.md	94	Estimates omit allocator, garbage and native decoder overhead; size Go heap with headroom	judgment	.env.example; deployment-specific memory limits	keep memory sizing guidance
+README.md	94	Request/delivery fields, severity by stage and status, 499 cancellation vs 503 shutdown, cut-off bodies with wire status, exclusion of payloads and sensitive metadata	enforceable	internal/httpapi/delivery_event_test.go; internal/httpapi/api_test.go; cmd/tt-scrap/main_test.go	remove logging specification
+README.md	96	Cache budget divided among six response caches and assets, separate locks and queues, no borrowing and no music result outliving assets	enforceable	internal/core/cache.go; internal/platform/cache_test.go	remove example arithmetic and implementation
+README.md	100-104	Run local checks, provide isolated test DB or DB_URL, HTTP fixtures, coverage areas and developer navigation	human-only	Makefile; CONTRIBUTING.md; .github/workflows/ci.yml	retain command and dedicated DB input; remove suite inventory
+README.md	108-111	Build Docker image and run Compose	human-only	Dockerfile; docker-compose.yml	keep runnable example
+README.md	113	Non-root binary, native codecs, health probe, 30 s drain, 60 s grace, five 50 MB logs	restatement	Dockerfile; cmd/tt-scrap/main.go; docker-compose.yml	keep probe command; remove config transcription
+README.md	115	Reach database from container, choose network, mount bootstrap file/seed sessions, host/direct mode, environment-based account	human-only	compose.proxies.yml; docker-compose.yml; .env.example	keep Docker-specific steps; deduplicate host/session environment explanation
+README.md	117	Build inputs and runtime packages, automatic Go selection and startup command, Docker reproducibility	restatement	go.mod; railpack.json; .github/workflows/ci.yml	remove
+README.md	119-123	Railpack package expansion, command quoting, missing executable and ignore handling, explicit inputs, image build and startup gate	enforceable	railpack.json; .github/workflows/ci.yml railpack job	remove historical failure narratives; rely on the real image build/startup check
+README.md	125	Only one schema owner, stop before replacement or rollback	human-only	docs/dokploy.md; deploy/dokploy/swarm-settings.json	keep operational precondition and link
+README.md	127-129	Consult Python migration and rollback guide	human-only	docs/migration.md	keep link
+THIRD_PARTY_NOTICES.md	1-13	instagrapi source revision, scope, copyright and MQTT attribution	human-only	original source and attribution record	preserve
+THIRD_PARTY_NOTICES.md	15-31	MIT permissions, inclusion condition and warranty disclaimer	human-only	upstream license notice	preserve verbatim
+THIRD_PARTY_NOTICES.md	33-37	uTLS source revision and Go Authors attribution	human-only	original source and attribution record	preserve
+THIRD_PARTY_NOTICES.md	39-51	Source/binary redistribution and endorsement conditions	human-only	upstream license notice	preserve verbatim
+THIRD_PARTY_NOTICES.md	53-63	uTLS warranty and liability disclaimer	human-only	upstream license notice	preserve verbatim
+docs/device-catalog.md	3	Four-year inclusive snapshot window, model and release counts	enforceable	internal/tiktokapp/catalog_doc_contract_test.go; client_test.go:TestCatalogPreservesModelAndAndroidCoverage	test; remove numeric summary
+docs/device-catalog.md	3,5	Selected families, one variant, omitted categories	judgment	historical catalog scope, devices.json	retain concise scope
+docs/device-catalog.md	5	Examples of eligible omitted products	human-only	historical manufacturer links	omit examples
+docs/device-catalog.md	7	Random model then release selection; new identity selection; saved combinations	restatement	internal/tiktokapp/devices.go:PickProfile; internal/identity/preparation.go	delete
+docs/device-catalog.md	7,128	Select shipped regional firmware rather than planned updates or beta versions	judgment	historical source selection standard	retain concise provenance
+docs/device-catalog.md	7	Examples of latest releases per device	restatement	internal/tiktokapp/devices.json	delete
+docs/device-catalog.md	9	Catalog and release slices cannot be mutated through a different copy	enforceable	internal/tiktokapp/catalog_doc_contract_test.go:TestCatalogReturnsIndependentReleases	test; delete
+docs/device-catalog.md	13,15	Google spec/archive, Samsung regional histories and Play model code sources	human-only	devices.json: hardwareSource, firmwareSource, firmwareRegion; original bibliography	retain source pointers
+docs/device-catalog.md	13,19	Documented market availability; preserve month precision when day unknown	judgment	vendor sources; historical provenance	retain precision caveat
+docs/device-catalog.md	17,122,124	Release dates and displays sourced from linked reports and announcements	human-only	original bibliography	retain source index
+docs/device-catalog.md	19	A15 month varies by market	human-only	historical source interpretation	omit example
+docs/device-catalog.md	21	Android major/API level mappings and Android 12L distinction	restatement	internal/tiktokapp/devices.go:androidAPILevels	delete mapping; retain source
+docs/device-catalog.md	25	Unfolded display and physical PPI differ from configured density	judgment	catalog measurement conventions	retain caveat
+docs/device-catalog.md	27,29	Published firmware and configured ABI do not establish stock device fingerprints	judgment	limits of cited manufacturer evidence	retain caveat
+docs/device-catalog.md	27,29	Protocol build field, configured ABI and locale	restatement	internal/tiktokapp/devices.go; protocol.go	delete
+docs/device-catalog.md	33,61	Source fields, variants and newest-first ordering	restatement	internal/tiktokapp/devices.json; catalog_doc_contract_test.go	delete
+docs/device-catalog.md	37	Pixel 7 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	38	Pixel 7 Pro row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	39	Pixel 7a row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	40	Pixel Fold row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	41	Pixel 8 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	42	Pixel 8 Pro row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	43	Pixel 8a row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	44	Pixel 9 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	45	Pixel 9 Pro row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	46	Pixel 9 Pro XL row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	47	Pixel 9 Pro Fold row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	48	Pixel 9a row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	49	Pixel 10 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	50	Pixel 10 Pro row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	51	Pixel 10 Pro XL row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	52	Pixel 10 Pro Fold row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	53	Pixel 10a row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	54	Pixel 11 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	55	Pixel 11 Pro row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	56	Pixel 11 Pro XL row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	57	Pixel 11 Pro Fold row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	65	Galaxy A04e row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	66	Galaxy A14 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	67	Galaxy A14 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	68	Galaxy A24 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	69	Galaxy A34 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	70	Galaxy A54 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	71	Galaxy A05 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	72	Galaxy A05s row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	73	Galaxy A15 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	74	Galaxy A15 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	75	Galaxy A25 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	76	Galaxy A35 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	77	Galaxy A55 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	78	Galaxy A06 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	79	Galaxy A16 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	80	Galaxy A16 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	81	Galaxy A06 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	82	Galaxy A26 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	83	Galaxy A36 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	84	Galaxy A56 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	85	Galaxy A07 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	86	Galaxy A17 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	87	Galaxy A17 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	88	Galaxy A07 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	89	Galaxy A37 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	90	Galaxy A57 5G row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	91	Galaxy S23 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	92	Galaxy S23+ row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	93	Galaxy S23 Ultra row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	94	Galaxy S23 FE row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	95	Galaxy S24 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	96	Galaxy S24+ row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	97	Galaxy S24 Ultra row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	98	Galaxy S24 FE row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	99	Galaxy S25 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	100	Galaxy S25+ row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	101	Galaxy S25 Ultra row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	102	Galaxy S25 Edge row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	103	Galaxy S25 FE row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	104	Galaxy S26 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	105	Galaxy S26+ row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	106	Galaxy S26 Ultra row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	107	Galaxy S26 FE row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	108	Galaxy Z Fold5 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	109	Galaxy Z Flip5 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	110	Galaxy Z Fold6 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	111	Galaxy Z Flip6 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	112	Galaxy Z Fold7 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	113	Galaxy Z Flip7 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	114	Galaxy Z Flip7 FE row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	115	Galaxy Z Fold8 Ultra row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	116	Galaxy Z Fold8 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	117	Galaxy Z Flip8 row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	118	Galaxy Z TriFold row (model, display/code, availability, versions, evidence)	restatement	internal/tiktokapp/devices.json	delete row
+docs/device-catalog.md	128	Window, distinct descending versions, released-at and nonempty build	enforceable	internal/tiktokapp/catalog_doc_contract_test.go; client_test.go	test; delete instructions
+docs/device-catalog.md	128	Select a documented hardware variant and verify manufacturer display evidence	judgment	catalog provenance	retain source pointers
+docs/device-catalog.md	128,130	Runtime uses checked-in data; Go verification commands	restatement	internal/tiktokapp/devices.go; Makefile; .github/workflows/ci.yml	delete
+docs/device-catalog.md	130	Every model/release passes deterministic snapshot checks; profile copy isolation	enforceable	internal/tiktokapp/catalog_doc_contract_test.go	test; remove overstated historical coverage claim
+docs/dokploy.md	3,9	Each schema has one owner; stop first with parallelism one in both directions	enforceable	deploy/dokploy/swarm-settings-test.sh	add policy assertions and gate suite in CI
+docs/dokploy.md	5	JSON contains canonical Swarm settings in nanoseconds	restatement	deploy/dokploy/swarm-settings.json	remove unit narration; link config
+docs/dokploy.md	10-11	Failed update rolls back, failed rollback pauses	enforceable	deploy/dokploy/swarm-settings-test.sh	add CI policy assertions
+docs/dokploy.md	12,14	Monitor, readiness command, intervals, grace and retries	restatement	deploy/dokploy/swarm-settings.json	remove table
+docs/dokploy.md	13	Shutdown gets at least 60 seconds	enforceable	deploy/dokploy/swarm-settings-test.sh	add CI policy assertion
+docs/dokploy.md	16	Docker 29.7.2 monitors after readiness; timing observations from isolated trials	judgment	baseline cites Moby controller.go and updater.go, Docker 29.7.2 experiment	remove historical rationale for fixed durations
+docs/dokploy.md	18	Select health check to match Railpack or Dockerfile image	judgment	railpack.json; Dockerfile	keep operator choice
+docs/dokploy.md	20-26	Apply per-app settings via Advanced tab/API so redeploy persists them	judgment	deploy/dokploy/swarm-settings.sh payload; external Dokploy	keep operator command
+docs/dokploy.md	28	Saving settings defers rollout; stop-first outage depends on work, startup, health and rollback	judgment	external deployment window	keep outage variables; remove estimates
+docs/dokploy.md	32-36	Existing task retains old grace, previous rollback policy and restart behavior; pause scheduler and scale zero	judgment	baseline cites Moby adapter.go, updater.go, restart.go and services.go	retain first-deploy strategy, tested version and single-node limit
+docs/dokploy.md	38-43	Single active node, settled services, paused deploys, saved config, one replica and DB access	judgment	operator preflight on deployed host	keep
+docs/dokploy.md	45-48	Select node/unique container, pause scheduling, stop with grace, check exit and save logs	judgment	live scheduler and container state	keep procedure and recovery
+docs/dokploy.md	49-57	Wait for pending replacement before scale-zero, verify no tasks and no advisory lock	judgment	live Swarm and PostgreSQL checks; SQL in procedure	keep
+docs/dokploy.md	59-63	Resume scheduling, check again, deploy, restore automations; recover old replica on abort/build failure	judgment	operator-controlled cutover	keep
+docs/dokploy.md	65	First scale-up cannot roll back automatically; manually replace unhealthy revision, avoid rollback to zero	judgment	task history in deployed Swarm	keep recovery, trim implementation
+docs/dokploy.md	67-73	Compare inspected settings and distinguish match, drift and invalid input	enforceable	deploy/dokploy/swarm-settings-test.sh	run existing suite in CI; keep operator invocation and jq prerequisite
+docs/dokploy.md	77	Driver, rotation size and count	restatement	deploy/dokploy/daemon.json	link config
+docs/dokploy.md	77	Dokploy loses service log options; daemon restart affects entire host, recreation required	judgment	Dokploy 0.30 runbook for deployed systems	keep maintenance decision and scope
+docs/instagram-account-imports.md	3,7-13	Import and update combinations; cookies/backup precedence, persistence, status values; runtime dependencies	restatement	internal/instagramapp/import.go; update_test.go; Dockerfile	shorten to operator entry point
+docs/instagram-account-imports.md	17-27	Configuration, proxy source/direct choice, optional file seeds and account limits	restatement	internal/core/config.go; .env.example; internal/instagramapp/accounts.go	link setup
+docs/instagram-account-imports.md	29-38	Prepare origin/key, HTTPS, reach management before pool readiness	human-only	operator procedure; internal/httpapi/instagram_accounts_test.go	retain
+docs/instagram-account-imports.md	42	Restrict export file permissions and use placeholders	judgment	credential handling outside service	retain
+docs/instagram-account-imports.md	46-59	CSV columns, meaning of secret field, optional profile/cookies and quoted example	human-only	internal/instagramapp/import.go:ParseCSV; external file format	retain one example
+docs/instagram-account-imports.md	61	Three required headers, ignored columns, username apostrophe/space normalization, unchanged password, BOM/CRLF	restatement	internal/instagramapp/login_test.go; update_test.go	remove parser narration
+docs/instagram-account-imports.md	61,63	Quote special characters in passwords; blank TOTP for accounts without authenticator 2FA	human-only	operator input format	retain
+docs/instagram-account-imports.md	63	SMS/email and interactive challenges unsupported	restatement	internal/instagramapp/login.go	retain via troubleshooting
+docs/instagram-account-imports.md	67-82	JSON envelope, field placeholders, TOTP format and clock synchronization	human-only	internal/instagramapp/login.go; openapi.json; clock outside service	retain example and clock advice
+docs/instagram-account-imports.md	84-91	Discover profile IDs	human-only	openapi.json; internal/httpapi/instagram_accounts_test.go	retain discover command
+docs/instagram-account-imports.md	91	Profile selection, persistence, update reuse and batch validation	restatement	internal/instagramapp/devices_test.go; update_test.go	delete
+docs/instagram-account-imports.md	95-106	Cookie file structure, preservation of attributes and upload command	human-only	internal/instagramapp/cookie_import_test.go; internal/httpapi/instagram_accounts_test.go	retain one upload
+docs/instagram-account-imports.md	95,124	Required cookie names and scopes, verification and exact fallback classification	restatement	internal/instagramapp/cookie_import.go; recovery_test.go	remove implementation narration
+docs/instagram-account-imports.md	106-124	Optional multipart/raw formats and combined input envelope	human-only	internal/httpapi/instagram_accounts_test.go	remove redundant example; keep combined input description
+docs/instagram-account-imports.md	126	Database representation and in-memory bearer derivation	restatement	internal/instagramapp/store.go; session_store_test.go	delete
+docs/instagram-account-imports.md	126	Database/backups hold recoverable credentials; restrict access	judgment	operator responsibility	retain
+docs/instagram-account-imports.md	126,261,269	Public account/import APIs exclude private credentials, generated identifiers and route secrets	enforceable	internal/httpapi/instagram_accounts_test.go; internal/instagramapp/import.go public types	remove repeated guarantees
+docs/instagram-account-imports.md	128	Malformed batch validation, saved backup availability during import, per-row behavior	restatement	internal/instagramapp/cookie_import_test.go; update_test.go	remove duplicated behavior; retain expired-export requirement
+docs/instagram-account-imports.md	132-156	Submit multipart CSV, raw CSV, JSON	human-only	operator commands	retain one multipart and one JSON command; compress raw variant
+docs/instagram-account-imports.md	158	Enforce 1 MiB body and exactly one named multipart file with no fields	enforceable	internal/httpapi/import_doc_contract_test.go	test invalid and boundary cases; remove multipart implementation narration
+docs/instagram-account-imports.md	158	Max 100 accounts, valid JSON envelope, duplicate and normalized-name rules	restatement	internal/instagramapp/import.go; internal/httpapi/instagram_accounts.go	retain upload size/batch limits for operators
+docs/instagram-account-imports.md	160	Serial operation and import_busy, per-row login and probe time bounds	restatement	internal/instagramapp/import.go; internal/httpapi/instagram_accounts_test.go	remove internals; retain timeout advice and troubleshooting
+docs/instagram-account-imports.md	162	Route allocation, probing and reuse	restatement	internal/instagramapp/import.go; update.go	delete
+docs/instagram-account-imports.md	162	Network operator determines IP stability	human-only	operator environment	omit duplicate
+docs/instagram-account-imports.md	166,179,181	Updates preserve ID/order/route/device, restore previous state on failed verification, saved backup retained	restatement	internal/instagramapp/update_test.go	shorten to update semantics needed by callers
+docs/instagram-account-imports.md	170-177	Repeat upload command for a replacement export	human-only	operator example	replace duplicate command with reference
+docs/instagram-account-imports.md	183-208	List username, submit backup, distinguish confirmed storage from verified password	human-only	operator procedure; internal/instagramapp/update_test.go	retain concise update procedure
+docs/instagram-account-imports.md	206-208	Known/unknown username paths; confirmed ID matching, account_id unavailable as selector	restatement	internal/instagramapp/update.go; internal/httpapi/instagram_accounts.go	delete internal steps
+docs/instagram-account-imports.md	212-217	Repeated update truth table for cookies, login, both, unchanged credentials	restatement	internal/instagramapp/update_test.go	delete
+docs/instagram-account-imports.md	219	Resend complete backup including TOTP on update; omission clears saved secret	human-only	destructive operator input semantics	retain warning
+docs/instagram-account-imports.md	221-225	Result keeps original ID and returns updated	restatement	internal/instagramapp/update_test.go	delete duplicate
+docs/instagram-account-imports.md	229-242	Inspect row statuses even on HTTP success, one-based row numbering and result example	human-only	external caller procedure	retain
+docs/instagram-account-imports.md	244-250	Definitions of imported/updated/duplicate/failed/skipped, optional conflicting ID	restatement	internal/instagramapp/import.go; openapi.json	remove duplicate schema
+docs/instagram-account-imports.md	252	Check persisted accounts after partial commit or disconnect	human-only	operator retry decision	retain
+docs/instagram-account-imports.md	252	Prevalidation; stop on rate limits without credential replay	restatement	internal/instagramapp/login_test.go; import.go	delete duplicate
+docs/instagram-account-imports.md	256-261	Verify saved accounts through the list endpoint	human-only	operator procedure	retain
+docs/instagram-account-imports.md	263-269	Active/reserve/dead states, ordering and independent capacity, durable sessions and dead state	restatement	internal/instagramapp/scheduler_test.go; session_store_test.go	retain short operator interpretation
+docs/instagram-account-imports.md	269,271	Editing seed files or backups cannot remove or reactivate dead accounts; verified replacements; no delete endpoint	human-only	operator recovery procedure; openapi.json	condense; seed-file note in instagram-app.md
+docs/instagram-account-imports.md	275,277	Expiry recovery, bounded retry, shared renewal, saved ID match, cooldowns, persisted replacement; failure isolation	restatement	internal/instagramapp/recovery_test.go; cooldown_store_test.go; review_regression_test.go	delete internal narrative
+docs/instagram-account-imports.md	277	Old password-only records need backup, dead accounts need a verified replacement; honor upstream restrictions	human-only	operator migration and recovery	retain
+docs/instagram-account-imports.md	283-295	Recovery procedure per error code	human-only	caller troubleshooting table; internal/instagramapp/import.go	retain operator remedies
+docs/instagram-account-imports.md	297	Extraction fallback and legacy_used apply to method attempts	restatement	internal/platform/instagram_attempts_test.go	replace duplicate description with SQL link
+docs/instagram-account-imports.md	301,307	Dated live import outcomes, recovery counts and byte/time samples	human-only	baseline dated verification records; not rerun	omit historical anecdotes from operator instructions
+docs/instagram-account-imports.md	303	Nullable cookie and backup storage migration; compatibility with old rows	restatement	internal/instagramapp/store.go; store_test.go	delete implementation detail
+docs/instagram-account-imports.md	303,309,311	Rollback compatibility, tt-bot version and required response fields, deployment ordering	human-only	baseline historical compatibility check, external consumer	retain deployment order, remove historical UI description
+docs/instagram-app.md	3,5	Default method, native media lookup and login architecture, no extra runtime dependencies	restatement	internal/platform/instagram_app.go; internal/instagramapp; Dockerfile	delete
+docs/instagram-app.md	5,9	Cookie precedence, identity/context, supported sessions, challenge limits and persistence	restatement	internal/instagramapp/cookie_import_test.go; accounts_test.go; update_test.go	delete
+docs/instagram-app.md	7,9,30	Dated validation, times and counts, limited account/device sample, transport observations	human-only	historical local verification; external inputs	omit historical login anecdotes
+docs/instagram-app.md	11,95-104	Protocol and transport references, cited project limitations and rate guidance	human-only	THIRD_PARTY_NOTICES.md; original external links	remove implementation bibliography from operator page; retain notices
+docs/instagram-app.md	16,18	Transport profile and session identity generation, per-account persistence, device catalog and download headers	restatement	internal/instagramapp/devices_test.go; session_integration_test.go; private_transport_test.go	delete
+docs/instagram-app.md	20-26	Profile discovery and JSON/CSV override example	human-only	docs/instagram-account-imports.md	consolidate
+docs/instagram-app.md	26,28	Unsupported profile rejects batch, saved identities and legacy sessions, nullable migration	restatement	internal/instagramapp/devices_test.go; accounts_test.go; store_test.go	delete
+docs/instagram-app.md	34-49	Import authentication, input formats/fields, normalization, limits, validation and private persistence	restatement	internal/httpapi/instagram_accounts_test.go; import_doc_contract_test.go; internal/instagramapp/login_test.go	consolidate in import guide
+docs/instagram-app.md	51,53	Synchronous admission, partial commits, account matching, update/revival semantics	restatement	internal/instagramapp/update_test.go; import.go	delete duplicate
+docs/instagram-app.md	51,53	Check account list after interruptions; resend complete backup	human-only	docs/instagram-account-imports.md	consolidate
+docs/instagram-app.md	55,57	Route allocations, checked routes, single-shot login/TOTP, batch stop	restatement	internal/instagramapp/import.go; login_transport_test.go	delete
+docs/instagram-app.md	55	Static/sticky route requirement for stable public IP	human-only	network operator choice	omit duplicate
+docs/instagram-app.md	57-65	Result rows, failure semantics, recovery, account response, availability without ready accounts	restatement	internal/httpapi/instagram_accounts_test.go; internal/instagramapp/recovery_test.go; import.go	delete duplicate
+docs/instagram-app.md	69-86	Persist and scope server-issued state, preserve cookie expiry, checkpoint failure/renewal isolation, CDN exclusion and public redaction	restatement	internal/instagramapp/session_state_test.go; session_integration_test.go	delete
+docs/instagram-app.md	88-93	Transport consistency, connection draining and no credential submission replay	restatement	internal/instagramapp/private_transport_test.go; login_transport_test.go	delete
+docs/instagram-app.md	103-104	No rolling budgets or aggregate traffic policy	restatement	internal/instagramapp/pool.go	delete patch notes
+docs/instagram-app.md	108	Database tables, columns, ownership and authentication storage representation	restatement	internal/instagramapp/store.go; internal/identity/store.go	delete schema catalog
+docs/instagram-app.md	108	Restrict backup and DB access; old binaries cannot handle cookie-only rows	judgment	operator trust boundary and rollback	retain
+docs/instagram-app.md	110	Attempt insert semantics, errors and nullable outcomes; no raw upstream payloads	restatement	internal/platform/instagram_attempts_test.go; internal/instagramapp/store.go	delete implementation detail
+docs/instagram-app.md	110-122	Count completed, failed and interrupted upstream attempts; interpretation of cached/fallback samples, SQL and retention	human-only	operator SQL and policy	retain
+docs/instagram-app.md	122	Unavailable database blocks fresh attempts but cache hits and transfers proceed	restatement	internal/platform/instagram_attempts_test.go	compress to operator consequence
+docs/instagram-app.md	126-151	Private read-only manifest, session file format and relative paths, optional inline authorization and proxy	human-only	operator setup; internal/instagramapp/accounts_test.go	retain one manifest and one session example
+docs/instagram-app.md	151,153	Supported proxy protocols, default routing, duplicate detection, precedence	restatement	internal/instagramapp/accounts.go; accounts_test.go	remove duplicated internals
+docs/instagram-app.md	153-165	Choose manifest or directory, assign private routes, seed files once; mount read-only	human-only	operator setup; .env.example	retain short procedure
+docs/instagram-app.md	165	Fixed route/extraction semantics, stable DB assignments and API import availability	restatement	internal/instagramapp/accounts_test.go; scheduler_test.go; store_test.go	remove internals
+docs/instagram-app.md	169	Active set, scheduling/capacity, reserve promotion, queue and cancellation, URL aliases and refresh	restatement	internal/instagramapp/scheduler_test.go; internal/platform/instagram_cache_test.go	delete
+docs/instagram-app.md	171,173	Attempt cap and eligibility, old session retry, neutral failure classes, restriction handling	restatement	internal/platform/instagram_attempts_test.go; internal/instagramapp/recovery_test.go	delete
+docs/instagram-app.md	173	Resolve restrictions through Instagram before verified replacement	human-only	docs/instagram-account-imports.md	consolidate
+docs/instagram-app.md	175,177,179	Safe death codes, pending health persistence, cooldown deadline parsing and precedence	restatement	internal/instagramapp/health_iteration_test.go; cooldown_store_test.go; review_regression_test.go	delete
+docs/instagram-app.md	181,183	Durable cooldowns, pending writes block metadata, late response handling, replacement, admission and cancellation	restatement	internal/instagramapp/cooldown_store_test.go; recovery_test.go; review_regression_test.go	delete
+docs/instagram-app.md	181	Rollback disables cooldown guarantee	human-only	historical schema compatibility	retain
+docs/instagram-app.md	185,187	Batch stop codes; fixed-code health warnings exclude sensitive values	restatement	internal/instagramapp/import.go; health_iteration_test.go	delete; import remedies in operator guide
+docs/instagram-app.md	189,191	Credential-free CDN transfers, pinned batch and capacity limits; malformed file/startup handling; readiness	restatement	internal/instagramapp/isolation_test.go; accounts_test.go; internal/httpapi/api_test.go	delete
+docs/instagram-app.md	195-202	Submit canonical extraction request using API bearer	human-only	operator command	retain
+docs/instagram-app.md	204-219	Response fields, method, placeholder/null behavior and client-visible types	restatement	openapi.json; internal/core/models.go; internal/platform/instagram_app_test.go	replace with schema link
+docs/instagram-app.md	221	Fetch media by expiry, refresh stale links, use cached extraction for delivery	human-only	API usage; openapi.json	retain expiry and refresh
+docs/instagram-app.md	221,223	Quality/rendition selection, complete ordered carousels, supported URL forms and provider eligibility flag	restatement	internal/platform/selection_test.go; instagram_app_test.go	remove algorithm narration; retain supported input short form
+docs/instagram-app.md	227-242	Select legacy or fallback provider, configure key, identify provider that succeeded	human-only	operator setup; .env.example	retain config snippets
+docs/instagram-app.md	242	Fallback boundaries on cancellation/duration, transfer behavior, meanings of concurrency/timeout/provider settings	restatement	internal/platform/instagram_app_test.go; internal/core/instagram_config_test.go	delete
+docs/instagram-app.md	246	Scope of automated verification and race checks	restatement	Makefile; .github/workflows/ci.yml; internal/instagramapp	delete
+docs/instagram-app.md	248-256	Private opt-in live test command, observed coverage and unavailable carousel	human-only	internal/platform/instagram_live_test.go; dated run	retain command and sample limitations
+docs/instagram-app.md	260	Scheduler and normalization implementation optimizations	restatement	internal/instagramapp/pool.go; internal/platform/instagram_app.go	delete
+docs/instagram-app.md	262-283	Before/after timings, hardware/sample sizes, live limitations and repro benchmark commands	human-only	historical measurements with local benchmark methods	preserve measurement record
+docs/instagram-app.md	285	Description of automated coverage	restatement	internal/instagramapp/scheduler_test.go; internal/platform/instagram_cache_test.go	delete
+docs/instagram-app.md	285	Previous local race/build/live result and ignored raw files	human-only	historical observation only	remove obsolete local path
+docs/migration.md	3	Go binary replaces two processes; routes, auth, preparation API	restatement	cmd/tt-scrap/main.go; openapi.go; internal/httpapi/api_test.go	remove summary
+docs/migration.md	7	Toolchain, Go build entry point, image validation and codecs	restatement	Dockerfile; Makefile build; internal/media	keep replacement command and native prerequisite
+docs/migration.md	9	Env precedence and TikTok session lifecycle	restatement	internal/core/config.go; internal/core/config_test.go	remove details
+docs/migration.md	9	Carry deployment settings and migrate old cookies configuration	judgment	.env.example; prior Python deployment	keep replacement pointer
+docs/migration.md	11	Configured schema, service-created tables, persisted identities	restatement	internal/identity/store.go; internal/identity/pool.go	remove table list
+docs/migration.md	11	Remove retired selector; pre-create schema and authorize service DB role	judgment	prior deployment; operators provision DB	keep actions
+docs/migration.md	13	Optional proxy file mount and saved state bootstrap	restatement	compose.proxies.yml; docker-compose.yml; cmd/tt-scrap/main.go	keep deployment choice; remove implementation recital
+docs/migration.md	15	Registration count, concurrency, retries, deferred signing, restart and health grace	restatement	internal/identity/preparation_test.go; Dockerfile	remove implementation and variable estimate
+docs/migration.md	15	Allow initial pool startup in deployment timeout	judgment	external supervisor	keep
+docs/migration.md	19	Exclusive schema lock and persisted owner defeat stale resume	enforceable	internal/identity/store_test.go TestInterveningOwnerStopsPoolAfterReleasingLock; deploy/dokploy/swarm-settings-test.sh	CI verifies stop-first policy; retain operator sequence
+docs/migration.md	19	Use separate schemas and proxy assignments for independent replicas	judgment	external topology	keep
+docs/migration.md	21	Verify liveness, readiness and authenticated request after cutover	judgment	deployed routes	keep
+docs/migration.md	21	API key readiness, pool preparation, listener and signing lifecycle	restatement	internal/httpapi/api_test.go TestInstagramReadinessUsesSelectedBackend; cmd/tt-scrap/main.go	remove stale universal Instagram key requirement and redundant internals
+docs/migration.md	23	Process caches, 30-second drain and bounded final save	restatement	cmd/tt-scrap/main.go; internal/identity/store_test.go TestCloseBoundsSaveOnUnresponsiveDatabase	remove timing breakdown
+docs/migration.md	23	Renew tokens after restart and allow 60-second shutdown	enforceable	docker-compose.yml; deploy/dokploy/swarm-settings-test.sh	CI checks grace in shipped Swarm settings; keep migration actions
+docs/migration.md	25-27	Keep previous image/config and avoid destructive rollback on shared database	judgment	v1.3.5 Git tag; distinct legacy and Go tables	keep rollback actions and recovery tag
+docs/reviews/tiktok-download-reliability-2026-11-05.md	5-9	Investigation baseline and procedural context	human-only	dated incident record	retain baseline only
+docs/reviews/tiktok-download-reliability-2026-11-05.md	11-17	122 pre-delivery timeouts; weak network/route attribution; tests exclusively local	human-only	dated investigation	retain
+docs/reviews/tiktok-download-reliability-2026-11-05.md	21-28	Separate header/body stall budgets, preserve total limit/progress and pinned range validators, cleanup	enforceable	internal/platform/download_timeout_test.go; download_test.go	delete duplicate description of regression tests
+docs/reviews/tiktok-download-reliability-2026-11-05.md	29-35	Stall health accounting, neutral cancellation and direct transfers, fallback resilience	enforceable	internal/identity/download_timeout_test.go; media_batch_test.go	delete
+docs/reviews/tiktok-download-reliability-2026-11-05.md	36-43	Fixed event fields, transport phases, redaction of raw request secrets	enforceable	internal/platform/download_request.go; download_timeout_test.go:TestDownloadDiagnosticsExcludeRequestSecrets	delete
+docs/reviews/tiktok-download-reliability-2026-11-05.md	44-53	Bound operation budget, attempt cursor, retries/backoff and queue times; compatible legacy clients	enforceable	internal/core/operation_test.go; internal/httpapi/operation_test.go	delete
+docs/reviews/tiktok-download-reliability-2026-11-05.md	54-60	Commit ordering, cancel failed writes, ambiguous delivery outcomes and no blind resend	enforceable	internal/httpapi/operation_test.go; stream_test.go	delete
+docs/reviews/tiktok-download-reliability-2026-11-05.md	62-65	Companion bot ownership and shared fixtures	human-only	docs/tiktok-operation.md; docs/fixtures	remove duplicate guidance; public client guide remains
+docs/reviews/tiktok-download-reliability-2026-11-05.md	69-72	Previously failed stall test recovered with controlled alternate	human-only	dated investigation	retain first observed failure
+docs/reviews/tiktok-download-reliability-2026-11-05.md	74-81	Slow progress, cutoff/cancellation, resume pinned ranges, cleanup and identity attribution	enforceable	internal/platform/download_timeout_test.go; internal/identity/download_timeout_test.go	delete test catalog
+docs/reviews/tiktok-download-reliability-2026-11-05.md	82-89	Synthetic-clock budget/cursor, terminal ordering, API compatibility, commit/ambiguity scenarios	enforceable	internal/core/operation_test.go; internal/httpapi/operation_test.go	delete test catalog
+docs/reviews/tiktok-download-reliability-2026-11-05.md	91-107	Historical build/race/lint/vuln and local DB verification, live tests gated	human-only	dated incident record	retain verification scope; remove tool transcript
+docs/reviews/tiktok-download-reliability-2026-11-05.md	111-113	Local outcomes cannot establish production effect or cause	human-only	historical uncertainty	retain
+docs/reviews/tiktok-download-reliability-2026-11-05.md	114-119	Tune policy from deployment telemetry; coarse phase observations	judgment	human operational judgment	remove advisory guidance from historical record; retain incident evidence
+docs/reviews/tiktok-download-reliability-2026-11-05.md	116-119	HTTP exchange hook/outer guard implementation	restatement	internal/platform/download_request.go; internal/identity/download_timeout_test.go	delete
+docs/reviews/tiktok-download-reliability-2026-11-05.md	120-123	Finite budget may cover fewer attempts; native work can outlast cancellation; bot controls UI	human-only	integration constraints, docs/tiktok-operation.md	retain constraints
+docs/reviews/tiktok-download-reliability-2026-11-05.md	124-130	Stateless cross-call continuation, ambiguous/partial outcomes, proxy flushing and host behavior	human-only	docs/tiktok-operation.md	remove duplicate guidance; public client guide remains
+docs/reviews/tiktok-download-reliability-2026-11-05.md	131-133	Destination loss and UI work in separate bot project	human-only	docs/tiktok-operation.md; historical handoff	remove project-specific handoff
+docs/reviews/tiktok-download-reliability-2026-11-05.md	137-143	Reject trailing JSON from Telegram before classifying delivery	enforceable	internal/httpapi/operation_test.go:TestOperationRejectsTrailingTelegramResponseData	delete
+docs/reviews/tiktok-download-reliability-2026-11-05.md	144-147	Clear write deadline after flush; allow quiet HTTP/2 stream	enforceable	internal/httpapi/operation_test.go:TestOperationHTTP2SurvivesGapBetweenEvents	delete
+docs/reviews/tiktok-download-reliability-2026-11-05.md	148-151	Prefix inspection counts against body idle timer	enforceable	internal/identity/download_timeout_test.go:TestMediaPrefixInspectionUsesIdleNotHeaderTimeout	delete
+docs/reviews/tiktok-download-reliability-2026-11-05.md	152-155	Nested retry budgets respect owner on recoverable media failure	enforceable	internal/identity/download_timeout_test.go:TestOperationMediaRepairsIdentityBeforeSpendingSourceRetries	delete
+docs/tiktok-app.md	3,19	Go app protocol and independent Node crypto fixtures; production dependencies	restatement	internal/tiktokapp/crypto_test.go; testdata/node-crypto-goldens.json; Dockerfile	delete
+docs/tiktok-app.md	5	Slot preparation, per-proxy pacing, on-demand bootstrapping and state checkpointing	restatement	internal/identity/preparation_test.go; pool_test.go	delete
+docs/tiktok-app.md	5	Save errors and lock recovery, ownership loss and writer conflict	restatement	internal/identity/store_test.go; pool_test.go	delete detailed state transitions
+docs/tiktok-app.md	5,7	One process per database schema, supervise owner loss, startup waits for preparation, DB_URL	human-only	operator deployment requirement	merge operator setup into README, live-test entry point into CONTRIBUTING; remove redundant guide
+docs/tiktok-app.md	7	Preparation endpoint, proxy startup config, saved/new device behavior	restatement	openapi.json; internal/identity/preparation_test.go; .env.example	remove duplicates; link provenance
+docs/tiktok-app.md	9	Pinned sessions, selection, grouped delivery, concurrent transfer, fair identity waiting, global vs per-delivery limits, recovery	restatement	internal/identity/media_batch_test.go; delivery_concurrency_test.go; internal/platform/selection_test.go	delete
+docs/tiktok-app.md	11	Secret supplied through environment on restart; protect raw session token	human-only	operator credential lifecycle	merge operator setup into README, live-test entry point into CONTRIBUTING; remove redundant guide
+docs/tiktok-app.md	11	Anonymous default, persistence exclusion, legacy files no longer used	restatement	internal/tiktokapp/account_test.go; internal/core/config.go	delete
+docs/tiktok-app.md	13,15	Request authentication boundaries and retry handling, isolated cookies, rotations/deletions	restatement	internal/tiktokapp/account_test.go; cookies_test.go; internal/identity/account_test.go	delete
+docs/tiktok-app.md	13	External design reference	human-only	historical upstream citation	remove from operator guide
+docs/tiktok-app.md	17	Live tests can create database identities; separate test DSN and opt-in command	human-only	internal/platform/app_live_test.go; internal/identity/pool_test.go	merge operator setup into README, live-test entry point into CONTRIBUTING; remove redundant guide
+docs/tiktok-app.md	17	Default race check command	restatement	Makefile:test	delete
+docs/tiktok-app.md	19	Migration guide	human-only	docs/migration.md	merge operator setup into README, live-test entry point into CONTRIBUTING; remove redundant guide
+docs/tiktok-operation.md	3-7	Opt-in limits include all work, existing JSON clients, no Telegram UI implementation	restatement	internal/core/operation.go; internal/httpapi/operation_test.go	remove server summary
+docs/tiktok-operation.md	11-21	Four POST endpoints, request structure, exact headers, budget and cursor bounds/default	restatement	openapi.json paths; internal/httpapi/operation.go	keep integration example and OpenAPI reference
+docs/tiktok-operation.md	21-25	Reject missing budget, unsupported path and missing authentication before streaming	enforceable	internal/httpapi/operation_admission_contract_test.go; TestOperationJSONCompatibilityAndHeaderValidation	new admission regression test plus existing bounds tests
+docs/tiktok-operation.md	26-34	Start before queue; floor remaining ms less 1s reserve; stop, serialize and continue server cursor	judgment	external bot time and multiple calls	keep client algorithm
+docs/tiktok-operation.md	34-38	Request admission sets one deadline; no cross-request operation registry	restatement	internal/httpapi/operation.go; TestOperationBudgetAndAttemptContinueAcrossCalls	remove implementation; keep local deadline and idempotency implications
+docs/tiktok-operation.md	40-47	Backend controls shared preparation retry epochs, nested stages, optional work and ranges	restatement	internal/core/operation_test.go; internal/httpapi/operation_test.go	remove per-stage details
+docs/tiktok-operation.md	47-49	Avoid client retry loop, gate manual retry on duplicate safety	judgment	external delivery client	keep
+docs/tiktok-operation.md	51-56	Stall cap, progress, queue and parent deadlines can stop retries	restatement	internal/platform/download_timeout_test.go; TestOperationDeadlineIncludesPipelineQueue	remove server timing narrative
+docs/tiktok-operation.md	55-56,75-78	Only increase counter on server progress; tolerate unfamiliar stages, retain loading text	judgment	external client UI	keep
+docs/tiktok-operation.md	60-69	NDJSON transport status, flush and order, event bodies and absence of heartbeat	restatement	internal/httpapi/operation.go; docs/fixtures/operation-success.ndjson	remove duplicated wire example; retain decoding instructions
+docs/tiktok-operation.md	61-62,84-85	Configure streaming proxies; keep consuming events	judgment	published integration requirement	keep
+docs/tiktok-operation.md	72-75	Initial admission, retry boundaries and example stages	restatement	internal/core/operation.go; internal/core/operation_test.go	remove implementation detail
+docs/tiktok-operation.md	80-85	Commit precedes final gate; failed flush cancels upload	enforceable	TestOperationDisconnectBeforeCommitCancelsUpload; TestOperationStreamRealRetriesAndDeliveryOutcomes	existing coverage; keep only client meaning of commit
+docs/tiktok-operation.md	87-93	Ordered final event, status/result mapping and error vocabulary	restatement	internal/httpapi/operation.go operationTerminal; operation_test.go	keep terminal fields for external clients; remove enumeration
+docs/tiktok-operation.md	95-103	Not-started/uncommitted/rejected are safe on failure, confirmed/unknown/partial are unsafe	enforceable	internal/httpapi/operation.go operationTerminal; TestOperationStreamRealRetriesAndDeliveryOutcomes; TestOperationRejectionAndPartialFixtures	remove duplicate table; use authoritative retry flag
+docs/tiktok-operation.md	104-113	Retry flag means duplicate safety; lost terminal, lost commit and abort imply unknown; avoid repeating ambiguous and partial sends	judgment	external client cannot observe a successful commit	keep safe retry decision and cache-chat implication
+docs/tiktok-operation.md	113	Server preserves ambiguity on malformed and 5xx replies, avoids duplicate send	enforceable	TestOperationStreamRealRetriesAndDeliveryOutcomes; TestOperationRejectsTrailingTelegramResponseData	delete server prose
+docs/tiktok-operation.md	117-124	Ordinary JSON response, final cursor/delivery headers and no streamed counters	restatement	openapi.json response headers; TestOperationJSONCompatibilityAndHeaderValidation	keep header names for clients, remove duplicated type descriptions
+docs/tiktok-operation.md	125	Older servers may omit outcome headers; absence cannot authorize retry	judgment	external bot deployment	keep
+docs/tiktok-operation.md	129-135	Bot owns UI, edits, cancellation and destination-loss interpretation; avoid blind retries and collateral penalties	judgment	external bot implementation	keep client actions
+docs/tiktok-operation.md	137-140	Context cancellation propagates, native cleanup can outlast deadline	restatement	internal/httpapi/operation_test.go; internal/platform/download_timeout_test.go	remove server implementation, retain local deadline
+docs/tiktok-operation.md	142-145	Wire example locations and regression implementations	restatement	docs/fixtures/*.ndjson; internal/httpapi/operation_test.go	link samples; remove test index
+internal/media/testdata/static.webp.LICENSE	1-3	WebP fixture origin, version and copyright	human-only	fixture attribution	preserve
+internal/media/testdata/static.webp.LICENSE	5-17	Redistribution and nonendorsement conditions	human-only	fixture license terms	preserve verbatim
+internal/media/testdata/static.webp.LICENSE	19-29	Warranty and liability disclaimer	human-only	fixture license terms	preserve verbatim
