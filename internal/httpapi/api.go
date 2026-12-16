@@ -438,5 +438,5 @@ func attachmentName(prefix string, batch, item int) string {
 }
 
 const docsPage = `<!doctype html><html><head><title>tt-scrap - Swagger UI</title><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css"></head><body><div id="swagger-ui"></div><script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script><script>SwaggerUIBundle({url:"/openapi.json",dom_id:"#swagger-ui",deepLinking:true,presets:[SwaggerUIBundle.presets.apis,SwaggerUIBundle.SwaggerUIStandalonePreset],layout:"BaseLayout",oauth2RedirectUrl:window.location.origin+"/docs/oauth2-redirect"})</script></body></html>`
-const redocPage = `<!doctype html><html><head><title>tt-scrap - ReDoc</title></head><body><redoc spec-url="/openapi.json"></redoc><script src="https://cdn.jsdelivr.net/npm/redoc@2/bundles/redoc.standalone.js"></script></body></html>`
+const redocPage = `<!doctype html><html><head><title>tt-scrap - ReDoc</title></head><body><redoc spec-url="/openapi.json"></redoc><script type="module" src="https://cdn.jsdelivr.net/npm/redoc@3/bundles/redoc.standalone.js"></script></body></html>`
 const oauthPage = `<!doctype html><html><body><script>window.close()</script></body></html>`

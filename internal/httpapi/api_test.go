@@ -165,7 +165,7 @@ func TestHTTPContract(t *testing.T) {
 		{"POST", "/v1/tiktok/music", `{"video_id":0}`, true, 422, `"code":"validation_error"`},
 		{"GET", "/v1/assets/unknown", "", true, 404, `"code":"asset_not_found_or_expired"`},
 		{"GET", "/v1/tiktok/extractions", "", true, 405, `"detail":"Method Not Allowed"`}, {"GET", "/missing", "", false, 404, `"detail":"Not Found"`},
-		{"GET", "/docs", "", false, 200, "SwaggerUIBundle"}, {"GET", "/redoc", "", false, 200, "redoc"}, {"GET", "/openapi.json", "", false, 200, `"openapi":"3.1.0"`},
+		{"GET", "/docs", "", false, 200, "SwaggerUIBundle"}, {"GET", "/redoc", "", false, 200, `<redoc spec-url="/openapi.json"></redoc><script type="module"`}, {"GET", "/openapi.json", "", false, 200, `"openapi":"3.1.0"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.method+tc.path+tc.contains, func(t *testing.T) {
