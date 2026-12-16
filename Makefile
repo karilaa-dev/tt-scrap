@@ -1,7 +1,7 @@
 GO ?= go
 GOFMT ?= gofmt
 STATICCHECK ?= $(GO) run honnef.co/go/tools/cmd/staticcheck@v0.8.2
-GOVULNCHECK ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@v1.9.0
+GOVULNCHECK ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
 .PHONY: build run fmt fmt-check tidy-check vet lint test check bench
 
