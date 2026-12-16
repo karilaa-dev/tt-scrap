@@ -26,6 +26,9 @@ func selectVideo(video object) *videoSource {
 		sort.Strings(keys)
 		for _, key := range keys {
 			address := obj(container[key])
+			if isByteVC2(container, key, address) {
+				continue
+			}
 			sources := urls(address)
 			if len(sources) == 0 {
 				continue
@@ -48,6 +51,14 @@ func selectVideo(video object) *videoSource {
 		return nil
 	}
 	return &best
+}
+
+func isByteVC2(container object, key string, address object) bool {
+	// TikTok uses is_bytevc1=2 for ByteVC2 on the default play_addr.
+	// Other addresses in the same object can still be playable.
+	return key == "play_addr_bytevc2" ||
+		strings.Contains(str(address["url_key"]), "_bytevc2_") ||
+		(key == "play_addr" && integer(container["is_bytevc1"]) == 2)
 }
 
 func (v videoSource) betterThan(other videoSource) bool {

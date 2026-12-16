@@ -232,9 +232,12 @@ func sizedVideo(size int, valid bool, width, height uint16) []byte {
 // The CDN serves only the first part until Telegram starts receiving the
 // upload, so success proves the upload overlaps the download.
 func TestSingleVideoUploadStreamsWhileDownloading(t *testing.T) {
-	for _, outcome := range []string{"delivered", "download-fails", "invalid-mp4"} {
+	for _, outcome := range []string{"delivered", "download-fails", "invalid-mp4", "bytevc2"} {
 		t.Run(outcome, func(t *testing.T) {
 			data := streamVideo(3<<20, outcome != "invalid-mp4")
+			if outcome == "bytevc2" {
+				data = bytes.Replace(data, []byte("avc1"), []byte("bvc2"), 1)
+			}
 			uploading := make(chan struct{})
 			var signal sync.Once
 			cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

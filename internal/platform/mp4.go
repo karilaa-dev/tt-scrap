@@ -125,7 +125,7 @@ func movieDimensions(movie []byte) (dimensions, error) {
 						}
 						for _, entry := range entries {
 							switch entry.kind {
-							case "avc1", "avc3", "hvc1", "hev1", "hvc2", "av01", "mp4v", "encv", "bvc1", "bvc2", "dvhe", "dvh1":
+							case "avc1", "avc3", "hvc1", "hev1", "hvc2", "av01", "mp4v", "encv", "bvc1", "dvhe", "dvh1":
 							default:
 								continue
 							}
