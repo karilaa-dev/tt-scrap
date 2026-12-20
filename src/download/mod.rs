@@ -157,7 +157,9 @@ impl Downloader {
             };
             let fetched = timeout(wait, async {
                 for _ in 0..5 {
-                    if !net::valid_media_url(&url, https_only) || (is_tiktok && app_host(&url)) {
+                    if !net::check_media_url(&url, https_only).await
+                        || (is_tiktok && app_host(&url))
+                    {
                         return None;
                     }
                     let res = transport
@@ -341,7 +343,7 @@ impl Transfer<'_> {
             Binding::Direct => {
                 h.insert("user-agent", HeaderValue::from_static(net::BROWSER));
                 for _ in 0..10 {
-                    if !net::valid_media_url(&url, false) {
+                    if !net::check_media_url(&url, false).await {
                         return Err(invalid("Media URL is invalid"));
                     }
                     let res = timeout(

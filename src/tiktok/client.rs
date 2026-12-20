@@ -242,6 +242,9 @@ impl App {
                 return Ok(res);
             }
             url = next_url(&url, net::header(res.headers(), "location"), body.is_some())?;
+            if media_wait.is_some() && !net::check_media_url(&url, true).await {
+                return Err(Error::network());
+            }
             if matches!(status, 301..=303) {
                 body = None;
                 headers.remove(header::CONTENT_TYPE);
@@ -465,7 +468,7 @@ impl App {
         wait: Duration,
         idle: Duration,
     ) -> Result<MediaResponse> {
-        if !net::valid_media_url(&url, false) {
+        if !net::check_media_url(&url, false).await {
             return Err(Error::network());
         }
         match self

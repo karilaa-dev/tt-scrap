@@ -374,6 +374,45 @@ pub fn valid_media_url(url: &Url, https_only: bool) -> bool {
     true
 }
 
+/// Validate a media URL and, in non-test builds, verify that DNS resolution
+/// yields only public IP addresses. This protects both proxied and direct
+/// media fetches (including redirects) against private-IP SSRF.
+#[cfg(test)]
+pub async fn check_media_url(url: &Url, https_only: bool) -> bool {
+    valid_media_url(url, https_only)
+}
+
+#[cfg(not(test))]
+pub async fn check_media_url(url: &Url, https_only: bool) -> bool {
+    if !valid_media_url(url, https_only) {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let trimmed = host.trim_matches(['[', ']']);
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let Ok(Ok(addrs)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((trimmed, port)),
+    )
+    .await
+    else {
+        return false;
+    };
+    let mut any = false;
+    for addr in addrs {
+        any = true;
+        if !is_public_ip(addr.ip()) {
+            return false;
+        }
+    }
+    any
+}
+
 #[cfg(not(test))]
 struct PublicDns;
 

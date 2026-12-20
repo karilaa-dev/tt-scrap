@@ -369,7 +369,7 @@ impl Lease {
         }
         clean.insert("user-agent", ua.parse().unwrap());
         for _ in 0..10 {
-            if !net::valid_media_url(&url, true) {
+            if !net::check_media_url(&url, true).await {
                 return Err(Error::upstream("Invalid Instagram media URL"));
             }
             let res = tokio::time::timeout(

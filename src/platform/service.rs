@@ -162,6 +162,20 @@ impl Service {
         }
     }
 
+    fn music_assets_live(&self, resp: &MusicResponse) -> bool {
+        if let Some(audio) = &resp.music.audio
+            && self.assets.get_id(audio.asset_id).is_err()
+        {
+            return false;
+        }
+        if let Some(cover) = &resp.music.cover
+            && self.assets.get_id(cover.asset_id).is_err()
+        {
+            return false;
+        }
+        true
+    }
+
     pub async fn tiktok(&self, raw: &str, refresh: bool, op: &Operation) -> Result<Extraction> {
         let r = self.resolver.resolve(raw, refresh, op).await?;
         let id = &r.source_id;
@@ -185,15 +199,15 @@ impl Service {
             })
         };
         let mut post = fetch(refresh).await?;
-        if !refresh {
-            if !self.post_assets_live(&post) {
-                post = fetch(true).await?;
-            } else {
-                let until = post.expiry.min(Instant::now() + self.cfg.metadata_ttl);
-                self.tt_extractions
-                    .insert_key(post.extraction_id, post.clone(), until);
-            }
+        if !refresh && !self.post_assets_live(&post) {
+            post = fetch(true).await?;
         }
+        if !self.post_assets_live(&post) {
+            return Err(Error::missing_asset());
+        }
+        let until = post.expiry.min(Instant::now() + self.cfg.metadata_ttl);
+        self.tt_extractions
+            .insert_key(post.extraction_id, post.clone(), until);
         Ok(Extraction {
             source_url: r.source_url.clone(),
             resolved_url: r.resolved_url.clone(),
@@ -209,12 +223,13 @@ impl Service {
         if id.is_empty() || !id.bytes().all(|c| c.is_ascii_digit()) {
             return Err(Error::link("A numeric TikTok video ID is required"));
         }
-        self.music
-            .lookup(id, refresh, || async {
-                if !refresh
+        let fetch = |force: bool| {
+            self.music.lookup(id, force, move || async move {
+                if !force
                     && let Some(post) = self.tt_posts.cache.get(id)
                     && let Some(music) = &post.music
                     && music.audio.is_some()
+                    && self.post_assets_live(&post)
                 {
                     return Ok((
                         Arc::new(MusicResponse {
@@ -250,7 +265,15 @@ impl Service {
                 )
                 .await
             })
-            .await
+        };
+        let mut resp = fetch(refresh).await?;
+        if !refresh && !self.music_assets_live(&resp) {
+            resp = fetch(true).await?;
+        }
+        if !self.music_assets_live(&resp) {
+            return Err(Error::missing_asset());
+        }
+        Ok(resp)
     }
     pub async fn instagram(&self, raw: &str, refresh: bool) -> Result<Extraction> {
         let link = resolve::instagram(raw)?;
@@ -281,14 +304,14 @@ impl Service {
             })
         };
         let mut post = fetch(refresh).await?;
-        if !refresh {
-            if !self.post_assets_live(&post) {
-                post = fetch(true).await?;
-            } else {
-                self.ig_extractions
-                    .insert_key(post.extraction_id, post.clone(), post.expiry);
-            }
+        if !refresh && !self.post_assets_live(&post) {
+            post = fetch(true).await?;
         }
+        if !self.post_assets_live(&post) {
+            return Err(Error::missing_asset());
+        }
+        self.ig_extractions
+            .insert_key(post.extraction_id, post.clone(), post.expiry);
         Ok(Extraction {
             source_url: raw.into(),
             resolved_url: link.normalized,

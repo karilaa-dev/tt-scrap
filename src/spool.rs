@@ -23,10 +23,10 @@ use tokio::sync::Notify;
 pub const CHUNK: usize = 128 << 10;
 const MP4_MOOV_LIMIT: u64 = 8 << 20;
 const MP4_MAX_BOXES: usize = 10000;
-const MAX_MEMORY_SEGMENTS: usize = 2048;
+const MAX_MEMORY_SEGMENTS: usize = 4096;
 const SEGMENT_META_BYTES: u64 = 128;
-const COALESCE_LIMIT: usize = 4096;
-const COALESCE_TARGET: usize = 8192;
+const COALESCE_LIMIT: usize = 8192;
+const COALESCE_TARGET: usize = 32768;
 
 #[derive(Clone)]
 pub struct Store(Arc<Budget>);
@@ -666,97 +666,124 @@ impl Writer {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(Error::network)?;
-        let backing = {
-            let mut s = inner.state.lock();
-            s.check(offset, end)?;
-            let expected = s.expected;
-            let fixed = expected.is_some();
-            let ready_before = s.ready;
-            let State {
-                backing,
-                mp4,
-                read_hint,
-                reclaimed,
-                ..
-            } = &mut *s;
-            match backing {
-                Backing::Writable(m) => {
-                    let has_reclaimed = *reclaimed > 0;
-                    if has_reclaimed && m.ready.len() >= MAX_MEMORY_SEGMENTS {
-                        let empty_prefix =
-                            m.ready.iter().take_while(|seg| seg.data.is_empty()).count();
-                        if empty_prefix > 1 {
-                            let drop_n = empty_prefix - 1;
-                            m.ready.drain(..drop_n);
-                            *read_hint = read_hint.saturating_sub(drop_n);
+        let backing = loop {
+            let wait = {
+                let mut s = inner.state.lock();
+                s.check(offset, end)?;
+                let expected = s.expected;
+                let fixed = expected.is_some();
+                let ready_before = s.ready;
+                let State {
+                    backing,
+                    mp4,
+                    read_hint,
+                    reclaimed,
+                    ..
+                } = &mut *s;
+                match backing {
+                    Backing::Writable(m) => {
+                        let has_reclaimed = *reclaimed > 0;
+                        if has_reclaimed && m.ready.len() >= MAX_MEMORY_SEGMENTS {
+                            let empty_prefix =
+                                m.ready.iter().take_while(|seg| seg.data.is_empty()).count();
+                            if empty_prefix > 1 {
+                                let drop_n = empty_prefix - 1;
+                                m.ready.drain(..drop_n);
+                                *read_hint = read_hint.saturating_sub(drop_n);
+                            }
                         }
-                    }
-                    let coalesce = offset == ready_before
-                        && data.len() <= COALESCE_LIMIT
-                        && m.ready.last().is_some_and(|last| {
-                            !last.data.is_empty()
-                                && last.end == offset
-                                && last.data.len() + data.len() <= COALESCE_TARGET
-                        });
-                    let seg_count = m.ready.len() + m.pending.len() + usize::from(!coalesce);
-                    let meta = seg_count.saturating_sub(16) as u64 * SEGMENT_META_BYTES;
-                    let target = end.max(expected.unwrap_or(0)).saturating_add(meta);
-                    let fits_segs = seg_count <= MAX_MEMORY_SEGMENTS || has_reclaimed;
-                    let fits_budget =
-                        (fixed && meta == 0) || m.reservation.grow(target) || has_reclaimed;
-                    if fits_segs && fits_budget {
-                        m.stored += end - offset;
-                        if offset == ready_before {
-                            if coalesce {
-                                let last = m.ready.last_mut().unwrap();
-                                let mut combined =
-                                    BytesMut::with_capacity(last.data.len() + data.len());
-                                combined.extend_from_slice(&last.data);
-                                combined.extend_from_slice(&data);
-                                last.data = track(combined.freeze(), &m.reservation);
-                                last.end = end;
+                        let coalesce = offset == ready_before
+                            && data.len() <= COALESCE_LIMIT
+                            && m.ready.last().is_some_and(|last| {
+                                !last.data.is_empty()
+                                    && last.end == offset
+                                    && last.data.len() + data.len() <= COALESCE_TARGET
+                            });
+                        let seg_count = m.ready.len() + m.pending.len() + usize::from(!coalesce);
+                        let meta = seg_count.saturating_sub(16) as u64 * SEGMENT_META_BYTES;
+                        let target = end.max(expected.unwrap_or(0)).saturating_add(meta);
+                        let fits_segs = seg_count <= MAX_MEMORY_SEGMENTS;
+                        let fits_budget = (fixed && meta == 0) || m.reservation.grow(target);
+                        if fits_segs && fits_budget {
+                            m.stored += end - offset;
+                            if offset == ready_before {
+                                if coalesce {
+                                    let last = m.ready.last_mut().unwrap();
+                                    let mut combined =
+                                        BytesMut::with_capacity(last.data.len() + data.len());
+                                    combined.extend_from_slice(&last.data);
+                                    combined.extend_from_slice(&data);
+                                    last.data = track(combined.freeze(), &m.reservation);
+                                    last.end = end;
+                                } else {
+                                    let tracked = track(data, &m.reservation);
+                                    m.ready.push(Segment {
+                                        start: offset,
+                                        end,
+                                        data: tracked,
+                                    });
+                                }
+                                let mut cursor = end;
+                                while let Some(entry) = m.pending.first_entry() {
+                                    if *entry.key() != cursor {
+                                        break;
+                                    }
+                                    let (seg_start, seg_data) = entry.remove_entry();
+                                    let seg_end = seg_start + seg_data.len() as u64;
+                                    m.ready.push(Segment {
+                                        start: seg_start,
+                                        end: seg_end,
+                                        data: seg_data,
+                                    });
+                                    cursor = seg_end;
+                                }
+                                if let (Some(tracker), Some(total)) = (mp4.as_mut(), expected) {
+                                    tracker.advance(&m.ready, cursor, total);
+                                }
+                                let published = s.publish(offset, end);
+                                debug_assert!(published && s.ready == cursor);
+                                drop(s);
+                                inner.changed.notify_waiters();
                             } else {
                                 let tracked = track(data, &m.reservation);
-                                m.ready.push(Segment {
-                                    start: offset,
-                                    end,
-                                    data: tracked,
-                                });
+                                m.pending.insert(offset, tracked);
+                                let published = s.publish(offset, end);
+                                debug_assert!(!published);
                             }
-                            let mut cursor = end;
-                            while let Some(entry) = m.pending.first_entry() {
-                                if *entry.key() != cursor {
-                                    break;
-                                }
-                                let (seg_start, seg_data) = entry.remove_entry();
-                                let seg_end = seg_start + seg_data.len() as u64;
-                                m.ready.push(Segment {
-                                    start: seg_start,
-                                    end: seg_end,
-                                    data: seg_data,
-                                });
-                                cursor = seg_end;
-                            }
-                            if let (Some(tracker), Some(total)) = (mp4.as_mut(), expected) {
-                                tracker.advance(&m.ready, cursor, total);
-                            }
-                            let published = s.publish(offset, end);
-                            debug_assert!(published && s.ready == cursor);
+                            return Ok(());
+                        }
+                        if has_reclaimed {
+                            s.failed = true;
                             drop(s);
                             inner.changed.notify_waiters();
-                        } else {
-                            let tracked = track(data, &m.reservation);
-                            m.pending.insert(offset, tracked);
-                            let published = s.publish(offset, end);
-                            debug_assert!(!published);
+                            return Err(Error::network());
                         }
-                        return Ok(());
+                        break std::mem::take(backing);
                     }
-                    std::mem::take(backing)
+                    Backing::Disk(file) => break Backing::Disk(file.clone()),
+                    Backing::Spilling => inner.changed.notified(),
+                    _ => return Err(Error::internal()),
                 }
-                Backing::Disk(file) => Backing::Disk(file.clone()),
-                _ => return Err(Error::internal()),
+            };
+            wait.await;
+        };
+        struct SpillGuard<'a> {
+            inner: &'a Inner,
+            active: bool,
+        }
+        impl Drop for SpillGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut s = self.inner.state.lock();
+                    s.failed = true;
+                    drop(s);
+                    self.inner.changed.notify_waiters();
+                }
             }
+        }
+        let mut guard = SpillGuard {
+            inner,
+            active: matches!(backing, Backing::Writable(_)),
         };
         let file = blocking(move || {
             let file = match backing {
@@ -779,12 +806,24 @@ impl Writer {
         })
         .await?;
         let mut s = inner.state.lock();
-        if matches!(s.backing, Backing::Spilling) {
+        let finished_spill = if matches!(s.backing, Backing::Spilling) {
             s.backing = Backing::Disk(file);
-        }
-        s.check(offset, end)?;
-        if s.publish(offset, end) {
+            guard.active = false;
+            true
+        } else {
+            false
+        };
+        let checked = s.check(offset, end);
+        if checked.is_err() {
             drop(s);
+            if finished_spill {
+                inner.changed.notify_waiters();
+            }
+            return checked;
+        }
+        let published = s.publish(offset, end);
+        drop(s);
+        if published || finished_spill {
             inner.changed.notify_waiters();
         }
         Ok(())
@@ -1361,6 +1400,53 @@ mod tests {
         w.verify().unwrap();
         assert_eq!(
             w.buffer.chunk(0, expected.len()).await.unwrap().as_ref(),
+            expected.as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_range_writers_survive_segment_cap_spill() {
+        let mut cfg = Config::fixture();
+        // Force a spill once segment metadata grows past the small budget while
+        // four range writers are actively writing out-of-order chunks.
+        let chunk_size = 16usize;
+        let per_worker = 64usize;
+        let workers = 4usize;
+        let total = (chunk_size * per_worker * workers) as u64;
+        cfg.memory_file = total + 64;
+        cfg.memory_total = total + 64;
+        let store = Store::new(&cfg);
+        let w = Arc::new(store.open(Some(total)).await.unwrap());
+        let mut expected = vec![0u8; total as usize];
+        let mut tasks = Vec::new();
+        for worker in 0..workers {
+            let w = w.clone();
+            let base = worker * per_worker * chunk_size;
+            for i in 0..per_worker {
+                let off = base + i * chunk_size;
+                let fill = ((worker * 67 + i) % 251) as u8;
+                expected[off..off + chunk_size].fill(fill);
+            }
+            tasks.push(tokio::spawn(async move {
+                // Write chunks in reverse order so out-of-order pending entries
+                // trigger the segment-metadata spill concurrently across workers.
+                for i in (0..per_worker).rev() {
+                    let off = (base + i * chunk_size) as u64;
+                    let fill = ((worker * 67 + i) % 251) as u8;
+                    w.write(off, Bytes::from(vec![fill; chunk_size]))
+                        .await
+                        .unwrap();
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert!(!w.buffer.in_memory(), "expected spill to disk");
+        assert_eq!(w.seal().unwrap(), total);
+        w.verify().unwrap();
+        assert_eq!(
+            w.buffer.chunk(0, total as usize).await.unwrap().as_ref(),
             expected.as_slice()
         );
     }

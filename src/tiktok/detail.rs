@@ -318,6 +318,10 @@ impl<'de> Deserialize<'de> for UrlList {
                         && !s.is_empty()
                     {
                         out.push(s);
+                        if out.len() >= MAX_DIRECT_URLS {
+                            while seq.next_element::<IgnoredAny>()?.is_some() {}
+                            break;
+                        }
                     }
                 }
                 Ok(UrlList(out))
@@ -391,6 +395,10 @@ impl<'de> Deserialize<'de> for FirstUrlList {
                         && !s.is_empty()
                     {
                         out.push(s);
+                        if out.len() >= MAX_DIRECT_URLS {
+                            while seq.next_element::<IgnoredAny>()?.is_some() {}
+                            break;
+                        }
                     }
                 }
                 Ok(FirstUrlList(Some(UrlList(out))))
