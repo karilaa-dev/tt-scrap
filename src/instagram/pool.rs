@@ -107,7 +107,7 @@ impl Pool {
         let account = Arc::new(Account {
             id: row.id.clone(),
             private: login::private_client(&proxy, self.cfg.connections, self.cfg.ig_timeout)?,
-            media: net::Transport::open(&proxy, self.cfg.connections)?,
+            media: net::Transport::open_media(&proxy, self.cfg.connections)?,
             live: Mutex::new(Live { row, dirty: false }),
             refresh: Arc::default(),
         });
@@ -133,9 +133,10 @@ impl Pool {
         let r = self.registry.lock();
         r.by_id.get(id).map(|&i| r.slots[i].account.clone())
     }
-    /// Return an account's CDN media transport without acquiring a slot lease.
+    /// Return an active account's CDN media transport without acquiring a slot lease.
     pub fn media_transport(&self, id: &str) -> Option<net::Transport> {
-        self.find(id).map(|a| a.media.clone())
+        self.find(id)
+            .and_then(|a| (!a.live.lock().row.dead).then(|| a.media.clone()))
     }
     pub fn ready(&self) -> bool {
         let r = self.registry.lock();
@@ -368,7 +369,7 @@ impl Lease {
         }
         clean.insert("user-agent", ua.parse().unwrap());
         for _ in 0..10 {
-            if !net::https(&url) {
+            if !net::valid_media_url(&url, true) {
                 return Err(Error::upstream("Invalid Instagram media URL"));
             }
             let res = tokio::time::timeout(

@@ -16,7 +16,7 @@ use std::{
     fmt::Write,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -29,8 +29,8 @@ use tokio_util::sync::CancellationToken;
 const HOLD: u64 = 4 << 10;
 const RESPONSE_LIMIT: usize = 8 << 20;
 const POOL_SHARDS: usize = 4;
-const WARM_INTERVAL: Duration = Duration::from_secs(90);
-const WARM_IDLE_SECS: u64 = 75;
+const WARM_INTERVAL: Duration = Duration::from_secs(30);
+const WARM_IDLE_SECS: u64 = 45;
 
 struct StandardUrls {
     send_video: Url,
@@ -344,6 +344,7 @@ impl Client {
         let _permit = self.gate.acquire().await?;
         timeout(self.cfg.upload_timeout, async {
             let streamed = hold.is_some();
+            let tail_committed = Arc::new(AtomicBool::new(!streamed));
             let multipart = Multipart::new(fields, uploads)?;
             let url = self.endpoint_url(method)?;
             let mut content_type = String::with_capacity(30 + multipart.boundary.len());
@@ -355,7 +356,11 @@ impl Client {
                 .post(url)
                 .header("content-type", content_type)
                 .header("content-length", multipart.size)
-                .body(Body::wrap_stream(multipart.stream(hold, op.clone())))
+                .body(Body::wrap_stream(multipart.stream(
+                    hold,
+                    op.clone(),
+                    tail_committed.clone(),
+                )))
                 .build()
                 .map_err(|_| failed("Telegram upload failed before a response"))?;
             if !streamed {
@@ -424,7 +429,13 @@ impl Client {
             let meta = serde_json::from_slice::<EnvelopeMeta>(&body).unwrap_or_default();
             let ok = (200..300).contains(&status) && meta.ok == Some(true);
             let error_code = meta.error_code.unwrap_or(0);
+            let committed = tail_committed.load(Ordering::Acquire);
             if ok {
+                if !committed {
+                    return Err(failed(
+                        "Telegram responded before upload verification completed",
+                    ));
+                }
                 op.confirm();
             } else if status < 500 && meta.ok == Some(false) && (400..500).contains(&error_code) {
                 op.reject();
@@ -465,6 +476,8 @@ async fn warm_shards(pool: &[Shard], url: &Url, started: Instant, force: bool) {
                         started.elapsed().as_secs().saturating_add(1),
                         Ordering::Relaxed,
                     );
+                } else {
+                    tracing::debug!("Telegram pool shard warm-up failed");
                 }
             }
         })
@@ -564,6 +577,7 @@ impl Multipart {
         self,
         mut hold: Option<oneshot::Receiver<()>>,
         op: Operation,
+        tail_committed: Arc<AtomicBool>,
     ) -> impl Stream<Item = Result<Bytes>> + Send + 'static {
         async_stream::try_stream! {
             for (headers, file) in self.parts {
@@ -596,6 +610,7 @@ impl Multipart {
                         // verified tail. A queued or canceled upload cannot
                         // have delivered this file.
                         op.commit().await?;
+                        tail_committed.store(true, Ordering::Release);
                     }
                 }
             }
@@ -628,7 +643,9 @@ mod tests {
         .unwrap();
         let size = multipart.size;
         let (tx, rx) = oneshot::channel();
-        let mut stream = Box::pin(multipart.stream(Some(rx), Operation::default()));
+        let committed = Arc::new(AtomicBool::new(false));
+        let mut stream =
+            Box::pin(multipart.stream(Some(rx), Operation::default(), committed.clone()));
         let header = stream.next().await.unwrap().unwrap();
         let s = std::str::from_utf8(&header).unwrap();
         assert!(

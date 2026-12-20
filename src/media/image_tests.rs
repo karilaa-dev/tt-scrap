@@ -203,3 +203,15 @@ async fn scaled_jpeg_thumbnails_match_output_size_with_and_without_exif_rotation
         );
     }
 }
+
+#[tokio::test]
+async fn rejects_oversized_encoded_images_before_decoding() {
+    let p = Processor::new(&Config::fixture());
+    let oversized = MediaFile {
+        size: MAX_ENCODED_IMAGE_BYTES + 1,
+        data: Buffer::from_bytes(vec![0xff, 0xd8, 0xff, 0xd9]),
+        mime: "image/jpeg",
+        filename: "huge.jpg".into(),
+    };
+    assert!(p.prepare(oversized, Mode::Photo).await.is_err());
+}

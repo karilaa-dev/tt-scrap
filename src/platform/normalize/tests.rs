@@ -312,3 +312,36 @@ fn is_fast_https_matches_url_parse_across_edge_cases() {
         }
     }
 }
+
+#[test]
+fn streaming_tiktok_parser_bounds_aweme_details_and_play_addr_keys() {
+    use std::fmt::Write;
+    // Build a detail response with 100 play_addr_* keys and 120 aweme_details items.
+    let mut play_addrs = String::new();
+    for i in 0..100 {
+        let _ = write!(
+            play_addrs,
+            r#","play_addr_{i:03}":{{"url_list":["https://cdn.example/v{i}.mp4"]}}"#
+        );
+    }
+    let mut details = String::from("[");
+    for i in 0..120 {
+        if i > 0 {
+            details.push(',');
+        }
+        let id = if i == 10 { "7777777777" } else { "9999999999" };
+        let _ = write!(
+            details,
+            r#"{{"aweme_id":"{id}","video":{{"duration":1000{play_addrs}}}}}"#
+        );
+    }
+    details.push(']');
+    let body = format!(r#"{{"status_code":0,"aweme_details":{details}}}"#);
+    let env = crate::tiktok::detail::parse_envelope_for(body.as_bytes(), "7777777777").unwrap();
+    // Only the matching aweme is retained.
+    assert_eq!(env.aweme_details.len(), 1);
+    let aweme = env.into_aweme("7777777777").unwrap();
+    // play_addrs is bounded to at most 32 entries.
+    assert!(aweme.video.play_addrs.len() <= 32);
+    assert!(!aweme.video.play_addrs.is_empty());
+}

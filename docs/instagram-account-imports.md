@@ -1,5 +1,8 @@
 # Importing Instagram accounts
 
+> [!NOTE]
+> The HTTP account-import administration endpoints (`/v1/instagram/accounts`, `/v1/instagram/accounts/imports`, `/v1/instagram/device-profiles`) were removed from the streamlined public API. Provision Instagram accounts via private session manifests or directories as described in [Instagram setup](instagram-app.md).
+
 Use `POST /v1/instagram/accounts/imports` to import a browser cookie export, login credentials, or both. The same endpoint updates saved accounts.
 
 ## 1. Prepare the service

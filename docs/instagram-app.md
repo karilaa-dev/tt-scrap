@@ -1,6 +1,6 @@
 # Operating Instagram sessions
 
-Use the [account-import guide](instagram-account-imports.md) to provision accounts through the API. Private session manifests can also seed existing Android sessions at startup.
+Private session manifests or session directories seed Android Instagram sessions at startup; existing accounts are persisted in PostgreSQL.
 
 ## Private session files
 

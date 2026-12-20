@@ -209,7 +209,7 @@ impl Store {
             let Json(health) = row
                 .try_get("health")
                 .map_err(|_| "stored proxy health is invalid")?;
-            let http = net::Transport::open(&address, cfg.connections)
+            let http = net::Transport::open_media(&address, cfg.connections)
                 .map_err(|_| "invalid proxy settings")?;
             indexes.insert(id, proxies.len());
             proxies.push(Proxy { id, address, http });
@@ -261,7 +261,7 @@ impl Store {
         drop(rows);
         let direct = cfg
             .data_only
-            .then(|| net::Transport::open("", cfg.connections))
+            .then(|| net::Transport::open_media("", cfg.connections))
             .transpose()
             .map_err(|_| "cannot create media client")?;
         let slots = slots

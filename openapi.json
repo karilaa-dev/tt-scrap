@@ -66,7 +66,7 @@
           "media"
         ],
         "summary": "Extract Media (Auto-Detect Platform)",
-        "description": "Detect whether the HTTPS URL targets TikTok or Instagram and return its normalized metadata extraction without downloading CDN media. TikTok URLs also support X-TT-Operation-Budget-Ms and NDJSON progress.",
+        "description": "Detect whether the HTTPS URL targets TikTok or Instagram and return its normalized metadata extraction without downloading primary video/image media (video extractions may prefetch the cover thumbnail in the background when Telegram delivery is configured). TikTok URLs also support X-TT-Operation-Budget-Ms and NDJSON progress.",
         "operationId": "extractMedia",
         "security": [
           {
@@ -97,6 +97,12 @@
                       "$ref": "#/components/schemas/InstagramExtractionResponse"
                     }
                   ]
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string",
+                  "description": "One JSON event per line for TikTok URLs with an operation budget. HTTP 200 is transport status; terminal.status is authoritative."
                 }
               }
             }
@@ -1094,7 +1100,7 @@
           "instagram"
         ],
         "summary": "Extract Instagram",
-        "description": "Fetch Instagram metadata without downloading CDN media. Returns ordered opaque media and thumbnail references, cover, dimensions, duration, engagement counts, music and caption when available. Download each media[].asset.download_url with the API bearer token before expires_at. The server selects the app or legacy method and optional fallback; method records which succeeded. source_id remains the post shortcode (or a legacy story media ID).",
+        "description": "Fetch Instagram metadata without downloading primary post media (video reels may prefetch the cover thumbnail in the background when Telegram delivery is configured). Returns ordered opaque media and thumbnail references, cover, dimensions, duration, engagement counts, music and caption when available. Download each media[].asset.download_url with the API bearer token before expires_at. The server selects the app or legacy method and optional fallback; method records which succeeded. source_id remains the post shortcode (or a legacy story media ID).",
         "operationId": "extractInstagram",
         "requestBody": {
           "content": {
@@ -3078,6 +3084,56 @@
           }
         }
       },
+      "AutoTelegramSource": {
+        "title": "AutoTelegramSource",
+        "description": "Exactly one source selector for platform-auto-detected Telegram delivery.",
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "url"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "url": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2083,
+                "format": "uri",
+                "description": "HTTPS TikTok or Instagram URL."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "extraction_id"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "extraction_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Recent TikTok or Instagram extraction_id."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "video_id"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "video_id": {
+                "type": "integer",
+                "exclusiveMinimum": 0.0,
+                "description": "Numeric TikTok post ID; only valid when delivery is audio."
+              }
+            }
+          }
+        ]
+      },
       "TelegramDeliveryRequest": {
         "type": "object",
         "title": "TelegramDeliveryRequest",
@@ -3087,14 +3143,7 @@
         ],
         "properties": {
           "source": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/TikTokTelegramSource"
-              },
-              {
-                "$ref": "#/components/schemas/InstagramTelegramSource"
-              }
-            ]
+            "$ref": "#/components/schemas/AutoTelegramSource"
           },
           "delivery": {
             "type": "string",

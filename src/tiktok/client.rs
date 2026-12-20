@@ -91,7 +91,7 @@ fn accept(jar: &mut Jar, mut scopes: Option<&mut Vec<Record>>, url: &Url, header
 
 fn next_url(current: &Url, location: &str, has_body: bool) -> Result<Url> {
     let next = current.join(location).map_err(|_| Error::network())?;
-    if location.is_empty() || !net::https(&next) {
+    if location.is_empty() || !net::valid_media_url(&next, true) {
         return Err(Error::network());
     }
     let bootstrap = |u: &Url| {
@@ -390,7 +390,7 @@ impl App {
         let res = self
             .request(url, None, HeaderMap::new(), account, None)
             .await?;
-        let env = detail_response(res.into(), METADATA_LIMIT, DEFAULT_WAIT).await?;
+        let env = detail_response(res.into(), METADATA_LIMIT, DEFAULT_WAIT, id).await?;
         let status_code = env.status_code;
         let msg = env.message().to_owned();
         env.into_aweme(id).ok_or_else(|| {
@@ -465,6 +465,9 @@ impl App {
         wait: Duration,
         idle: Duration,
     ) -> Result<MediaResponse> {
+        if !net::valid_media_url(&url, false) {
+            return Err(Error::network());
+        }
         match self
             .media_once(url.clone(), headers.clone(), "", wait, idle)
             .await

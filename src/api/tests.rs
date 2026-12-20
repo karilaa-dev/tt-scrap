@@ -582,3 +582,55 @@ async fn extraction_download_and_confirmed_delivery_over_http() {
     test_support::close(&s).await;
     t.close().await;
 }
+
+#[test]
+fn openapi_auto_telegram_source_one_of_is_mutually_exclusive() {
+    let spec: Value = serde_json::from_str(include_str!("../../openapi.json")).unwrap();
+    let branches = spec["components"]["schemas"]["AutoTelegramSource"]["oneOf"]
+        .as_array()
+        .expect("AutoTelegramSource.oneOf must be an array");
+    assert_eq!(branches.len(), 3);
+    let matches_branch = |branch: &Value, obj: &serde_json::Map<String, Value>| -> bool {
+        let required = branch["required"].as_array().unwrap();
+        let props = branch["properties"].as_object().unwrap();
+        let no_extra = branch["additionalProperties"] == Value::Bool(false);
+        assert!(
+            no_extra,
+            "each oneOf branch must forbid additionalProperties"
+        );
+        required
+            .iter()
+            .all(|k| obj.contains_key(k.as_str().unwrap()))
+            && obj.keys().all(|k| props.contains_key(k))
+    };
+    for sample in [
+        json!({"url": "https://www.tiktok.com/@a/video/1"}),
+        json!({"extraction_id": "abc-123"}),
+        json!({"video_id": 1234567890}),
+    ] {
+        let obj = sample.as_object().unwrap();
+        let hits = branches.iter().filter(|b| matches_branch(b, obj)).count();
+        assert_eq!(
+            hits, 1,
+            "selector {sample} must match exactly one oneOf branch"
+        );
+    }
+    for invalid in [
+        json!({}),
+        json!({"url": "https://www.tiktok.com/@a/video/1", "extraction_id": "abc"}),
+        json!({"url": "https://www.tiktok.com/@a/video/1", "extra": true}),
+    ] {
+        let obj = invalid.as_object().unwrap();
+        let hits = branches.iter().filter(|b| matches_branch(b, obj)).count();
+        assert_eq!(
+            hits, 0,
+            "invalid selector {invalid} must match zero branches"
+        );
+    }
+    // Auto-extraction endpoint must declare NDJSON response media type.
+    assert!(
+        spec["paths"]["/v1/extractions"]["post"]["responses"]["200"]["content"]
+            ["application/x-ndjson"]
+            .is_object()
+    );
+}

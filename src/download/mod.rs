@@ -74,7 +74,7 @@ impl Downloader {
         let cfg = &service.cfg;
         Ok(Arc::new(Self {
             store: Store::new(cfg),
-            direct: net::Transport::open("", cfg.connections)?,
+            direct: net::Transport::open_media("", cfg.connections)?,
             gate: Gate::new(cfg.download_concurrency, cfg.max_queue),
             service,
         }))
@@ -123,7 +123,7 @@ impl Downloader {
         };
         let mut headers = HeaderMap::with_capacity(3);
         headers.insert("accept-encoding", HeaderValue::from_static("identity"));
-        let (transport, is_tiktok) = match &*source.route {
+        let (transport, is_tiktok, https_only) = match &*source.route {
             Route::TikTok {
                 identity,
                 user_agent,
@@ -135,25 +135,20 @@ impl Downloader {
                 if let Ok(v) = referer.parse() {
                     headers.insert("referer", v);
                 }
-                let t = self
-                    .service
-                    .tt
-                    .media_transport(identity)
-                    .unwrap_or_else(|| self.direct.clone());
-                (t, true)
+                let t = match self.service.tt.media_transport(identity)? {
+                    identity::MediaRoute::Proxy(t) => t,
+                    identity::MediaRoute::Direct => self.direct.clone(),
+                };
+                (t, true, false)
             }
             Route::Instagram(id) => {
                 headers.insert("user-agent", HeaderValue::from_static(net::BROWSER));
-                let t = self
-                    .service
-                    .ig
-                    .media_transport(id)
-                    .unwrap_or_else(|| self.direct.clone());
-                (t, false)
+                let t = self.service.ig.media_transport(id)?;
+                (t, false, true)
             }
             Route::Legacy => {
                 headers.insert("user-agent", HeaderValue::from_static(net::BROWSER));
-                (self.direct.clone(), false)
+                (self.direct.clone(), false, false)
             }
         };
         for raw in &source.urls {
@@ -162,11 +157,7 @@ impl Downloader {
             };
             let fetched = timeout(wait, async {
                 for _ in 0..5 {
-                    if !matches!(url.scheme(), "http" | "https")
-                        || !url.username().is_empty()
-                        || url.password().is_some()
-                        || (is_tiktok && app_host(&url))
-                    {
+                    if !net::valid_media_url(&url, https_only) || (is_tiktok && app_host(&url)) {
                         return None;
                     }
                     let res = transport
@@ -350,10 +341,7 @@ impl Transfer<'_> {
             Binding::Direct => {
                 h.insert("user-agent", HeaderValue::from_static(net::BROWSER));
                 for _ in 0..10 {
-                    if !matches!(url.scheme(), "http" | "https")
-                        || !url.username().is_empty()
-                        || url.password().is_some()
-                    {
+                    if !net::valid_media_url(&url, false) {
                         return Err(invalid("Media URL is invalid"));
                     }
                     let res = timeout(

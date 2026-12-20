@@ -11,12 +11,17 @@
 use crate::platform::fast_i64_str;
 use serde::{
     Deserialize, Deserializer,
-    de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::value::RawValue;
 use std::{borrow::Cow, fmt};
 
 const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+const MAX_DIRECT_URLS: usize = 32;
+const MAX_PLAY_ADDRS: usize = 32;
+const MAX_BIT_RATES: usize = 64;
+const MAX_SLIDES: usize = 128;
+const MAX_AWEME_DETAILS: usize = 64;
 
 /// Zero-copy JSON object key when unescaped, falling back to an owned `String`
 /// only for keys containing escape sequences.
@@ -248,6 +253,10 @@ impl<'de> Deserialize<'de> for DirectUrls {
                         && !s.is_empty()
                     {
                         out.push(s);
+                        if out.len() >= MAX_DIRECT_URLS {
+                            while seq.next_element::<IgnoredAny>()?.is_some() {}
+                            break;
+                        }
                     }
                 }
                 Ok(DirectUrls(out))
@@ -495,7 +504,7 @@ fn record_play_addr(
 ) {
     if let Some((_, slot)) = list.iter_mut().find(|(k, _)| k == key.as_ref()) {
         *slot = val;
-    } else {
+    } else if list.len() < MAX_PLAY_ADDRS {
         list.push((key.into_owned(), val));
     }
 }
@@ -596,6 +605,10 @@ impl<'de> Deserialize<'de> for BitRateField {
                 while let Some(item) = seq.next_element::<OptBitRateEntry>()? {
                     if let Some(entry) = item.0 {
                         out.push(entry);
+                        if out.len() >= MAX_BIT_RATES {
+                            while seq.next_element::<IgnoredAny>()?.is_some() {}
+                            break;
+                        }
                     }
                 }
                 Ok(BitRateField::List(out))
@@ -810,6 +823,10 @@ impl<'de> Deserialize<'de> for SlideVec {
                 let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(32));
                 while let Some(item) = seq.next_element::<SlideItem>()? {
                     out.push(item);
+                    if out.len() >= MAX_SLIDES {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        break;
+                    }
                 }
                 Ok(SlideVec(out))
             }
@@ -1178,52 +1195,76 @@ impl<'de> Deserialize<'de> for OptAweme {
     }
 }
 
-struct AwemeVec(Vec<Aweme>);
+struct AwemeVecSeed<'a>(Option<&'a str>);
 
-impl<'de> Deserialize<'de> for AwemeVec {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = AwemeVec;
+impl<'de> DeserializeSeed<'de> for AwemeVecSeed<'_> {
+    type Value = Vec<Aweme>;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V<'a>(Option<&'a str>);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = Vec<Aweme>;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("an aweme array")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(8));
+                let cap = if self.0.is_some() {
+                    1
+                } else {
+                    seq.size_hint().unwrap_or(0).min(8)
+                };
+                let mut out = Vec::with_capacity(cap);
+                let mut seen = 0usize;
                 while let Some(item) = seq.next_element::<OptAweme>()? {
+                    seen += 1;
                     if let Some(aweme) = item.0 {
-                        out.push(aweme);
+                        if let Some(target) = self.0 {
+                            if aweme.aweme_id.as_deref() == Some(target) {
+                                out.push(aweme);
+                                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                                break;
+                            }
+                        } else {
+                            out.push(aweme);
+                            if out.len() >= MAX_AWEME_DETAILS {
+                                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                                break;
+                            }
+                        }
+                    }
+                    if seen >= MAX_AWEME_DETAILS {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        break;
                     }
                 }
-                Ok(AwemeVec(out))
+                Ok(out)
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(AwemeVec(Vec::new()))
+                Ok(Vec::new())
             }
             fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(AwemeVec(Vec::new()))
+                Ok(Vec::new())
             }
             fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(AwemeVec(Vec::new()))
+                Ok(Vec::new())
             }
             fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(AwemeVec(Vec::new()))
+                Ok(Vec::new())
             }
             fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(AwemeVec(Vec::new()))
+                Ok(Vec::new())
             }
             fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(AwemeVec(Vec::new()))
+                Ok(Vec::new())
             }
             fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(AwemeVec(Vec::new()))
+                Ok(Vec::new())
             }
             fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(AwemeVec(Vec::new()))
+                Ok(Vec::new())
             }
         }
-        deserializer.deserialize_any(V)
+        deserializer.deserialize_any(V(self.0))
     }
 }
 
@@ -1266,10 +1307,13 @@ impl DetailEnvelope {
     }
 }
 
-impl<'de> Deserialize<'de> for DetailEnvelope {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
+struct EnvelopeSeed<'a>(Option<&'a str>);
+
+impl<'de> DeserializeSeed<'de> for EnvelopeSeed<'_> {
+    type Value = DetailEnvelope;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V<'a>(Option<&'a str>);
+        impl<'de> Visitor<'de> for V<'_> {
             type Value = DetailEnvelope;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a JSON object")
@@ -1282,7 +1326,9 @@ impl<'de> Deserialize<'de> for DetailEnvelope {
                         "status_msg" => env.status_msg = map.next_value::<OptString>()?.0,
                         "message" => env.message = map.next_value::<OptString>()?.0,
                         "aweme_detail" => env.aweme_detail = map.next_value::<OptAweme>()?.0,
-                        "aweme_details" => env.aweme_details = map.next_value::<AwemeVec>()?.0,
+                        "aweme_details" => {
+                            env.aweme_details = map.next_value_seed(AwemeVecSeed(self.0))?;
+                        }
                         other => {
                             if !env.root.assign_field(other, &mut map)? {
                                 let _ = map.next_value::<IgnoredAny>()?;
@@ -1294,14 +1340,27 @@ impl<'de> Deserialize<'de> for DetailEnvelope {
             }
         }
         // Only accept top-level JSON objects (matching `Value::is_object()`).
-        deserializer.deserialize_map(V)
+        deserializer.deserialize_map(V(self.0))
     }
 }
 
 /// Parses a raw TikTok `/aweme/v1/aweme/detail/` JSON body into a typed
 /// `DetailEnvelope` without building an intermediate `serde_json::Value` DOM.
 pub fn parse_envelope(bytes: &[u8]) -> Option<DetailEnvelope> {
-    serde_json::from_slice::<DetailEnvelope>(bytes).ok()
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let env = EnvelopeSeed(None).deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    Some(env)
+}
+
+/// Parses a raw TikTok `/aweme/v1/aweme/detail/` JSON body, retaining only
+/// the matching `target_id` record from `aweme_details` to avoid materializing
+/// unrelated records.
+pub fn parse_envelope_for(bytes: &[u8], target_id: &str) -> Option<DetailEnvelope> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let env = EnvelopeSeed(Some(target_id)).deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    Some(env)
 }
 
 /// Parses a single TikTok aweme JSON object directly from raw bytes.

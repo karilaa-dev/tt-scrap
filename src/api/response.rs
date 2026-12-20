@@ -14,7 +14,7 @@ use axum::{
 use bytes::BytesMut;
 use serde::Serialize;
 use serde_json::{json, value::RawValue};
-use std::{convert::Infallible, fmt::Write as _, io::Write as _, sync::Arc};
+use std::{convert::Infallible, fmt::Write as _, io::Write as _, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -232,8 +232,14 @@ impl Reply {
             Body::empty()
         } else if let Some(buffer) = self.file {
             log.wire = status;
+            let deadline = Instant::now() + Duration::from_secs(300);
             Body::from_stream(async_stream::stream! {
                 while log.bytes < size {
+                    if Instant::now() >= deadline {
+                        log.finish(504, "stream_timeout");
+                        yield Err(Error::timeout());
+                        break;
+                    }
                     match buffer.next_chunk(log.bytes, CHUNK).await {
                         Ok(data) if !data.is_empty() => {
                             log.bytes += data.len() as u64;

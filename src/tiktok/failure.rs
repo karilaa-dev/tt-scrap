@@ -136,13 +136,14 @@ pub async fn detail_response(
     response: MediaResponse,
     limit: usize,
     idle: Duration,
+    target_id: &str,
 ) -> Result<super::detail::DetailEnvelope> {
     let status = response.response.status();
     let headers = response.response.headers();
     let blocked = !net::header(headers, "tt_block").is_empty();
     let retry = net::retry_after(net::header(headers, "retry-after"));
     let data = match response.read(limit, idle).await {
-        Ok(b) => super::detail::parse_envelope(&b),
+        Ok(b) => super::detail::parse_envelope_for(&b, target_id),
         Err(e) if e.status == 504 => return Err(e),
         Err(_) => None,
     };

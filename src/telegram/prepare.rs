@@ -6,7 +6,7 @@ use crate::{
     Error, Result,
     download::Batch,
     media::{MediaFile, Mode},
-    model::{Kind, Post, Route},
+    model::{Asset, Details, Kind, Post, Route},
     operation::Operation,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -33,6 +33,16 @@ fn jpeg_document(kind: Kind, document: bool, file: &MediaFile) -> bool {
     document && kind == Kind::Image && file.mime == "image/webp"
 }
 
+fn prefetch_cover_asset(post: &Post) -> Option<&Arc<Asset>> {
+    match &post.details {
+        Details::TikTok { .. } => post.cover.as_ref(),
+        Details::Instagram { media, .. } => media
+            .first()
+            .and_then(|m| m.thumbnail.as_ref())
+            .or(post.cover.as_ref()),
+    }
+}
+
 impl Telegram {
     pub(super) fn spawn_cover_prefetch(
         self: &Arc<Self>,
@@ -44,7 +54,7 @@ impl Telegram {
         {
             return;
         }
-        let Some(cover) = post.cover.as_ref() else {
+        let Some(cover) = prefetch_cover_asset(post) else {
             return;
         };
         let cover_id = cover.asset_id;
@@ -286,5 +296,68 @@ impl Telegram {
         out.into_iter()
             .map(|v| v.ok_or_else(Error::internal))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::InstagramMedia;
+    use chrono::Utc;
+    use tokio::time::Instant;
+
+    fn dummy_asset(kind: Kind) -> Arc<Asset> {
+        let id = Uuid::new_v4();
+        Arc::new(Asset {
+            asset_id: id,
+            kind,
+            position: 0,
+            download_url: format!("/v1/assets/{id}"),
+            filename: "f.jpg".into(),
+            content_type: None,
+            expires_at: Utc::now(),
+        })
+    }
+
+    #[test]
+    fn instagram_prefetch_uses_media_thumbnail_id_matching_delivery_plan() {
+        let cover = dummy_asset(Kind::Cover);
+        let thumb = dummy_asset(Kind::Thumbnail);
+        let video = dummy_asset(Kind::Video);
+        let post = Post {
+            extraction_id: Uuid::new_v4(),
+            source_id: "shortcode".into(),
+            creator_username: None,
+            content_type: "video",
+            cover: Some(cover.clone()),
+            width: Some(720),
+            height: Some(1280),
+            duration_seconds: Some(10),
+            likes: None,
+            views: None,
+            music: None,
+            expires_at: Utc::now(),
+            expiry: Instant::now(),
+            details: Details::Instagram {
+                method: "app",
+                caption: None,
+                comments: None,
+                created_at: None,
+                third_party_download_eligible: None,
+                media: vec![InstagramMedia {
+                    position: 0,
+                    media_type: Kind::Video,
+                    quality: None,
+                    width: Some(720),
+                    height: Some(1280),
+                    duration_seconds: Some(10),
+                    asset: video,
+                    thumbnail: Some(thumb.clone()),
+                }],
+            },
+        };
+        let selected = prefetch_cover_asset(&post).unwrap();
+        assert_eq!(selected.asset_id, thumb.asset_id);
+        assert_ne!(selected.asset_id, cover.asset_id);
     }
 }

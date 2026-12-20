@@ -237,6 +237,13 @@ impl Telegram {
                     event.stage = "upload";
                     event.attempts += 1;
                     let call = result?;
+                    if call.ok {
+                        return Err(Error::new(
+                            "telegram_network_error",
+                            "Telegram responded before upload verification completed",
+                            502,
+                        ));
+                    }
                     event.record(&call);
                     return Response::collect(vec![call]);
                 }

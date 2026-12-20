@@ -194,6 +194,8 @@ async fn run(cfg: Arc<Config>) -> Startup {
     result
 }
 
+const MAX_INBOUND_CONNECTIONS: usize = 1024;
+
 async fn serve(
     listener: TcpListener,
     router: Router,
@@ -201,17 +203,32 @@ async fn serve(
     stop: impl Future<Output = Startup>,
 ) -> Startup {
     let drain = CancellationToken::new();
+    let connections = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
     let mut tasks = JoinSet::new();
     tokio::pin!(stop);
     let reason = loop {
+        let permit = tokio::select! {
+            biased;
+            result = &mut stop => break result,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+            permit = connections.clone().acquire_owned() => match permit {
+                Ok(p) => p,
+                Err(_) => break Ok(()),
+            },
+        };
         tokio::select! {
             biased;
             result = &mut stop => break result,
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
             connection = listener.accept() => match connection {
                 Ok((stream, _)) => {
                     let _ = stream.set_nodelay(true);
-                    tasks.spawn(connection::serve(stream, router.clone(), drain.clone()));
+                    let router = router.clone();
+                    let drain = drain.clone();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        connection::serve(stream, router, drain).await;
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => continue,
                 Err(_) => {

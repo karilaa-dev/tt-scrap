@@ -23,6 +23,10 @@ use tokio::sync::Notify;
 pub const CHUNK: usize = 128 << 10;
 const MP4_MOOV_LIMIT: u64 = 8 << 20;
 const MP4_MAX_BOXES: usize = 10000;
+const MAX_MEMORY_SEGMENTS: usize = 2048;
+const SEGMENT_META_BYTES: u64 = 128;
+const COALESCE_LIMIT: usize = 4096;
+const COALESCE_TARGET: usize = 8192;
 
 #[derive(Clone)]
 pub struct Store(Arc<Budget>);
@@ -668,18 +672,57 @@ impl Writer {
             let expected = s.expected;
             let fixed = expected.is_some();
             let ready_before = s.ready;
-            let State { backing, mp4, .. } = &mut *s;
+            let State {
+                backing,
+                mp4,
+                read_hint,
+                reclaimed,
+                ..
+            } = &mut *s;
             match backing {
                 Backing::Writable(m) => {
-                    if fixed || m.reservation.grow(end) {
-                        let tracked = track(data, &m.reservation);
+                    let has_reclaimed = *reclaimed > 0;
+                    if has_reclaimed && m.ready.len() >= MAX_MEMORY_SEGMENTS {
+                        let empty_prefix =
+                            m.ready.iter().take_while(|seg| seg.data.is_empty()).count();
+                        if empty_prefix > 1 {
+                            let drop_n = empty_prefix - 1;
+                            m.ready.drain(..drop_n);
+                            *read_hint = read_hint.saturating_sub(drop_n);
+                        }
+                    }
+                    let coalesce = offset == ready_before
+                        && data.len() <= COALESCE_LIMIT
+                        && m.ready.last().is_some_and(|last| {
+                            !last.data.is_empty()
+                                && last.end == offset
+                                && last.data.len() + data.len() <= COALESCE_TARGET
+                        });
+                    let seg_count = m.ready.len() + m.pending.len() + usize::from(!coalesce);
+                    let meta = seg_count.saturating_sub(16) as u64 * SEGMENT_META_BYTES;
+                    let target = end.max(expected.unwrap_or(0)).saturating_add(meta);
+                    let fits_segs = seg_count <= MAX_MEMORY_SEGMENTS || has_reclaimed;
+                    let fits_budget =
+                        (fixed && meta == 0) || m.reservation.grow(target) || has_reclaimed;
+                    if fits_segs && fits_budget {
                         m.stored += end - offset;
                         if offset == ready_before {
-                            m.ready.push(Segment {
-                                start: offset,
-                                end,
-                                data: tracked,
-                            });
+                            if coalesce {
+                                let last = m.ready.last_mut().unwrap();
+                                let mut combined =
+                                    BytesMut::with_capacity(last.data.len() + data.len());
+                                combined.extend_from_slice(&last.data);
+                                combined.extend_from_slice(&data);
+                                last.data = track(combined.freeze(), &m.reservation);
+                                last.end = end;
+                            } else {
+                                let tracked = track(data, &m.reservation);
+                                m.ready.push(Segment {
+                                    start: offset,
+                                    end,
+                                    data: tracked,
+                                });
+                            }
                             let mut cursor = end;
                             while let Some(entry) = m.pending.first_entry() {
                                 if *entry.key() != cursor {
@@ -702,6 +745,7 @@ impl Writer {
                             drop(s);
                             inner.changed.notify_waiters();
                         } else {
+                            let tracked = track(data, &m.reservation);
                             m.pending.insert(offset, tracked);
                             let published = s.publish(offset, end);
                             debug_assert!(!published);
@@ -720,6 +764,9 @@ impl Writer {
                     let f = m.reservation.store.temp()?;
                     for seg in &m.ready {
                         write_file(&f, &seg.data, seg.start)?;
+                    }
+                    for (&seg_start, seg_data) in &m.pending {
+                        write_file(&f, seg_data, seg_start)?;
                     }
                     drop(m);
                     Arc::new(f)
@@ -1286,5 +1333,35 @@ mod tests {
         w.write(0, Bytes::from(bad)).await.unwrap();
         w.seal().unwrap();
         assert!(crate::media::mp4::dimensions(&w.buffer).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tiny_chunks_coalesce_and_excess_segments_spill_cleanly() {
+        let store = Store::new(&Config::fixture());
+        let w = store.open(None).await.unwrap();
+        let mut expected = Vec::new();
+        for i in 0..3000u64 {
+            let chunk = format!("{i:08}");
+            expected.extend_from_slice(chunk.as_bytes());
+            w.write(i * 8, Bytes::from(chunk)).await.unwrap();
+        }
+        // Coalescing collapses 3000 tiny 8-byte chunks into a handful of segments in RAM.
+        {
+            let s = w.buffer.0.state.lock();
+            let Backing::Writable(m) = &s.backing else {
+                panic!("expected Writable after coalescing");
+            };
+            assert!(
+                m.ready.len() < 16,
+                "expected coalesced segments, got {}",
+                m.ready.len()
+            );
+        }
+        assert_eq!(w.seal().unwrap(), expected.len() as u64);
+        w.verify().unwrap();
+        assert_eq!(
+            w.buffer.chunk(0, expected.len()).await.unwrap().as_ref(),
+            expected.as_slice()
+        );
     }
 }

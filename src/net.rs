@@ -6,6 +6,7 @@ use std::{
     borrow::Borrow,
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -139,6 +140,19 @@ impl Transport {
 
     pub fn open(proxy: &str, limit: usize) -> Result<Self> {
         Ok(Self::new(client(proxy, limit)?, limit))
+    }
+
+    /// Open a transport for upstream media fetches. Direct (non-proxied)
+    /// transports enforce public-IP DNS resolution in non-test builds so
+    /// untrusted media URLs or redirects cannot reach internal addresses.
+    pub fn open_media(proxy: &str, limit: usize) -> Result<Self> {
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut builder = client_builder(proxy, limit)?;
+        #[cfg(not(test))]
+        if proxy.is_empty() {
+            builder = builder.dns_resolver(Arc::new(PublicDns));
+        }
+        Ok(Self::new(builder.build()?, limit))
     }
 
     fn slots(&self, url: &Url) -> Arc<Semaphore> {
@@ -288,6 +302,107 @@ pub fn https(url: &Url) -> bool {
         && url.has_host()
         && url.username().is_empty()
         && url.password().is_none()
+}
+
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => is_public_v6(v6),
+    }
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || o[0] >= 240)
+}
+
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_v4(v4);
+    }
+    let s = ip.segments();
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] == 0x2001 && s[1] == 0x0db8))
+}
+
+pub fn is_safe_media_host(host: &str) -> bool {
+    let trimmed = host.trim_matches(['[', ']']).trim_end_matches('.');
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return is_public_ip(ip);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !(lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal"))
+}
+
+pub fn valid_media_url(url: &Url, https_only: bool) -> bool {
+    let scheme_ok = if https_only {
+        url.scheme() == "https"
+    } else {
+        matches!(url.scheme(), "http" | "https")
+    };
+    if !scheme_ok || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    #[cfg(not(test))]
+    if !is_safe_media_host(host) {
+        return false;
+    }
+    let _ = host;
+    true
+}
+
+#[cfg(not(test))]
+struct PublicDns;
+
+#[cfg(not(test))]
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            if !is_safe_media_host(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "blocked non-public media host",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "blocked non-public media IP",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 pub struct MediaResponse {
@@ -451,5 +566,43 @@ mod tests {
         ] {
             assert!(endpoint(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn media_host_and_ip_policy_blocks_private_addresses() {
+        for blocked in [
+            "localhost",
+            "api.localhost",
+            "service.internal",
+            "printer.local",
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "[::1]",
+            "[fc00::1]",
+            "[fe80::1]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:169.254.169.254]",
+        ] {
+            assert!(!is_safe_media_host(blocked), "{blocked} must be blocked");
+        }
+        for allowed in [
+            "scontent.cdninstagram.com",
+            "v16-webapp.tiktok.com",
+            "1.1.1.1",
+        ] {
+            assert!(is_safe_media_host(allowed), "{allowed} must be allowed");
+        }
+        assert!(!valid_media_url(
+            &Url::parse("http://scontent.cdninstagram.com/a.jpg").unwrap(),
+            true
+        ));
+        assert!(valid_media_url(
+            &Url::parse("https://scontent.cdninstagram.com/a.jpg").unwrap(),
+            true
+        ));
     }
 }

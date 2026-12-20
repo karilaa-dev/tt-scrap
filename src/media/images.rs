@@ -30,6 +30,7 @@ use zune_core::{
 };
 
 const MAX_PIXELS: u64 = 100_000_000;
+const MAX_ENCODED_IMAGE_BYTES: u64 = 64 << 20;
 const PHOTO_LIMIT: u64 = 10 << 20;
 const UNIT: u64 = 4096;
 
@@ -59,28 +60,36 @@ pub struct Processor {
     slots: Arc<Semaphore>,
     memory: Arc<Semaphore>,
     capacity: u32,
+    max_cost: u64,
 }
 impl Processor {
     pub fn new(cfg: &Config) -> Self {
         let capacity = units(cfg.image_memory);
+        let max_cost = cfg.image_memory.saturating_mul(2).max(128 << 20);
         Self {
             slots: Arc::new(Semaphore::new(cfg.image_workers)),
             memory: Arc::new(Semaphore::new(capacity as usize)),
             capacity,
+            max_cost,
         }
     }
     pub async fn prepare(&self, file: MediaFile, mode: Mode) -> Result<MediaFile> {
+        if file.size == 0 || file.size > MAX_ENCODED_IMAGE_BYTES {
+            return Err(invalid());
+        }
         let slot = self
             .slots
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| Error::internal())?;
-        // For in-memory non-HEIF images, header inspection touches only a few
-        // hundred bytes in RAM; run it inline to eliminate a blocking-pool hop.
+        // For contiguous in-memory non-HEIF images, header inspection is
+        // zero-copy and touches only a few hundred bytes; multi-segment and
+        // disk-backed inputs stream headers via BufReader without copying.
         let (slot, file, info) = match file.data.memory()? {
-            Some(mem) if !is_heif_prefix(&mem) => {
-                let info = Info::read_memory(&mem, file.size, mode)?;
+            Some(mem) if !is_heif_prefix(&mem) && mem.as_single_slice().is_some() => {
+                let slice = mem.as_single_slice().unwrap();
+                let info = Info::read_memory(slice, file.size, mode)?;
                 (slot, file, info)
             }
             _ => tokio::task::spawn_blocking(move || {
@@ -90,6 +99,9 @@ impl Processor {
             .await
             .map_err(|_| invalid())??,
         };
+        if info.cost > self.max_cost {
+            return Err(invalid());
+        }
         // An image larger than the budget gets the entire pool exclusively.
         let need = units(info.cost).min(self.capacity);
         let permit = match self.memory.clone().try_acquire_many_owned(need) {
@@ -292,72 +304,35 @@ impl Info {
         })
     }
 
-    fn read_memory(mem: &ReadyMemory, size: u64, mode: Mode) -> Result<Self> {
-        let mut prefix = [0u8; 32];
-        let n = mem.len().min(32) as usize;
-        if !mem.read_exact_at(0, &mut prefix[..n]) {
-            return Err(invalid());
-        }
-        let mime = detect(&prefix[..n], Kind::Image)
+    fn read_memory(slice: &[u8], size: u64, mode: Mode) -> Result<Self> {
+        let n = slice.len().min(32);
+        let prefix = &slice[..n];
+        let mime = detect(prefix, Kind::Image)
             .filter(|s| s.starts_with("image/"))
             .ok_or_else(invalid)?;
-        let format = image::guess_format(&prefix[..n]).map_err(|_| invalid())?;
+        let format = image::guess_format(prefix).map_err(|_| invalid())?;
         let mut native = matches!(mime, "image/jpeg" | "image/png" | "image/webp");
         let mut progressive = false;
-        let single = mem.as_single_slice();
         let (width, height) = match format {
             ImageFormat::Jpeg => {
-                let (w, h, p) = if let Some(slice) = single {
-                    jpeg_dimensions_slice(slice).ok_or_else(invalid)?
-                } else {
-                    let head = mem
-                        .slice_or_copy(0, mem.len().min(65536) as usize)
-                        .ok_or_else(invalid)?;
-                    match jpeg_dimensions_slice(&head) {
-                        Some(v) => v,
-                        None => {
-                            let full = mem
-                                .slice_or_copy(0, mem.len() as usize)
-                                .ok_or_else(invalid)?;
-                            jpeg_dimensions_slice(&full).ok_or_else(invalid)?
-                        }
-                    }
-                };
+                let (w, h, p) = jpeg_dimensions_slice(slice).ok_or_else(invalid)?;
                 progressive = p;
                 (w, h)
             }
             ImageFormat::Png => {
-                let data = match single {
-                    Some(slice) => Cow::Borrowed(slice),
-                    None => mem
-                        .slice_or_copy(0, mem.len() as usize)
-                        .ok_or_else(invalid)?,
-                };
-                let decoder = image::codecs::png::PngDecoder::new(Cursor::new(data.as_ref()))
+                let decoder = image::codecs::png::PngDecoder::new(Cursor::new(slice))
                     .map_err(|_| invalid())?;
                 native = !decoder.is_apng().map_err(|_| invalid())?;
                 decoder.dimensions()
             }
             ImageFormat::WebP => {
-                let data = match single {
-                    Some(slice) => Cow::Borrowed(slice),
-                    None => mem
-                        .slice_or_copy(0, mem.len() as usize)
-                        .ok_or_else(invalid)?,
-                };
-                let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(data.as_ref()))
+                let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(slice))
                     .map_err(|_| invalid())?;
                 native = !decoder.has_animation();
                 decoder.dimensions()
             }
             f => {
-                let data = match single {
-                    Some(slice) => Cow::Borrowed(slice),
-                    None => mem
-                        .slice_or_copy(0, mem.len() as usize)
-                        .ok_or_else(invalid)?,
-                };
-                let mut reader = ImageReader::with_format(Cursor::new(data.as_ref()), f);
+                let mut reader = ImageReader::with_format(Cursor::new(slice), f);
                 reader.limits(limits(MAX_PIXELS * 8));
                 reader.into_dimensions().map_err(|_| invalid())?
             }
@@ -370,7 +345,7 @@ impl Info {
                 format: Some(format),
                 native,
                 progressive,
-                prefix: &prefix[..n],
+                prefix,
             },
             size,
             mode,
@@ -446,9 +421,15 @@ impl Info {
                     .ok_or_else(invalid)?
             }
         } else {
-            let mut reader = data.reader()?;
+            let reader = data.reader()?;
             let mut raw = Vec::new();
-            reader.read_to_end(&mut raw).map_err(|_| invalid())?;
+            reader
+                .take(MAX_ENCODED_IMAGE_BYTES + 1)
+                .read_to_end(&mut raw)
+                .map_err(|_| invalid())?;
+            if raw.len() as u64 > MAX_ENCODED_IMAGE_BYTES {
+                return Err(invalid());
+            }
             Cow::Owned(raw)
         };
         let options = DecoderOptions::default()

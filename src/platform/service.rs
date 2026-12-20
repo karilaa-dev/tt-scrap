@@ -131,12 +131,42 @@ impl Service {
         })
         .await?
     }
+    fn post_assets_live(&self, post: &Post) -> bool {
+        if let Some(cover) = &post.cover
+            && self.assets.get_id(cover.asset_id).is_err()
+        {
+            return false;
+        }
+        if let Some(music) = &post.music {
+            if let Some(audio) = &music.audio
+                && self.assets.get_id(audio.asset_id).is_err()
+            {
+                return false;
+            }
+            if let Some(cover) = &music.cover
+                && self.assets.get_id(cover.asset_id).is_err()
+            {
+                return false;
+            }
+        }
+        match &post.details {
+            crate::model::Details::TikTok { media } => {
+                media.iter().all(|a| self.assets.get_id(a.asset_id).is_ok())
+            }
+            crate::model::Details::Instagram { media, .. } => media.iter().all(|m| {
+                self.assets.get_id(m.asset.asset_id).is_ok()
+                    && m.thumbnail
+                        .as_ref()
+                        .is_none_or(|t| self.assets.get_id(t.asset_id).is_ok())
+            }),
+        }
+    }
+
     pub async fn tiktok(&self, raw: &str, refresh: bool, op: &Operation) -> Result<Extraction> {
         let r = self.resolver.resolve(raw, refresh, op).await?;
         let id = &r.source_id;
-        let post = self
-            .tt_posts
-            .lookup(id, refresh, || async {
+        let fetch = |force: bool| {
+            self.tt_posts.lookup(id, force, || async {
                 let post = self
                     .tiktok_detail(id, &r.resolved_url, op, |route, data| {
                         normalize::tiktok_aweme(
@@ -153,7 +183,17 @@ impl Service {
                     .insert_key(post.extraction_id, post.clone(), until);
                 Ok((post, until))
             })
-            .await?;
+        };
+        let mut post = fetch(refresh).await?;
+        if !refresh {
+            if !self.post_assets_live(&post) {
+                post = fetch(true).await?;
+            } else {
+                let until = post.expiry.min(Instant::now() + self.cfg.metadata_ttl);
+                self.tt_extractions
+                    .insert_key(post.extraction_id, post.clone(), until);
+            }
+        }
         Ok(Extraction {
             source_url: r.source_url.clone(),
             resolved_url: r.resolved_url.clone(),
@@ -220,9 +260,8 @@ impl Service {
         } else {
             link.normalized.clone()
         };
-        let post = self
-            .ig_posts
-            .lookup(&key, refresh, || async {
+        let fetch = |force: bool| {
+            self.ig_posts.lookup(&key, force, || async {
                 let mut result = self.attempt(&link, legacy).await;
                 if !legacy
                     && self.cfg.legacy_fallback
@@ -240,7 +279,16 @@ impl Service {
                     .insert_key(post.extraction_id, post.clone(), until);
                 Ok((post, until))
             })
-            .await?;
+        };
+        let mut post = fetch(refresh).await?;
+        if !refresh {
+            if !self.post_assets_live(&post) {
+                post = fetch(true).await?;
+            } else {
+                self.ig_extractions
+                    .insert_key(post.extraction_id, post.clone(), post.expiry);
+            }
+        }
         Ok(Extraction {
             source_url: raw.into(),
             resolved_url: link.normalized,

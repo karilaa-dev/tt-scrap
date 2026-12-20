@@ -38,8 +38,9 @@ async fn delivery_commit_waits_for_the_verified_tail_and_consumed_notice() {
     let mut rx = op.observe();
     assert_eq!(rx.recv().await.unwrap().stage, "admission");
     let (tx, hold) = oneshot::channel();
+    let committed = Arc::new(AtomicBool::new(false));
     let multipart = Multipart::new(Fields::new(), vec![upload(HOLD + 33)]).unwrap();
-    let mut stream = Box::pin(multipart.stream(Some(hold), op.clone()));
+    let mut stream = Box::pin(multipart.stream(Some(hold), op.clone(), committed.clone()));
     assert!(stream.next().await.unwrap().is_ok());
     assert_eq!(stream.next().await.unwrap().unwrap().len(), 33);
     op.start_upload();
@@ -64,8 +65,9 @@ async fn canceled_preparation_and_full_upload_queue_never_commit() {
     rx.recv().await.unwrap();
     let (tx, hold) = oneshot::channel();
     drop(tx);
+    let committed = Arc::new(AtomicBool::new(false));
     let multipart = Multipart::new(Fields::new(), vec![upload(256)]).unwrap();
-    let mut stream = Box::pin(multipart.stream(Some(hold), op.clone()));
+    let mut stream = Box::pin(multipart.stream(Some(hold), op.clone(), committed));
     op.start_upload();
     assert!(stream.next().await.unwrap().is_ok());
     assert!(stream.next().await.unwrap().is_err());
@@ -196,4 +198,66 @@ async fn warm_shards_opens_idle_connections_and_skips_recently_used() {
     // Recently-warmed shards are skipped on idle sweeps.
     warm_shards(&client.pool, &get_me, client.started, false).await;
     assert_eq!(hits.load(Ordering::SeqCst), POOL_SHARDS);
+}
+
+#[tokio::test]
+async fn premature_telegram_success_before_tail_commit_is_rejected_while_early_4xx_still_works() {
+    let server = Server::new(Router::new().fallback(|r: Request| async move {
+        // Respond immediately without reading the streamed multipart tail.
+        match r.uri().path() {
+            "/botfixture/early_ok" => {
+                (StatusCode::OK, r#"{"ok":true,"result":{"message_id":99}}"#).into_response()
+            }
+            "/botfixture/early_reject" => (
+                StatusCode::BAD_REQUEST,
+                r#"{"ok":false,"error_code":400,"description":"Bad Request"}"#,
+            )
+                .into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }))
+    .await;
+    let mut cfg = Config::fixture();
+    cfg.bot_token = "fixture".into();
+    cfg.telegram_url = server.url.clone();
+    let client = Client::new(Arc::new(cfg)).unwrap();
+
+    // Early 200 ok:true while hold is still unreleased MUST fail closed and NEVER confirm.
+    let op = budget();
+    let (_tx, hold) = oneshot::channel();
+    let err = client
+        .call(
+            &op,
+            "early_ok",
+            Fields::new(),
+            vec![upload(HOLD + 64)],
+            Some(hold),
+        )
+        .await
+        .err()
+        .expect("premature success must fail closed");
+    assert_eq!(err.code, "telegram_network_error");
+    let t = op.finish(err.status, "failed", err.code).unwrap();
+    assert_eq!(t.delivery_state, Delivery::Uncommitted);
+    assert!(t.safe_to_retry);
+
+    // Early 400 rejection while hold is unreleased MUST still short-circuit as rejected.
+    let op = budget();
+    let (_tx, hold) = oneshot::channel();
+    let call = client
+        .call(
+            &op,
+            "early_reject",
+            Fields::new(),
+            vec![upload(HOLD + 64)],
+            Some(hold),
+        )
+        .await
+        .unwrap();
+    assert!(!call.ok);
+    assert_eq!(call.status, 400);
+    let reply = Response::collect(vec![call]).unwrap();
+    let t = op.finish(reply.status, reply.outcome, "").unwrap();
+    assert_eq!(t.delivery_state, Delivery::Rejected);
+    assert!(t.safe_to_retry);
 }

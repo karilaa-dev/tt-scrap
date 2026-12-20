@@ -19,7 +19,7 @@ make build
 ./bin/tt-scrap
 ```
 
-Instagram uses the app backend by default. Import accounts through the API or mount a private session manifest or directory. The legacy method and optional fallback require `RAPIDAPI_KEY`. See [Instagram setup](docs/instagram-app.md) and the [account-import guide](docs/instagram-account-imports.md).
+Instagram uses the app backend by default. Mount a private session manifest or directory to seed accounts. The legacy method and optional fallback require `RAPIDAPI_KEY`. See [Instagram setup](docs/instagram-app.md).
 
 ## API
 
