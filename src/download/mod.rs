@@ -11,8 +11,8 @@ use crate::{
     net::{self, MediaResponse},
     operation::Operation,
     platform::Service,
-    spool::{Store, Writer},
-    tiktok::failure,
+    spool::{Buffer, Store, Writer},
+    tiktok::{failure, session::app_host},
 };
 use parking_lot::Mutex;
 use reqwest::{
@@ -104,6 +104,109 @@ impl Downloader {
                 return done;
             }
         }
+    }
+
+    /// Lightweight lease-free cover fetch for background thumbnail prefetch.
+    /// Never locks a TikTok identity or Instagram account slot, and skips any
+    /// TikTok app-API host URLs so signing/cookies stay exclusively on leased
+    /// transfers.
+    pub async fn fetch_cover(
+        &self,
+        source: &Source,
+        max_bytes: usize,
+        wait: Duration,
+    ) -> Option<MediaFile> {
+        let cap = if self.service.cfg.max_bytes > 0 {
+            max_bytes.min(self.service.cfg.max_bytes as usize)
+        } else {
+            max_bytes
+        };
+        let mut headers = HeaderMap::with_capacity(3);
+        headers.insert("accept-encoding", HeaderValue::from_static("identity"));
+        let (transport, is_tiktok) = match &*source.route {
+            Route::TikTok {
+                identity,
+                user_agent,
+                referer,
+            } => {
+                if let Ok(v) = user_agent.parse() {
+                    headers.insert("user-agent", v);
+                }
+                if let Ok(v) = referer.parse() {
+                    headers.insert("referer", v);
+                }
+                let t = self
+                    .service
+                    .tt
+                    .media_transport(identity)
+                    .unwrap_or_else(|| self.direct.clone());
+                (t, true)
+            }
+            Route::Instagram(id) => {
+                headers.insert("user-agent", HeaderValue::from_static(net::BROWSER));
+                let t = self
+                    .service
+                    .ig
+                    .media_transport(id)
+                    .unwrap_or_else(|| self.direct.clone());
+                (t, false)
+            }
+            Route::Legacy => {
+                headers.insert("user-agent", HeaderValue::from_static(net::BROWSER));
+                (self.direct.clone(), false)
+            }
+        };
+        for raw in &source.urls {
+            let Ok(mut url) = Url::parse(raw) else {
+                continue;
+            };
+            let fetched = timeout(wait, async {
+                for _ in 0..5 {
+                    if !matches!(url.scheme(), "http" | "https")
+                        || !url.username().is_empty()
+                        || url.password().is_some()
+                        || (is_tiktok && app_host(&url))
+                    {
+                        return None;
+                    }
+                    let res = transport
+                        .send(|c| c.get(url.clone()).headers(headers.clone()))
+                        .await
+                        .ok()?;
+                    let status = res.status().as_u16();
+                    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                        let loc = net::header(res.headers(), "location");
+                        if loc.is_empty() {
+                            return None;
+                        }
+                        url = url.join(loc).ok()?;
+                        continue;
+                    }
+                    if status != 200 {
+                        return None;
+                    }
+                    let bytes = net::read_limited(res, cap).await.ok()?;
+                    if bytes.is_empty() {
+                        return None;
+                    }
+                    let mime = media::detect(&bytes[..bytes.len().min(512)], Kind::Cover)?;
+                    return Some(MediaFile {
+                        size: bytes.len() as u64,
+                        data: Buffer::from_bytes(bytes),
+                        filename: media::filename(&source.asset.filename, mime),
+                        mime,
+                    });
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten();
+            if fetched.is_some() {
+                return fetched;
+            }
+        }
+        None
     }
 }
 

@@ -4,6 +4,7 @@ use crate::{
     test_support::{self, Server, TestDb},
 };
 use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tower::ServiceExt;
@@ -11,8 +12,12 @@ use uuid::Uuid;
 
 const RESOLVE: &str = "/v1/tiktok/resolutions";
 const EXTRACT: &str = "/v1/tiktok/extractions";
-const MUSIC: &str = "/v1/tiktok/music";
+const AUTO_EXTRACT: &str = "/v1/extractions";
+const DOWNLOAD: &str = "/v1/downloads";
+const TT_DOWNLOAD: &str = "/v1/tiktok/downloads";
+const IG_DOWNLOAD: &str = "/v1/instagram/downloads";
 const SEND: &str = "/v1/tiktok/telegram-deliveries";
+const AUTO_SEND: &str = "/v1/telegram-deliveries";
 const INPUT: &str = r#"{"url":" HTTPS://WWW.TIKTOK.COM:443/@x/video/1234567890123456789 "}"#;
 const AUTH: &str = "bEaReR fixture-api-key-only";
 
@@ -148,42 +153,71 @@ async fn public_http_contract_and_preflight_failures() {
             "validation_error",
         ),
         ("POST", EXTRACT, true, "{}", 422, "validation_error"),
+        ("POST", AUTO_EXTRACT, true, "{}", 422, "validation_error"),
         (
             "POST",
-            MUSIC,
+            AUTO_EXTRACT,
             true,
-            r#"{"video_id":1e999999999}"#,
+            r#"{"url":"https://example.com/post/1"}"#,
+            400,
+            "invalid_link",
+        ),
+        (
+            "POST",
+            DOWNLOAD,
+            true,
+            r#"{"url":"https://www.tiktok.com/@x/video/123","index":-1}"#,
             422,
             "validation_error",
         ),
         (
             "POST",
-            MUSIC,
+            AUTO_SEND,
             true,
-            r#"{"video_id":0}"#,
-            422,
-            "validation_error",
+            r#"{"source":{"url":"https://www.tiktok.com/@x/video/123"},"telegram":{"chat_id":1}}"#,
+            503,
+            "service_not_configured",
         ),
         (
             "POST",
-            MUSIC,
+            "/v1/tiktok/music",
             true,
-            r#"{"video_id":"1/1"}"#,
-            422,
-            "validation_error",
+            r#"{"video_id":123}"#,
+            404,
+            "Not Found",
         ),
-        ("GET", PROFILES, true, "", 200, "profiles"),
-        ("GET", ACCOUNTS, true, "", 200, r#""accounts":[]"#),
-        ("POST", IMPORT, false, "{", 401, "authentication_required"),
-        ("POST", IMPORT, true, "{", 422, "validation_error"),
-        ("GET", PREPARATION, true, "", 200, r#""state":"idle""#),
+        (
+            "GET",
+            "/v1/instagram/device-profiles",
+            true,
+            "",
+            404,
+            "Not Found",
+        ),
+        ("GET", "/v1/instagram/accounts", true, "", 404, "Not Found"),
         (
             "POST",
-            PREPARATION,
+            "/v1/instagram/accounts/imports",
             true,
-            r#"{"bogus":1}"#,
-            422,
-            "validation_error",
+            "{}",
+            404,
+            "Not Found",
+        ),
+        (
+            "GET",
+            "/v1/tiktok/identities/preparations",
+            true,
+            "",
+            404,
+            "Not Found",
+        ),
+        (
+            "POST",
+            "/v1/tiktok/identities/preparations",
+            true,
+            "{}",
+            404,
+            "Not Found",
         ),
         (
             "POST",
@@ -230,13 +264,13 @@ async fn public_http_contract_and_preflight_failures() {
     );
     let (status, h, _) = execute(
         &app,
-        request("POST", "/v1/tiktok/music/?q=a%2Fb", false)
+        request("POST", "/v1/extractions/?q=a%2Fb", false)
             .body(Body::empty())
             .unwrap(),
     )
     .await;
     assert_eq!(status, 307);
-    assert_eq!(h["location"], "/v1/tiktok/music?q=a%2Fb");
+    assert_eq!(h["location"], "/v1/extractions?q=a%2Fb");
     for (mime, expected) in [
         ("application/json; charset=utf-8", 200),
         ("application/vnd.test+json", 200),
@@ -312,36 +346,77 @@ async fn extraction_download_and_confirmed_delivery_over_http() {
         return;
     };
     let count = Arc::new(AtomicUsize::new(0));
+    let cover_hits = Arc::new(AtomicUsize::new(0));
     let deliveries = count.clone();
-    let mock=Server::new(Router::new().fallback(move |r:Request|{
-        let deliveries=deliveries.clone();
+    let covers = cover_hits.clone();
+    let mut cover_jpg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut cover_jpg, 85)
+        .encode(&[180u8; 64 * 64 * 3], 64, 64, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    let cover_bytes = Bytes::from(cover_jpg);
+    let mock = Server::new(Router::new().fallback(move |r: Request| {
+        let deliveries = deliveries.clone();
+        let covers = covers.clone();
+        let cover_bytes = cover_bytes.clone();
         async move {
-            match r.uri().path(){
-                "/service/2/device_register/"=>r#"{"device_id_str":"1234567890123456","install_id_str":"2345678901234567"}"#.into_response(),
-                "/ms/get_seed"=>include_bytes!("../../tests/fixtures/sdk-seed.bin").as_slice().into_response(),
-                "/aweme/v1/aweme/detail/"=>{
-                    let host=r.headers()["host"].to_str().unwrap();
+            match r.uri().path() {
+                "/service/2/device_register/" => {
+                    r#"{"device_id_str":"1234567890123456","install_id_str":"2345678901234567"}"#
+                        .into_response()
+                }
+                "/ms/get_seed" => include_bytes!("../../tests/fixtures/sdk-seed.bin")
+                    .as_slice()
+                    .into_response(),
+                "/aweme/v1/aweme/detail/" => {
+                    let host = r.headers()["host"].to_str().unwrap();
                     axum::Json(json!({"aweme_detail":{
                         "aweme_id":"1234567890123456789",
-                        "music":{"title":"test","play_url":{"url_list":["https://cdn.example/track"]}},
-                        "video":{"duration":3100,"play_addr":{"url_list":[format!("http://{host}/video")]}}
-                    }})).into_response()
+                        "music":{"title":"test","play_url":{"url_list":[format!("http://{host}/audio")]}},
+                        "video":{
+                            "duration":3100,
+                            "cover":{"url_list":[format!("http://{host}/cover")]},
+                            "play_addr":{"url_list":[format!("http://{host}/video")]}
+                        }
+                    }}))
+                    .into_response()
                 }
-                "/video"=>([("content-type","video/mp4")],mp4::fixture(160_000)).into_response(),
-                "/botfixture/sendVideo"=>{
-                    let data=to_bytes(r.into_body(),2<<20).await.unwrap();
-                    assert!(String::from_utf8_lossy(&data).contains("attach://video_file"));
-                    deliveries.fetch_add(1,Ordering::SeqCst);
+                "/convert" => {
+                    let host = r.headers()["host"].to_str().unwrap();
+                    axum::Json(json!({
+                        "media":[{"type":"video","url":format!("http://{host}/video"),"thumbnail":format!("http://{host}/cover")}]
+                    }))
+                    .into_response()
+                }
+                "/video" => ([("content-type", "video/mp4")], mp4::fixture(160_000)).into_response(),
+                "/audio" => ([("content-type", "audio/mpeg")], b"ID3\x03\x00\x00\x00\x00\x00\x00mp3".as_slice()).into_response(),
+                "/cover" => {
+                    covers.fetch_add(1, Ordering::SeqCst);
+                    ([("content-type", "image/jpeg")], cover_bytes).into_response()
+                }
+                "/botfixture/sendVideo" => {
+                    let data = to_bytes(r.into_body(), 2 << 20).await.unwrap();
+                    let body = String::from_utf8_lossy(&data);
+                    assert!(body.contains("attach://video_file"));
+                    assert!(body.contains("attach://thumbnail_file"));
+                    deliveries.fetch_add(1, Ordering::SeqCst);
                     axum::Json(json!({"ok":true,"result":{"message_id":1}})).into_response()
                 }
-                _=>StatusCode::NOT_FOUND.into_response()
+                "/botfixture/sendAudio" => {
+                    let data = to_bytes(r.into_body(), 2 << 20).await.unwrap();
+                    assert!(String::from_utf8_lossy(&data).contains("attach://audio_file"));
+                    deliveries.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({"ok":true,"result":{"message_id":2}})).into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
             }
         }
-    })).await;
+    }))
+    .await;
     t.cfg.telegram_url = mock.url.clone();
     t.cfg.bot_token = "fixture".into();
     t.cfg.legacy_fallback = true;
     t.cfg.rapid_key = "fixture".into();
+    t.cfg.rapid_url = mock.url.clone();
     let s = test_support::service(t.cfg.clone(), &mock.url).await;
     let server = Server::new(router(s.clone(), CancellationToken::new()).unwrap()).await;
     let client = crate::net::client_builder("", 4)
@@ -382,16 +457,74 @@ async fn extraction_download_and_confirmed_delivery_over_http() {
     assert_eq!(download.headers()["cache-control"], "private, no-store");
     assert_eq!(download.headers()["content-type"], "video/mp4");
     assert_eq!(download.bytes().await.unwrap(), mp4);
-    let music = post(MUSIC)
-        .header("accept", operation::NDJSON)
-        .body(r#"{"video_id":1234567890123456789}"#)
+
+    // Auto-detecting extraction (both TikTok and Instagram)
+    let auto_tt: Value = post(AUTO_EXTRACT)
+        .body(INPUT)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(auto_tt["platform"], "tiktok");
+    assert_eq!(auto_tt["source_id"], "1234567890123456789");
+
+    let ig_url = "https://www.instagram.com/reel/DYm5N7px50o/";
+    let auto_ig: Value = client
+        .post(format!("{}{AUTO_EXTRACT}", server.url))
+        .header("authorization", AUTH)
+        .json(&json!({"url": ig_url}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(auto_ig["platform"], "instagram");
+    assert_eq!(auto_ig["source_id"], "DYm5N7px50o");
+
+    // One-off download endpoints (auto-detect, TikTok, Instagram, and out-of-range index)
+    for (path, req_url, expected_platform, expected_id) in [
+        (
+            DOWNLOAD,
+            "https://www.tiktok.com/@x/video/1234567890123456789",
+            "tiktok",
+            "1234567890123456789",
+        ),
+        (
+            TT_DOWNLOAD,
+            "https://www.tiktok.com/@x/video/1234567890123456789",
+            "tiktok",
+            "1234567890123456789",
+        ),
+        (DOWNLOAD, ig_url, "instagram", "DYm5N7px50o"),
+        (IG_DOWNLOAD, ig_url, "instagram", "DYm5N7px50o"),
+    ] {
+        let dl = client
+            .post(format!("{}{path}", server.url))
+            .header("authorization", AUTH)
+            .json(&json!({"url": req_url}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl.status(), 200, "{path}");
+        assert_eq!(dl.headers()["x-platform"], expected_platform);
+        assert_eq!(dl.headers()["x-source-id"], expected_id);
+        assert_eq!(dl.headers()["x-content-sha256"], digest);
+        assert_eq!(dl.bytes().await.unwrap(), mp4);
+    }
+    let oob = client
+        .post(format!("{}{DOWNLOAD}", server.url))
+        .header("authorization", AUTH)
+        .json(&json!({"url": ig_url, "index": 5}))
         .send()
         .await
         .unwrap();
-    let frames = ndjson(music).await;
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[1]["result"]["source_id"], post_data["source_id"]);
-    let bad = post(MUSIC)
+    assert_eq!(oob.status(), 404);
+
+    // NDJSON validation failure on auto-detecting extraction
+    let bad = post(AUTO_EXTRACT)
         .header("accept", operation::NDJSON)
         .body("{}")
         .send()
@@ -402,6 +535,8 @@ async fn extraction_download_and_confirmed_delivery_over_http() {
     assert_eq!(frames[1]["outcome"], "failed");
     assert_eq!(frames[1]["error_code"], "validation_error");
     assert_eq!(frames[1]["safe_to_retry"], true);
+
+    // TikTok Telegram delivery + coalesced cover-only prefetch (cover fetched at most once)
     let res = post(SEND)
         .header("accept", operation::NDJSON)
         .json(&json!({
@@ -416,7 +551,33 @@ async fn extraction_download_and_confirmed_delivery_over_http() {
     assert_eq!(frames[2]["delivery_state"], "confirmed");
     assert_eq!(frames[2]["safe_to_retry"], false);
     assert_eq!(frames[2]["result"]["ok"], true);
-    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(cover_hits.load(Ordering::SeqCst), 1);
+
+    // Auto-detecting Telegram delivery: by extraction_id (Instagram), by url (TikTok), and by video_id (audio)
+    let ig_deliv = client
+        .post(format!("{}{AUTO_SEND}", server.url))
+        .header("authorization", AUTH)
+        .json(&json!({
+            "source":{"extraction_id":auto_ig["extraction_id"]},"telegram":{"chat_id":1}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ig_deliv.status(), 200);
+    assert_eq!(ig_deliv.headers()["x-telegram-method"], "sendVideo");
+
+    let audio_deliv = post(AUTO_SEND)
+        .header("accept", operation::NDJSON)
+        .json(&json!({
+            "source":{"video_id":"1234567890123456789"},"delivery":"audio","telegram":{"chat_id":1}
+        }))
+        .send()
+        .await
+        .unwrap();
+    let frames = ndjson(audio_deliv).await;
+    assert_eq!(frames.last().unwrap()["delivery_state"], "confirmed");
+
+    assert_eq!(count.load(Ordering::SeqCst), 3);
     drop(server);
     test_support::close(&s).await;
     t.close().await;

@@ -105,6 +105,16 @@ pub fn boolean(v: &Value) -> Result<bool> {
 pub fn refresh(body: &Fields) -> Result<bool> {
     body.get("refresh").map_or(Ok(false), boolean)
 }
+pub fn media_index(body: &Fields) -> Result<usize> {
+    let Some(v) = body.get("index").filter(|v| !v.is_null()) else {
+        return Ok(0);
+    };
+    let s = integer(v, false)?;
+    if s.starts_with('-') {
+        return Err(Error::invalid());
+    }
+    s.parse::<usize>().map_err(|_| Error::invalid())
+}
 
 /// Normalize integers using decimal digits only. API identifiers may be much
 /// larger than both JavaScript's safe-integer range and a Rust u64.

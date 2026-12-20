@@ -6,12 +6,19 @@ use crate::{
     Error, Result,
     download::Batch,
     media::{MediaFile, Mode},
-    model::{Kind, Route},
+    model::{Kind, Post, Route},
     operation::Operation,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::{mpsc, watch},
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const COVER_PREFETCH_LIMIT: usize = 10 << 20;
 
 #[derive(Clone)]
 pub(super) struct Prepared {
@@ -27,6 +34,81 @@ fn jpeg_document(kind: Kind, document: bool, file: &MediaFile) -> bool {
 }
 
 impl Telegram {
+    pub(super) fn spawn_cover_prefetch(
+        self: &Arc<Self>,
+        post: &Post,
+        shutdown: &CancellationToken,
+    ) {
+        let cfg = &self.dl.service.cfg;
+        if post.content_type != "video" || cfg.bot_token.is_empty() || cfg.thumbnail_wait.is_zero()
+        {
+            return;
+        }
+        let Some(cover) = post.cover.as_ref() else {
+            return;
+        };
+        let cover_id = cover.asset_id;
+        if self.thumbnails.get(&cover_id).is_some() {
+            return;
+        }
+        let Ok(src) = self.dl.service.assets.get_id(cover_id) else {
+            return;
+        };
+        let Ok(permit) = self.prefetch_slots.clone().try_acquire_owned() else {
+            return;
+        };
+        let tx = {
+            let mut in_flight = self.in_flight_thumbs.lock();
+            if in_flight.contains_key(&cover_id) {
+                return;
+            }
+            let (tx, rx) = watch::channel(None);
+            in_flight.insert(cover_id, rx);
+            tx
+        };
+        let tg = self.clone();
+        let expires_at = cover.expires_at;
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            struct Guard {
+                tg: Arc<Telegram>,
+                id: Uuid,
+                tx: watch::Sender<Option<Option<MediaFile>>>,
+                result: Option<MediaFile>,
+                _permit: tokio::sync::OwnedSemaphorePermit,
+            }
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.tg.in_flight_thumbs.lock().remove(&self.id);
+                    let _ = self.tx.send(Some(self.result.take()));
+                }
+            }
+            let mut guard = Guard {
+                tg: tg.clone(),
+                id: cover_id,
+                tx,
+                result: None,
+                _permit: permit,
+            };
+            let wait = tg.dl.service.cfg.thumbnail_wait;
+            let prepared = tokio::select! {
+                _ = stop.cancelled() => None,
+                res = async {
+                    let file = tg.dl.fetch_cover(&src, COVER_PREFETCH_LIMIT, wait).await?;
+                    tg.images.prepare(file, Mode::Thumbnail).await.ok()
+                } => res,
+            };
+            if let Some(prepared) = prepared {
+                if let Ok(ttl) = (expires_at - chrono::Utc::now()).to_std() {
+                    let until = tokio::time::Instant::now() + ttl.min(tg.dl.service.cfg.cache_ttl);
+                    tg.thumbnails
+                        .insert_key(cover_id, Arc::new(prepared.clone()), until);
+                }
+                guard.result = Some(prepared);
+            }
+        });
+    }
+
     async fn thumbnail(
         &self,
         batch: &Batch<'_>,
@@ -54,6 +136,14 @@ impl Telegram {
         };
         if let Some(cached) = self.thumbnails.get(&cover.asset_id) {
             let mut file = (*cached).clone();
+            file.filename = target_name();
+            return Some(file);
+        }
+        let in_flight = self.in_flight_thumbs.lock().get(&cover.asset_id).cloned();
+        if let Some(mut rx) = in_flight
+            && let Ok(Ok(done)) = timeout(cfg.thumbnail_wait, rx.wait_for(|v| v.is_some())).await
+            && let Some(mut file) = done.as_ref().and_then(|v| v.clone())
+        {
             file.filename = target_name();
             return Some(file);
         }

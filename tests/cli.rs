@@ -128,17 +128,21 @@ async fn restart_retains_prepared_pool_and_releases_ownership() {
             .await
             .unwrap();
         assert!(health.status.success());
-        let preparations = format!("http://{addr}/v1/tiktok/identities/preparations");
-        let response = client
-            .post(&preparations)
+        let removed = client
+            .post(format!("http://{addr}/v1/tiktok/identities/preparations"))
             .bearer_auth("test-key-never-log")
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 200);
-        let v: serde_json::Value = response.json().await.unwrap();
-        assert_eq!(v["state"], "completed");
-        assert_eq!(v["ready"], 10);
+        assert_eq!(removed.status(), 404);
+        let resolved = client
+            .post(format!("http://{addr}/v1/tiktok/resolutions"))
+            .bearer_auth("test-key-never-log")
+            .json(&serde_json::json!({"url":"https://www.tiktok.com/@x/video/1234567890123456789"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resolved.status(), 200);
         let duplicate = start().output().await.unwrap();
         assert_eq!(duplicate.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&duplicate.stdout).contains("another process owns"));

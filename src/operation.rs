@@ -99,8 +99,9 @@ pub fn supported(path: &str) -> bool {
         path,
         "/v1/tiktok/resolutions"
             | "/v1/tiktok/extractions"
-            | "/v1/tiktok/music"
+            | "/v1/extractions"
             | "/v1/tiktok/telegram-deliveries"
+            | "/v1/telegram-deliveries"
     )
 }
 

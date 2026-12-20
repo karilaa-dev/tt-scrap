@@ -167,3 +167,33 @@ async fn telegram_confirmation_requires_a_single_valid_response_and_never_replay
         assert_eq!(count.load(Ordering::SeqCst), n + 1, "{name}");
     }
 }
+
+#[tokio::test]
+async fn warm_shards_opens_idle_connections_and_skips_recently_used() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let server = Server::new(Router::new().fallback(move |r: Request| {
+        let count = count.clone();
+        async move {
+            if r.uri().path() == "/botfixture/getMe" {
+                count.fetch_add(1, Ordering::SeqCst);
+                return (StatusCode::OK, r#"{"ok":true,"result":{"id":1}}"#).into_response();
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+    }))
+    .await;
+    let mut cfg = Config::fixture();
+    cfg.bot_token = "fixture".into();
+    cfg.telegram_url = server.url.clone();
+    cfg.uploads = 8;
+    let client = Client::new(Arc::new(cfg)).unwrap();
+    assert_eq!(client.pool.len(), POOL_SHARDS);
+    assert_eq!(HOLD, 4096);
+    let get_me = client.urls.as_ref().unwrap().get_me.clone();
+    warm_shards(&client.pool, &get_me, client.started, true).await;
+    assert_eq!(hits.load(Ordering::SeqCst), POOL_SHARDS);
+    // Recently-warmed shards are skipped on idle sweeps.
+    warm_shards(&client.pool, &get_me, client.started, false).await;
+    assert_eq!(hits.load(Ordering::SeqCst), POOL_SHARDS);
+}

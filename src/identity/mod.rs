@@ -198,6 +198,18 @@ impl Pool {
     pub fn clients(&self) -> Vec<Transport> {
         self.shared.proxies.iter().map(|p| p.http.clone()).collect()
     }
+    /// Return the proxy transport for an identity's CDN media transfers without
+    /// acquiring the identity lease. Returns `None` when `PROXY_DATA_ONLY` is
+    /// set (meaning direct transport should be used for CDN URLs).
+    pub fn media_transport(&self, id: &str) -> Option<Transport> {
+        if self.shared.cfg.data_only {
+            return None;
+        }
+        let uuid = Uuid::parse_str(id).ok()?;
+        let s = self.shared.schedule.lock();
+        let &index = s.by_id.get(&uuid)?;
+        Some(self.shared.proxies[s.slots[index].proxy].http.clone())
+    }
     pub fn addresses(&self) -> Vec<String> {
         self.shared
             .proxies

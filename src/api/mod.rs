@@ -1,13 +1,16 @@
-//! HTTP compatibility layer. Route/method checks and bounded JSON parsing
-//! happen before authentication, except for private account imports.
+//! HTTP API layer. Route/method checks and bounded JSON parsing happen
+//! before authentication.
 mod response;
 use crate::{
     Error, Result,
     cache::fast_uuid,
     download::Downloader,
-    instagram,
+    model::Details,
     operation::{self, Operation},
-    platform::Service,
+    platform::{
+        Service,
+        resolve::{self, Platform},
+    },
     telegram::Telegram,
     validation::{self, Fields},
 };
@@ -22,27 +25,27 @@ use futures_util::FutureExt;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use percent_encoding::percent_decode_str;
 use response::{Reply, RequestLog};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{borrow::Cow, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-const IMPORT: &str = "/v1/instagram/accounts/imports";
-const ACCOUNTS: &str = "/v1/instagram/accounts";
-const PROFILES: &str = "/v1/instagram/device-profiles";
-const PREPARATION: &str = "/v1/tiktok/identities/preparations";
 const LIMIT: usize = 1 << 20;
 
 pub struct Api {
     service: Arc<Service>,
     downloader: Arc<Downloader>,
-    telegram: Telegram,
+    telegram: Arc<Telegram>,
     shutdown: CancellationToken,
 }
-pub fn router(service: Arc<Service>, shutdown: CancellationToken) -> Result<Router> {
+
+fn build_router(service: Arc<Service>, shutdown: CancellationToken, warm: bool) -> Result<Router> {
     let downloader = Downloader::new(service.clone())?;
-    let telegram = Telegram::new(downloader.clone())?;
+    let telegram = Arc::new(Telegram::new(downloader.clone())?);
+    if warm {
+        telegram.spawn_warmer(shutdown.clone());
+    }
     let api = Arc::new(Api {
         service,
         downloader,
@@ -50,6 +53,15 @@ pub fn router(service: Arc<Service>, shutdown: CancellationToken) -> Result<Rout
         shutdown,
     });
     Ok(Router::new().fallback(handle).with_state(api))
+}
+
+pub fn router(service: Arc<Service>, shutdown: CancellationToken) -> Result<Router> {
+    build_router(service, shutdown, false)
+}
+
+/// Production router that pre-warms idle Telegram API connection shards.
+pub fn live_router(service: Arc<Service>, shutdown: CancellationToken) -> Result<Router> {
+    build_router(service, shutdown, true)
 }
 
 fn route_label(path: &str) -> &'static str {
@@ -60,14 +72,14 @@ fn route_label(path: &str) -> &'static str {
         "/openapi.json" => "/openapi.json",
         "/health/live" => "/health/live",
         "/health/ready" => "/health/ready",
-        PROFILES => PROFILES,
-        ACCOUNTS => ACCOUNTS,
-        PREPARATION => PREPARATION,
-        IMPORT => IMPORT,
         "/v1/tiktok/resolutions" => "/v1/tiktok/resolutions",
+        "/v1/extractions" => "/v1/extractions",
         "/v1/tiktok/extractions" => "/v1/tiktok/extractions",
         "/v1/instagram/extractions" => "/v1/instagram/extractions",
-        "/v1/tiktok/music" => "/v1/tiktok/music",
+        "/v1/downloads" => "/v1/downloads",
+        "/v1/tiktok/downloads" => "/v1/tiktok/downloads",
+        "/v1/instagram/downloads" => "/v1/instagram/downloads",
+        "/v1/telegram-deliveries" => "/v1/telegram-deliveries",
         "/v1/tiktok/telegram-deliveries" => "/v1/tiktok/telegram-deliveries",
         "/v1/instagram/telegram-deliveries" => "/v1/instagram/telegram-deliveries",
         p if p.starts_with("/v1/assets/") => "/v1/assets/{token}",
@@ -77,13 +89,15 @@ fn route_label(path: &str) -> &'static str {
 fn methods(path: &str) -> Option<&'static str> {
     match path {
         "/docs" | "/redoc" | "/docs/oauth2-redirect" | "/openapi.json" => Some("GET, HEAD"),
-        "/health/live" | "/health/ready" | PROFILES | ACCOUNTS => Some("GET"),
-        PREPARATION => Some("GET, POST"),
-        IMPORT
-        | "/v1/tiktok/resolutions"
+        "/health/live" | "/health/ready" => Some("GET"),
+        "/v1/tiktok/resolutions"
+        | "/v1/extractions"
         | "/v1/tiktok/extractions"
         | "/v1/instagram/extractions"
-        | "/v1/tiktok/music"
+        | "/v1/downloads"
+        | "/v1/tiktok/downloads"
+        | "/v1/instagram/downloads"
+        | "/v1/telegram-deliveries"
         | "/v1/tiktok/telegram-deliveries"
         | "/v1/instagram/telegram-deliveries" => Some("POST"),
         p if asset_token(p).is_some() => Some("GET"),
@@ -145,14 +159,14 @@ async fn body_bytes(body: &mut Body, deadline: Instant) -> Result<Bytes> {
 // it arrives separately from the headers, dropping it can silently break
 // keep-alive. Drain only bounded, non-sensitive bodies and otherwise
 // explicitly signal that the connection will close.
-async fn reusable(body: &mut Body, headers: &HeaderMap, path: &str, start: Instant) -> bool {
+async fn reusable(body: &mut Body, headers: &HeaderMap, start: Instant) -> bool {
     if body.is_end_stream() {
         return true;
     }
     let Some(n) = body.size_hint().upper().filter(|n| *n <= 65536) else {
         return false;
     };
-    if path == IMPORT || headers.contains_key("expect") {
+    if headers.contains_key("expect") {
         return false;
     }
     timeout_at(
@@ -220,56 +234,86 @@ impl Api {
         let h = &parts.headers;
         let mime = get_header(h, "content-type");
         let deadline = started + Duration::from_secs(15);
-        if path == IMPORT {
-            authenticate(h, &self.service.cfg.api_key)?;
-            let data = body_bytes(body, deadline).await?;
-            let credentials = instagram::credentials::parse(mime, data).await?;
-            let results = Box::pin(self.service.ig.import(credentials)).await?;
-            return Ok(Admitted::Done(Reply::json(
-                200,
-                &json!({"results":results}),
-            )?));
-        }
         let fields = if parts.method == Method::POST {
             let data = body_bytes(body, deadline).await?;
-            if path == PREPARATION && data.is_empty() {
-                Fields::new()
-            } else {
-                validation::object(&data, mime, path == PREPARATION)?
-            }
+            validation::object(&data, mime, false)?
         } else {
             Fields::new()
         };
         authenticate(h, &self.service.cfg.api_key)?;
-        let reply = match path {
-            PROFILES => Reply::json(200, &json!({"profiles":instagram::device::PROFILES}))?,
-            ACCOUNTS => Reply::json(
-                200,
-                &json!({"accounts":self.service.ig.status(),"active_limit":self.service.cfg.active_accounts}),
-            )?,
-            PREPARATION => {
-                if !fields.is_empty() {
-                    return Err(Error::invalid());
-                }
-                let get = parts.method == Method::GET;
-                let status = if get {
-                    self.service.tt.status()
-                } else {
-                    self.service.tt.start()?
-                };
-                Reply::json(
-                    if get || status.state == "completed" {
-                        200
-                    } else {
-                        202
-                    },
-                    &status,
-                )?
-            }
-            _ => return Ok(Admitted::Work(fields)),
-        };
-        Ok(Admitted::Done(reply))
+        Ok(Admitted::Work(fields))
     }
+
+    async fn extract_for(
+        &self,
+        platform: Platform,
+        url: &str,
+        refresh: bool,
+        op: &Operation,
+    ) -> Result<Reply> {
+        let extraction = match platform {
+            Platform::TikTok => self.service.tiktok(url, refresh, op).await?,
+            Platform::Instagram => self.service.instagram(url, refresh).await?,
+        };
+        self.telegram
+            .prefetch_cover(&extraction.post, &self.shutdown);
+        Reply::json(200, &extraction)
+    }
+
+    async fn download_for(
+        &self,
+        platform: Platform,
+        url: &str,
+        index: usize,
+        refresh: bool,
+        op: &Operation,
+    ) -> Result<Reply> {
+        let extraction = match platform {
+            Platform::TikTok => self.service.tiktok(url, refresh, op).await?,
+            Platform::Instagram => self.service.instagram(url, refresh).await?,
+        };
+        let asset_id = match &extraction.post.details {
+            Details::TikTok { media } => media.get(index).map(|a| a.asset_id),
+            Details::Instagram { media, .. } => media.get(index).map(|m| m.asset.asset_id),
+        }
+        .ok_or_else(Error::missing_asset)?;
+        let source = self.service.assets.get_id(asset_id)?;
+        let downloaded = self.downloader.asset(&source, op).await?;
+        let platform_name = match platform {
+            Platform::TikTok => "tiktok",
+            Platform::Instagram => "instagram",
+        };
+        Reply::asset(downloaded)?
+            .header("x-platform", platform_name)?
+            .header("x-source-id", &extraction.post.source_id)
+    }
+
+    fn detect_telegram_platform(&self, fields: &Fields) -> Result<Platform> {
+        let source = fields
+            .get("source")
+            .filter(|v| v.is_object())
+            .ok_or_else(Error::invalid)?;
+        match (
+            !source["url"].is_null(),
+            !source["extraction_id"].is_null(),
+            !source["video_id"].is_null(),
+        ) {
+            (true, false, false) => {
+                let url = validation::http_url(&source["url"])?;
+                resolve::detect(&url)
+            }
+            (false, true, false) => {
+                let id = source["extraction_id"]
+                    .as_str()
+                    .ok_or_else(Error::invalid)?
+                    .trim();
+                self.service.find_platform(id)
+            }
+            (false, false, true) => Ok(Platform::TikTok),
+            _ => Err(Error::invalid()),
+        }
+    }
+
     async fn execute(&self, path: &str, fields: Fields, op: &Operation) -> Result<Reply> {
         if let Some(token) = asset_token(path) {
             let id = percent_decode_str(token)
@@ -285,32 +329,52 @@ impl Api {
                 let url = validation::http_url(field("url"))?;
                 Reply::json(200, &self.service.resolver.resolve(&url, false, op).await?)
             }
+            "/v1/extractions" => {
+                let url = validation::http_url(field("url"))?;
+                let refresh = validation::refresh(&fields)?;
+                let platform = resolve::detect(&url)?;
+                self.extract_for(platform, &url, refresh, op).await
+            }
             "/v1/tiktok/extractions" => {
                 let url = validation::http_url(field("url"))?;
-                Reply::json(
-                    200,
-                    &self
-                        .service
-                        .tiktok(&url, validation::refresh(&fields)?, op)
-                        .await?,
-                )
+                let refresh = validation::refresh(&fields)?;
+                self.extract_for(Platform::TikTok, &url, refresh, op).await
             }
             "/v1/instagram/extractions" => {
                 let url = validation::http_url(field("url"))?;
-                Reply::json(
-                    200,
-                    &self
-                        .service
-                        .instagram(&url, validation::refresh(&fields)?)
-                        .await?,
-                )
+                let refresh = validation::refresh(&fields)?;
+                self.extract_for(Platform::Instagram, &url, refresh, op)
+                    .await
             }
-            "/v1/tiktok/music" => {
-                let id = validation::integer(field("video_id"), true)?;
-                Reply::json(200, &self.service.music(&id, false, op).await?)
+            "/v1/downloads" => {
+                let url = validation::http_url(field("url"))?;
+                let refresh = validation::refresh(&fields)?;
+                let index = validation::media_index(&fields)?;
+                let platform = resolve::detect(&url)?;
+                self.download_for(platform, &url, index, refresh, op).await
             }
-            "/v1/tiktok/telegram-deliveries" | "/v1/instagram/telegram-deliveries" => {
-                let is_ig = path.starts_with("/v1/instagram");
+            "/v1/tiktok/downloads" => {
+                let url = validation::http_url(field("url"))?;
+                let refresh = validation::refresh(&fields)?;
+                let index = validation::media_index(&fields)?;
+                self.download_for(Platform::TikTok, &url, index, refresh, op)
+                    .await
+            }
+            "/v1/instagram/downloads" => {
+                let url = validation::http_url(field("url"))?;
+                let refresh = validation::refresh(&fields)?;
+                let index = validation::media_index(&fields)?;
+                self.download_for(Platform::Instagram, &url, index, refresh, op)
+                    .await
+            }
+            "/v1/telegram-deliveries"
+            | "/v1/tiktok/telegram-deliveries"
+            | "/v1/instagram/telegram-deliveries" => {
+                let is_ig = match path {
+                    "/v1/instagram/telegram-deliveries" => true,
+                    "/v1/tiktok/telegram-deliveries" => false,
+                    _ => self.detect_telegram_platform(&fields)? == Platform::Instagram,
+                };
                 let request = validation::telegram(fields, is_ig)?;
                 let result = Box::pin(self.telegram.deliver(request, is_ig, op)).await?;
                 let mut reply = Reply::bytes(result.status, &result.mime, result.body)?;
@@ -362,7 +426,7 @@ async fn handle(State(api): State<Arc<Api>>, req: Request) -> Response {
         }
         Err(e) => (Operation::default(), Err(e)),
     };
-    let reuse = !op.expired() && reusable(&mut body, &parts.headers, &path, started).await;
+    let reuse = !op.expired() && reusable(&mut body, &parts.headers, started).await;
     drop(body);
     let reply = match admission {
         Err(e) => Reply::error(e, &id),

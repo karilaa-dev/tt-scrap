@@ -11,11 +11,26 @@ use serde::{
     de::{IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::{Value, json};
-use std::{fmt, fmt::Write, sync::Arc};
-use tokio::{sync::oneshot, time::timeout};
+use std::{
+    fmt,
+    fmt::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, interval, timeout},
+};
+use tokio_util::sync::CancellationToken;
 
-const HOLD: u64 = 64 << 10;
+const HOLD: u64 = 4 << 10;
 const RESPONSE_LIMIT: usize = 8 << 20;
+const POOL_SHARDS: usize = 4;
+const WARM_INTERVAL: Duration = Duration::from_secs(90);
+const WARM_IDLE_SECS: u64 = 75;
 
 struct StandardUrls {
     send_video: Url,
@@ -23,11 +38,19 @@ struct StandardUrls {
     send_document: Url,
     send_audio: Url,
     send_media_group: Url,
+    get_me: Url,
+}
+
+struct Shard {
+    http: reqwest::Client,
+    last_used: AtomicU64,
 }
 
 pub(super) struct Client {
     cfg: Arc<Config>,
-    http: reqwest::Client,
+    pool: Arc<[Shard]>,
+    next: AtomicUsize,
+    started: Instant,
     gate: Gate,
     base_url: String,
     urls: Option<StandardUrls>,
@@ -223,7 +246,15 @@ fn timed_out() -> Error {
 
 impl Client {
     pub fn new(cfg: Arc<Config>) -> Result<Self> {
-        let http = net::client("", cfg.uploads.max(20))?;
+        let shards = cfg.uploads.clamp(1, POOL_SHARDS);
+        let per_shard = (cfg.uploads / shards).max(8);
+        let mut pool = Vec::with_capacity(shards);
+        for _ in 0..shards {
+            pool.push(Shard {
+                http: net::client("", per_shard)?,
+                last_used: AtomicU64::new(0),
+            });
+        }
         let base_url = format!("{}/bot{}/", cfg.telegram_url, cfg.bot_token);
         let urls = (!cfg.bot_token.is_empty())
             .then(|| {
@@ -233,16 +264,52 @@ impl Client {
                     send_document: Url::parse(&format!("{base_url}sendDocument")).ok()?,
                     send_audio: Url::parse(&format!("{base_url}sendAudio")).ok()?,
                     send_media_group: Url::parse(&format!("{base_url}sendMediaGroup")).ok()?,
+                    get_me: Url::parse(&format!("{base_url}getMe")).ok()?,
                 })
             })
             .flatten();
         Ok(Self {
-            http,
+            pool: pool.into(),
+            next: AtomicUsize::new(0),
+            started: Instant::now(),
             gate: Gate::new(cfg.uploads, cfg.max_queue),
             base_url,
             urls,
             cfg,
         })
+    }
+
+    /// Pre-warm idle Telegram API shards so concurrent uploads get independent
+    /// warm TCP/TLS/HTTP2 connections with zero cold-handshake stall.
+    pub fn spawn_warmer(&self, shutdown: CancellationToken) {
+        let Some(url) = self.urls.as_ref().map(|u| u.get_me.clone()) else {
+            return;
+        };
+        let pool = self.pool.clone();
+        let started = self.started;
+        tokio::spawn(async move {
+            warm_shards(&pool, &url, started, true).await;
+            let mut ticker = interval(WARM_INTERVAL);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {
+                        warm_shards(&pool, &url, started, false).await;
+                    }
+                }
+            }
+        });
+    }
+
+    fn pick_shard(&self) -> &Shard {
+        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.pool.len();
+        let shard = &self.pool[idx];
+        shard.last_used.store(
+            self.started.elapsed().as_secs().saturating_add(1),
+            Ordering::Relaxed,
+        );
+        shard
     }
 
     fn endpoint_url(&self, method: &str) -> Result<Url> {
@@ -282,7 +349,8 @@ impl Client {
             let mut content_type = String::with_capacity(30 + multipart.boundary.len());
             content_type.push_str("multipart/form-data; boundary=");
             content_type.push_str(&multipart.boundary);
-            let request = self
+            let shard = self.pick_shard();
+            let request = shard
                 .http
                 .post(url)
                 .header("content-type", content_type)
@@ -294,7 +362,7 @@ impl Client {
                 op.commit().await?;
             }
             op.start_upload();
-            let mut response = self.http.execute(request).await.map_err(|e| {
+            let mut response = shard.http.execute(request).await.map_err(|e| {
                 if e.is_timeout() {
                     timed_out()
                 } else {
@@ -373,6 +441,35 @@ impl Client {
         .await
         .map_err(|_| timed_out())?
     }
+}
+
+async fn warm_shards(pool: &[Shard], url: &Url, started: Instant, force: bool) {
+    let now = started.elapsed().as_secs().saturating_add(1);
+    let jobs = pool.iter().filter_map(|shard| {
+        let last = shard.last_used.load(Ordering::Relaxed);
+        let idle = force || last == 0 || now.saturating_sub(last) >= WARM_IDLE_SECS;
+        idle.then(|| {
+            let http = shard.http.clone();
+            let url = url.clone();
+            let last_used = &shard.last_used;
+            async move {
+                let res = timeout(Duration::from_secs(5), async {
+                    let mut resp = http.get(url).send().await.ok()?;
+                    // Drain body so reqwest returns the connection to the keep-alive pool.
+                    while resp.chunk().await.ok()?.is_some() {}
+                    Some(())
+                })
+                .await;
+                if matches!(res, Ok(Some(()))) {
+                    last_used.store(
+                        started.elapsed().as_secs().saturating_add(1),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+        })
+    });
+    futures_util::future::join_all(jobs).await;
 }
 
 fn write_quoted(out: &mut String, text: &str) {

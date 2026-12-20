@@ -7,24 +7,33 @@ use crate::{
     cache::{Cache, Gate, UuidBuildHasher},
     download::Downloader,
     media::{MediaFile, Processor},
-    model::Kind,
+    model::{Kind, Post},
     operation::Operation,
     spool::Buffer,
     validation::{Fields, TelegramRequest},
 };
 pub use client::Response;
 use client::{Call, Client, Upload};
+use parking_lot::Mutex;
 use plan::Plan;
 use prepare::Prepared;
 use serde_json::{Value, json};
-use std::{collections::VecDeque, sync::Arc};
-use tokio::sync::{mpsc, oneshot};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+pub(super) type ThumbWatch = watch::Receiver<Option<Option<MediaFile>>>;
 
 pub struct Telegram {
     dl: Arc<Downloader>,
     images: Processor,
     thumbnails: Cache<MediaFile, Uuid, UuidBuildHasher>,
+    in_flight_thumbs: Mutex<HashMap<Uuid, ThumbWatch, UuidBuildHasher>>,
+    prefetch_slots: Arc<Semaphore>,
     pipelines: Gate,
     client: Client,
 }
@@ -78,10 +87,18 @@ impl Telegram {
         Ok(Self {
             images: Processor::new(cfg),
             thumbnails: Cache::with_hasher(256, UuidBuildHasher),
+            in_flight_thumbs: Mutex::new(HashMap::with_hasher(UuidBuildHasher)),
+            prefetch_slots: Arc::new(Semaphore::new(8)),
             pipelines: Gate::new(cfg.pipelines, cfg.max_queue),
             client: Client::new(cfg.clone())?,
             dl,
         })
+    }
+    pub fn spawn_warmer(&self, shutdown: CancellationToken) {
+        self.client.spawn_warmer(shutdown);
+    }
+    pub fn prefetch_cover(self: &Arc<Self>, post: &Post, shutdown: &CancellationToken) {
+        self.spawn_cover_prefetch(post, shutdown);
     }
     pub async fn deliver(
         &self,

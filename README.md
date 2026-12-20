@@ -29,14 +29,7 @@ Telegram albums can return HTTP 207 after partial delivery. A lost response afte
 
 ## Identity lifecycle
 
-Startup prepares the TikTok identity pool before opening the HTTP listener. Allow extra time when starting with new proxies. Hardware and release sources are in the [device catalog](docs/device-catalog.md). To start preparation again or inspect its progress:
-
-```sh
-curl -X POST http://localhost:8000/v1/tiktok/identities/preparations \
-  -H "Authorization: Bearer $TT_SCRAP_API_KEY"
-curl http://localhost:8000/v1/tiktok/identities/preparations \
-  -H "Authorization: Bearer $TT_SCRAP_API_KEY"
-```
+Startup prepares the TikTok identity pool before opening the HTTP listener. Allow extra time when starting with new proxies. Hardware and release sources are in the [device catalog](docs/device-catalog.md).
 
 If a TikTok account is needed for content it can access, set `TIKTOK_SESSION_ID` to the raw cookie value and restart. Keep it private. Leaving it empty disables account fallback.
 
@@ -44,7 +37,7 @@ One service process owns each database schema. If identity requests return 503 w
 
 ## Throughput and memory
 
-Tokio handles concurrent network I/O. Requests for the same metadata share one lookup. Downloads can borrow spare transfer slots for parallel ranges when the upstream provides a strong ETag. Single-file Telegram uploads can begin during download, with the last 64 KiB held until validation succeeds. Photo conversion and disk I/O run on blocking workers.
+Tokio handles concurrent network I/O. Requests for the same metadata share one lookup. Downloads can borrow spare transfer slots for parallel ranges when the upstream provides a strong ETag. Single-file Telegram uploads can begin during download, with the last 4 KiB held until validation succeeds. Photo conversion and disk I/O run on blocking workers.
 
 Set `MEDIA_MEMORY_BUDGET_MB` for buffered transfers and `IMAGE_MEMORY_BUDGET_MB` for image work. Leave additional RAM for the runtime, caches and in-flight network buffers. Large or growing transfers can spill to anonymous files under `TEMP_DIR`. The executable includes the HEIC and AVIF decoders. See the [configuration example](.env.example) for concurrency, size and timeout controls.
 

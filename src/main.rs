@@ -166,7 +166,7 @@ async fn run(cfg: Arc<Config>) -> Startup {
             let service = Service::new(cfg.clone(), tt.clone(), ig.clone())
                 .map_err(|_| "cannot initialize clients")?;
             let stopped = CancellationToken::new();
-            let router = api::router(service, stopped.clone())
+            let router = api::live_router(service, stopped.clone())
                 .map_err(|_| "cannot initialize HTTP routes")?;
             let listener = TcpListener::bind((cfg.host.as_str(), cfg.port))
                 .await

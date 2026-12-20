@@ -2,7 +2,7 @@
 // Source and resolved URLs always belong to the caller that supplied the link.
 use super::{
     normalize,
-    resolve::{self, InstagramLink, Resolver},
+    resolve::{self, InstagramLink, Platform, Resolver},
 };
 use crate::{
     Config, Error, Result,
@@ -81,6 +81,17 @@ impl Service {
             &self.tt_extractions
         };
         cache.get(&id).ok_or_else(Error::missing_extraction)
+    }
+    /// Identify which platform owns a cached extraction ID.
+    pub fn find_platform(&self, id: &str) -> Result<Platform> {
+        let id = Uuid::parse_str(id).map_err(|_| Error::missing_extraction())?;
+        if self.tt_extractions.get(&id).is_some() {
+            Ok(Platform::TikTok)
+        } else if self.ig_extractions.get(&id).is_some() {
+            Ok(Platform::Instagram)
+        } else {
+            Err(Error::missing_extraction())
+        }
     }
     async fn tiktok_detail<T>(
         &self,

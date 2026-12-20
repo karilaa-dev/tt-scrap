@@ -205,6 +205,36 @@ pub struct InstagramLink {
     pub story: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    TikTok,
+    Instagram,
+}
+
+/// Detect whether an HTTPS URL targets TikTok or Instagram using the exact
+/// host rules enforced by each platform resolver.
+pub fn detect(raw: &str) -> Result<Platform> {
+    let u = Url::parse(raw.trim()).map_err(|_| Error::link("Unsupported URL"))?;
+    if !net::https(&u) {
+        return Err(Error::link(
+            "Only HTTPS TikTok or Instagram URLs are accepted",
+        ));
+    }
+    let domain = host(&u);
+    if domain == "tiktok.com"
+        || domain.ends_with(".tiktok.com")
+        || matches!(domain, "tt.site" | "www.tt.site") && SHARE.is_match(u.path())
+    {
+        Ok(Platform::TikTok)
+    } else if matches!(domain, "instagram.com" | "www.instagram.com") {
+        Ok(Platform::Instagram)
+    } else {
+        Err(Error::link(
+            "Only HTTPS TikTok or Instagram URLs are accepted",
+        ))
+    }
+}
+
 pub fn instagram(raw: &str) -> Result<InstagramLink> {
     let u = Url::parse(raw.trim()).map_err(|_| Error::link("Invalid Instagram URL"))?;
     if !net::https(&u) || !matches!(host(&u), "instagram.com" | "www.instagram.com") {
