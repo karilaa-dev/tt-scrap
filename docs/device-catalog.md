@@ -1,6 +1,6 @@
 # Device catalog sources
 
-The [catalog](../internal/tiktokapp/devices.json) records the model variants, native displays, Android releases, and firmware sources selected on October 13, 2026. The selection covers recent Pixel phones and Galaxy A, S and Z families. Carrier duplicates, tablets, and Samsung M, F, XCover and region-only Fold Special Edition models fall outside this snapshot.
+The [catalog](../data/tiktok-devices.json) records the model variants, native displays, Android releases, and firmware sources selected on October 13, 2026. The selection covers recent Pixel phones and Galaxy A, S and Z families. Carrier duplicates, tablets, and Samsung M, F, XCover and region-only Fold Special Edition models fall outside this snapshot.
 
 Count shipped production firmware for the selected region. Preserve month precision when the source gives only a month. Folding phones use their unfolded main display. Physical PPI describes the panel. Logical density and application ABI are configured values. Samsung publishes firmware version strings. Those sources establish neither full build fingerprints nor stock properties for an individual handset.
 

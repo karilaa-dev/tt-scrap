@@ -1,19 +1,35 @@
 {
   "$schema": "https://schema.railpack.com",
-  "buildAptPackages": ["gcc", "libc6-dev", "pkg-config", "libheif-dev"],
+  "packages": { "rust": "1.100.1" },
   "steps": {
-    "build": {
+    "install": {
+      "deployOutputs": [],
       "inputs": [
-        { "step": "install" },
-        { "local": true, "include": ["go.mod", "go.sum", "openapi.go", "openapi.json", "cmd", "internal"] }
+        { "step": "packages:mise" },
+        { "local": true, "include": ["Cargo.toml", "Cargo.lock"] }
       ],
       "commands": [
-        { "cmd": "env CGO_ENABLED=1 go build -trimpath -ldflags='-s -w' -o out ./cmd/tt-scrap" },
-        { "cmd": "test -x out" }
+        { "cmd": "mkdir -p src" },
+        { "cmd": "touch src/main.rs" },
+        { "cmd": "cargo fetch --locked" },
+        { "cmd": "rm src/main.rs" }
+      ]
+    },
+    "build": {
+      "deployOutputs": [],
+      "caches": ["cargo_registry", "cargo_git", "cargo_target"],
+      "inputs": [
+        { "step": "install" },
+        { "local": true, "include": ["Cargo.toml", "Cargo.lock", "LICENSE.md", "src", "data", "openapi.json"] }
+      ],
+      "commands": [
+        { "cmd": "cargo build --locked --release --bin tt-scrap" },
+        { "cmd": "install -m755 target/release/tt-scrap out" }
       ]
     }
   },
   "deploy": {
-    "aptPackages": ["...", "ca-certificates", "libheif1", "libheif-plugin-libde265", "libheif-plugin-dav1d"]
+    "inputs": [{ "step": "build", "include": ["out"] }],
+    "startCommand": "./out"
   }
 }

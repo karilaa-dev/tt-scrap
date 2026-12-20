@@ -1,12 +1,12 @@
 # Only send build inputs. Local credentials, media, and tooling stay on the host.
 **
-!go.mod
-!go.sum
-!openapi.go
+!Cargo.toml
+!Cargo.lock
+!LICENSE.md
 !openapi.json
-!cmd/
-!cmd/**
-!internal/
-!internal/**
+!data/
+!data/tiktok-devices.json
+!src/
+!src/**
 !Dockerfile
 !.dockerignore

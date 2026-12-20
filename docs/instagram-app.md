@@ -81,19 +81,15 @@ The response’s `method` field identifies the successful provider. Fallback app
 
 ## Verification
 
-Live checks consume real account sessions. Use private test accounts.
+Run `cargo test --locked --lib instagram::` and `cargo test --locked --lib platform::` for fixture checks. Set [the disposable test database URL](../CONTRIBUTING.md#test-with-postgresql) to include persistence, login, account selection, aliases and fallback scenarios.
 
-```sh
-TT_SCRAP_LIVE_INSTAGRAM=1 \
-INSTAGRAM_ACCOUNTS_DIR=/path/to/private/accounts \
-go test ./internal/platform -run '^TestLiveInstagramExtractionDownload$/(video|image)$' -count=1 -v
-```
+For a live check, use a private test account and content you have permission to access. Follow [the extraction example](#extracting-and-downloading-media) for a Reel, a photo and a carousel, then fetch the returned assets. The Rust client uses rustls and HTTP/2. Test private-session connectivity when changing transport or proxies.
 
-The October 2026 live checks covered a Reel and a photo. The historical carousel was unavailable. Set `TT_SCRAP_INSTAGRAM_CAROUSEL_CODE` to an available carousel to run that subtest.
+Run `make bench` for the repeatable, local photo, video and five-item carousel workloads. The fixture and measurement boundaries are documented in [Contributing](../CONTRIBUTING.md#measure-performance).
 
-## Historical measurements
+## Historical measurements from the previous service
 
-Measurements on the development machine (Go 1.27.2, Intel i5-1240P):
+The following results describe an earlier optimization of the Go service on an Intel i5-1240P with Go 1.27.2. They predate the Rust rewrite. The October 2026 live checks covered a Reel and a photo. The historical carousel was unavailable.
 
 | Check | Before | After |
 | --- | ---: | ---: |
@@ -106,12 +102,6 @@ Measurements on the development machine (Go 1.27.2, Intel i5-1240P):
 | Five-item mixed-carousel normalization CPU | 44.29 µs | 20.34 µs |
 | Mixed-carousel normalization allocations | 23.7 KB | 9.0 KB |
 
-Live checks used the same Reel and two saved accounts, with the first URL refreshed and subsequent aliases requested normally. Fresh upstream metadata medians were 252.3 ms before and 256.7 ms after; a single 12,782,105-byte download took 266.7 ms before and 280.1 ms after. These small live samples show no improvement in upstream network speed. The downloaded bytes had the same SHA-256 hash, and likes/views remained available. The gains are from avoiding duplicate upstream requests, removing transfer-induced queue waits, and reducing local CPU/allocation work.
+The live runs used the same Reel and two saved accounts. The first lookup refreshed metadata, followed by normal requests for aliases. Fresh metadata medians were 252.3 ms and 256.7 ms. Downloading the same 12,782,105 bytes took 266.7 ms and 280.1 ms, with matching SHA-256 hashes. The small samples showed no improvement in network speed.
 
-Scheduler figures are medians of three controlled runs and exclude upstream requests. Normalization figures are medians of four synthetic benchmark runs using 12 image candidates, six video candidates, and a five-child mixed carousel. Reproduce the local benchmarks with:
-
-```sh
-go test ./internal/instagramapp -run '^$' -bench 'BenchmarkInstagramMetadataDuringDownload' -benchtime=100x -count=3
-go test ./internal/instagramapp -run '^$' -bench 'BenchmarkInstagram(PinnedAdmission|MetadataAdmission)$' -benchmem -benchtime=300ms -count=3
-go test ./internal/platform -run '^$' -bench 'BenchmarkInstagram(Prepare|Normalize)$' -benchmem -benchtime=300ms -count=4
-```
+The scheduler figures are medians of three controlled runs without upstream requests. The normalization figures are medians of four synthetic runs with 12 image candidates, six video candidates and a five-item mixed carousel.

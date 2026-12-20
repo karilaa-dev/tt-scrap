@@ -1,0 +1,466 @@
+//! TikTok identities have one owner per schema. Leases are held for the
+//! lifetime of the work (including a batch's response bodies). Their Drop
+//! releases waiting callers and queues one immutable snapshot for the writer.
+mod preparation;
+mod store;
+
+use crate::net::Transport;
+use crate::{
+    Config, Error, Result,
+    operation::Operation,
+    tiktok::{client::App, failure, session::Session},
+};
+use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
+pub use preparation::Preparation;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use store::{Checkpoint, Store};
+use tokio::{
+    sync::Notify,
+    task::JoinHandle,
+    time::{Instant, timeout},
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const SLOTS: usize = 10;
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Health {
+    failures: u32,
+    cooldown_until: i64,
+    last_failure_at: Option<DateTime<Utc>>,
+    last_failure_code: Option<String>,
+    last_recovery_at: Option<DateTime<Utc>>,
+    last_recovery: Option<String>,
+}
+
+impl Health {
+    fn reset(&mut self) {
+        self.failures = 0;
+        self.cooldown_until = 0;
+    }
+    fn failed(&mut self, e: &Error, network: bool) {
+        self.failures = self.failures.saturating_add(1);
+        let now = Utc::now();
+        self.last_failure_at = Some(now);
+        self.last_failure_code = Some(e.code.into());
+        let base = if network || e.code == "upstream_unavailable" {
+            1
+        } else {
+            5
+        };
+        let delay = e.cooldown.unwrap_or_else(|| {
+            Duration::from_secs((base << ((self.failures - 1).min(8))).min(300))
+        });
+        self.cooldown_until = self.cooldown_until.max((now + delay).timestamp_millis());
+    }
+}
+struct Proxy {
+    id: i64,
+    address: String,
+    http: Transport,
+}
+struct ProxyState {
+    health: Health,
+    version: u64,
+    saved: u64,
+    next_registration: Instant,
+}
+struct Slot {
+    id: Uuid,
+    proxy: usize,
+    ordinal: i16,
+    app: Arc<App>,
+    assignments: i64,
+    selected: u64,
+    busy: bool,
+    registered: bool,
+    waiting: usize,
+    health: Health,
+}
+
+struct Schedule {
+    slots: Vec<Slot>,
+    proxies: Vec<ProxyState>,
+    by_id: HashMap<Uuid, usize>,
+    queued: usize,
+    sequence: u64,
+    connected: bool,
+    writable: bool,
+    dirty: HashMap<Uuid, Arc<Checkpoint>>,
+    preparation: Preparation,
+}
+
+impl Schedule {
+    fn select(&self, pinned: Option<usize>) -> Result<Option<usize>> {
+        if !self.connected {
+            return Err(Error::unavailable(
+                "The identity pool is reconnecting to its database.",
+            ));
+        }
+        if !self.writable {
+            return Err(Error::unavailable(
+                "The identity pool cannot save its state.",
+            ));
+        }
+        let now = Utc::now().timestamp_millis();
+        let available = |e: &Slot| {
+            e.health.cooldown_until <= now && self.proxies[e.proxy].health.cooldown_until <= now
+        };
+        let cooling = || {
+            Error::new(
+                "upstream_rate_limited",
+                "All eligible identities are temporarily cooling down.",
+                429,
+            )
+        };
+        if let Some(index) = pinned {
+            let e = &self.slots[index];
+            if !available(e) {
+                return Err(cooling());
+            }
+            return Ok((!e.busy).then_some(index));
+        }
+        let mut eligible = false;
+        let selected = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                if !available(e) {
+                    return false;
+                }
+                eligible = true;
+                !e.busy && e.waiting == 0
+            })
+            .min_by_key(|(_, e)| (e.assignments, e.selected, e.ordinal, e.proxy))
+            .map(|(i, _)| i);
+        if !eligible {
+            return Err(cooling());
+        }
+        Ok(selected)
+    }
+}
+
+struct Shared {
+    cfg: Arc<Config>,
+    schedule: Mutex<Schedule>,
+    proxies: Vec<Proxy>,
+    changed: Notify,
+    persist: Notify,
+    stopping: CancellationToken,
+    lost: CancellationToken,
+    save_stop: CancellationToken,
+    prepared: Notify,
+}
+
+pub struct Pool {
+    shared: Arc<Shared>,
+    writer: Mutex<Option<JoinHandle<bool>>>,
+    preparation: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Pool {
+    pub async fn open(cfg: Arc<Config>) -> std::result::Result<Arc<Self>, &'static str> {
+        let (db, schedule, proxies) = timeout(Duration::from_secs(15), Store::open(&cfg))
+            .await
+            .map_err(|_| "identity database connection failed")??;
+        let shared = Arc::new(Shared {
+            cfg,
+            schedule: Mutex::new(schedule),
+            proxies,
+            changed: Notify::new(),
+            persist: Notify::new(),
+            stopping: CancellationToken::new(),
+            lost: CancellationToken::new(),
+            save_stop: CancellationToken::new(),
+            prepared: Notify::new(),
+        });
+        let writer = tokio::spawn(db.run(shared.clone()));
+        Ok(Arc::new(Self {
+            shared,
+            writer: Mutex::new(Some(writer)),
+            preparation: Mutex::new(None),
+        }))
+    }
+    #[cfg(test)]
+    pub fn set_origin(&self, origin: &str) {
+        for slot in &mut self.shared.schedule.lock().slots {
+            Arc::get_mut(&mut slot.app)
+                .expect("set test origin before starting workers")
+                .set_origins(origin);
+        }
+    }
+    pub fn clients(&self) -> Vec<Transport> {
+        self.shared.proxies.iter().map(|p| p.http.clone()).collect()
+    }
+    pub fn addresses(&self) -> Vec<String> {
+        self.shared
+            .proxies
+            .iter()
+            .map(|p| p.address.clone())
+            .collect()
+    }
+    pub fn ready(&self) -> bool {
+        !self.shared.stopping.is_cancelled()
+    }
+    pub async fn lost(&self) {
+        self.shared.lost.cancelled().await;
+    }
+
+    pub async fn close(&self) -> bool {
+        self.shared.stopping.cancel();
+        self.shared.changed.notify_waiters();
+        let task = self.preparation.lock().take();
+        if let Some(job) = task {
+            let _ = job.await;
+        }
+        self.shared.save_stop.cancel();
+        let Some(mut writer) = self.writer.lock().take() else {
+            return true;
+        };
+        match timeout(Duration::from_secs(10), &mut writer).await {
+            Ok(Ok(saved)) => saved,
+            Ok(Err(_)) => false,
+            Err(_) => {
+                writer.abort();
+                let _ = writer.await;
+                false
+            }
+        }
+    }
+
+    pub async fn acquire(&self, id: Option<&str>) -> Result<Lease> {
+        let shared = &self.shared;
+        let pinned = if let Some(id) = id {
+            Some(
+                Uuid::parse_str(id)
+                    .ok()
+                    .and_then(|id| shared.schedule.lock().by_id.get(&id).copied())
+                    .ok_or_else(|| Error::upstream("The requested identity is unavailable."))?,
+            )
+        } else {
+            None
+        };
+        let mut wait = Reservation {
+            shared,
+            pinned,
+            active: false,
+        };
+        loop {
+            let changed = shared.changed.notified();
+            {
+                let mut s = shared.schedule.lock();
+                if !self.ready() {
+                    return Err(Error::unavailable("The identity pool is unavailable."));
+                }
+                if let Some(index) = s.select(pinned)? {
+                    s.sequence = s.sequence.wrapping_add(1);
+                    let sequence = s.sequence;
+                    let e = &mut s.slots[index];
+                    e.busy = true;
+                    if pinned.is_none() {
+                        e.assignments = e.assignments.saturating_add(1);
+                        e.selected = sequence;
+                    }
+                    return Ok(Lease {
+                        shared: shared.clone(),
+                        index,
+                        id: e.id,
+                        app: e.app.clone(),
+                        proxy_version: s.proxies[s.slots[index].proxy].version,
+                        outcome: None,
+                    });
+                }
+                if !wait.active {
+                    if s.queued >= shared.cfg.max_queue {
+                        return Err(Error::new(
+                            "service_busy",
+                            "The identity request queue is full.",
+                            503,
+                        ));
+                    }
+                    s.queued += 1;
+                    if let Some(i) = pinned {
+                        s.slots[i].waiting += 1;
+                    }
+                    wait.active = true;
+                }
+            }
+            changed.await;
+        }
+    }
+
+    pub async fn detail(&self, id: &str, op: &Operation) -> Result<(Value, String, String)> {
+        self.lookup(Some(id), op).await
+    }
+
+    pub async fn feed(&self, op: &Operation) -> Result<Value> {
+        self.lookup(None, op).await.map(|(data, _, _)| data)
+    }
+
+    async fn lookup(&self, id: Option<&str>, op: &Operation) -> Result<(Value, String, String)> {
+        let mut lease = self.acquire(None).await?;
+        let fetch = || async {
+            match id {
+                Some(id) => lease.app.detail(id, &self.shared.cfg.session_id).await,
+                None => lease.app.feed_page("0", 0).await,
+            }
+        };
+        let mut result = fetch().await;
+        if let Err(e) = &result
+            && lease.recover(e, op)
+        {
+            result = fetch().await;
+        }
+        lease.finish(result.as_ref().err());
+        Ok((
+            result.map_err(failure::public)?,
+            lease.id.to_string(),
+            lease.app.session.lock().profile.user_agent(),
+        ))
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.shared.stopping.cancel();
+        self.shared.save_stop.cancel();
+    }
+}
+
+struct Reservation<'a> {
+    shared: &'a Shared,
+    pinned: Option<usize>,
+    active: bool,
+}
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut s = self.shared.schedule.lock();
+            s.queued -= 1;
+            if let Some(index) = self.pinned {
+                let slot = &mut s.slots[index];
+                slot.waiting -= 1;
+                if slot.waiting == 0 && !slot.busy {
+                    self.shared.changed.notify_waiters();
+                }
+            }
+        }
+    }
+}
+
+pub struct Lease {
+    shared: Arc<Shared>,
+    index: usize,
+    id: Uuid,
+    pub app: Arc<App>,
+    proxy_version: u64,
+    // None denotes cancellation: persist session mutations without penalizing
+    // or resetting the route's health.
+    outcome: Option<Result<()>>,
+}
+
+impl Lease {
+    pub fn finish(&mut self, error: Option<&Error>) {
+        self.outcome = Some(error.cloned().map_or(Ok(()), Err));
+    }
+    pub fn recover(&self, e: &Error, op: &Operation) -> bool {
+        if !failure::recoverable(e) || !op.retry("identity_recovery") {
+            return false;
+        }
+        let recreate = e.code == "identity_rejected";
+        if recreate {
+            *self.app.session.lock() = Session::fresh();
+        } else {
+            self.app.session.lock().sdk = None;
+        }
+        let now = Utc::now();
+        let mut s = self.shared.schedule.lock();
+        let slot = &mut s.slots[self.index];
+        if recreate {
+            slot.registered = false;
+        }
+        slot.health.last_recovery = Some(if recreate { "recreate" } else { "refresh" }.into());
+        slot.health.last_recovery_at = Some(now);
+        slot.health.last_failure_at = Some(now);
+        slot.health.last_failure_code = Some(e.code.into());
+        true
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // Serialize outside the scheduler lock. A database write can finish
+        // after a new lease, so only the exact snapshot written is cleared.
+        let session = self.app.session.lock();
+        let registered = session.registered();
+        let raw = serde_json::value::to_raw_value(&*session);
+        drop(session);
+        let mut s = self.shared.schedule.lock();
+        let Schedule {
+            slots,
+            proxies,
+            dirty,
+            ..
+        } = &mut *s;
+        let entry = &mut slots[self.index];
+        let proxy = &mut proxies[entry.proxy];
+        entry.busy = false;
+        entry.registered = registered;
+        match &self.outcome {
+            Some(Ok(())) => {
+                entry.health.reset();
+                if proxy.version == self.proxy_version && proxy.health.failures > 0 {
+                    proxy.health.reset();
+                    proxy.version += 1;
+                }
+            }
+            Some(Err(e)) if matches!(e.code, "upstream_network_error" | "upstream_timeout") => {
+                proxy.health.failed(e, true);
+                proxy.version += 1;
+            }
+            Some(Err(e))
+                if matches!(
+                    e.code,
+                    "upstream_rate_limited"
+                        | "upstream_unavailable"
+                        | "upstream_invalid_response"
+                        | "upstream_blocked"
+                        | "upstream_rejected"
+                        | "identity_rejected"
+                        | "signature_rejected"
+                ) =>
+            {
+                entry.health.failed(e, false)
+            }
+            _ => {}
+        }
+        if let Ok(session) = raw {
+            dirty.insert(
+                entry.id,
+                Arc::new(Checkpoint {
+                    id: entry.id,
+                    proxy_id: self.shared.proxies[entry.proxy].id,
+                    ordinal: entry.ordinal,
+                    session,
+                    assignments: entry.assignments,
+                    health: entry.health.clone(),
+                    finished: Utc::now(),
+                }),
+            );
+            self.shared.persist.notify_one();
+        } else {
+            tracing::error!("identity checkpoint encoding failed");
+        }
+        drop(s);
+        self.shared.changed.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests;

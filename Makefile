@@ -1,36 +1,35 @@
-GO ?= go
-GOFMT ?= gofmt
-STATICCHECK ?= $(GO) run honnef.co/go/tools/cmd/staticcheck@v0.8.2
-GOVULNCHECK ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@v1.11.0
+CARGO ?= cargo
+CARGO_TARGET_DIR ?= target
 
 .PHONY: build run fmt fmt-check tidy-check vet lint test check bench
 
 build:
-	CGO_ENABLED=1 $(GO) build -trimpath -ldflags='-s -w' -o bin/tt-scrap ./cmd/tt-scrap
+	$(CARGO) build --locked --release --bin tt-scrap
+	mkdir -p bin
+	install -m755 "$(CARGO_TARGET_DIR)/release/tt-scrap" bin/tt-scrap
 
 run: build
 	./bin/tt-scrap
 
 fmt:
-	$(GOFMT) -w cmd internal openapi.go
+	$(CARGO) fmt --all
 
 fmt-check:
-	@files="$$($(GOFMT) -l cmd internal openapi.go)" || exit $$?; if [ -n "$$files" ]; then printf '%s\n' "$$files"; exit 1; fi
+	$(CARGO) fmt --all -- --check
 
 tidy-check:
-	$(GO) mod tidy -diff
+	$(CARGO) metadata --format-version 1 --locked --no-deps >/dev/null
 
 vet:
-	CGO_ENABLED=1 $(GO) vet ./...
+	$(CARGO) check --locked --all-targets
 
 lint:
-	CGO_ENABLED=1 $(STATICCHECK) ./...
-	$(GOVULNCHECK) ./...
+	$(CARGO) clippy --locked --all-targets -- -D warnings
 
 test:
-	CGO_ENABLED=1 $(GO) test -race -count=1 ./...
+	$(CARGO) test --locked
 
-check: fmt-check tidy-check vet test build
+check: fmt-check tidy-check lint test build
 
 bench:
-	CGO_ENABLED=1 $(GO) test ./internal/tiktokapp ./internal/identity ./internal/media -run '^$$' -bench . -benchmem
+	$(CARGO) bench --locked --bench pipeline

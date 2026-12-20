@@ -1,0 +1,169 @@
+use super::*;
+use crate::{operation::Delivery, spool::Buffer, test_support::Server};
+use axum::{
+    Router,
+    body::to_bytes,
+    extract::Request,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+};
+use futures_util::StreamExt;
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
+use tokio::time::Instant;
+
+fn budget() -> Operation {
+    let mut h = HeaderMap::new();
+    h.insert("x-tt-operation-budget-ms", "15000".parse().unwrap());
+    Operation::parse(&h, "/v1/tiktok/telegram-deliveries", Instant::now()).unwrap()
+}
+
+fn upload(size: u64) -> Upload {
+    Upload {
+        field: "document_file".into(),
+        file: MediaFile {
+            data: Buffer::from_bytes(vec![5; size as usize]),
+            mime: "image/jpeg",
+            size,
+            filename: "fixture.jpg".into(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn delivery_commit_waits_for_the_verified_tail_and_consumed_notice() {
+    let op = budget();
+    let mut rx = op.observe();
+    assert_eq!(rx.recv().await.unwrap().stage, "admission");
+    let (tx, hold) = oneshot::channel();
+    let multipart = Multipart::new(Fields::new(), vec![upload(HOLD + 33)]).unwrap();
+    let mut stream = Box::pin(multipart.stream(Some(hold), op.clone()));
+    assert!(stream.next().await.unwrap().is_ok());
+    assert_eq!(stream.next().await.unwrap().unwrap().len(), 33);
+    op.start_upload();
+    assert!(futures_util::poll!(stream.next()).is_pending());
+    assert!(rx.try_recv().is_err());
+    tx.send(()).unwrap();
+    assert!(futures_util::poll!(stream.next()).is_pending());
+    let event = rx.try_recv().unwrap();
+    assert_eq!(event.kind, "delivery_commit");
+    assert!(!op.may_retry());
+    assert!(futures_util::poll!(stream.next()).is_pending());
+    event.flushed.unwrap().send(()).unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap().len(), HOLD as usize);
+    assert!(stream.next().await.unwrap().is_ok());
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn canceled_preparation_and_full_upload_queue_never_commit() {
+    let op = budget();
+    let mut rx = op.observe();
+    rx.recv().await.unwrap();
+    let (tx, hold) = oneshot::channel();
+    drop(tx);
+    let multipart = Multipart::new(Fields::new(), vec![upload(256)]).unwrap();
+    let mut stream = Box::pin(multipart.stream(Some(hold), op.clone()));
+    op.start_upload();
+    assert!(stream.next().await.unwrap().is_ok());
+    assert!(stream.next().await.unwrap().is_err());
+    assert!(rx.try_recv().is_err());
+    let t = op.finish(504, "failed", "upstream_timeout").unwrap();
+    assert_eq!(t.delivery_state, Delivery::Uncommitted);
+    assert!(t.safe_to_retry);
+
+    let op = budget();
+    let mut cfg = Config::fixture();
+    cfg.bot_token = "fixture".into();
+    cfg.telegram_url = "http://127.0.0.1:1".into();
+    cfg.uploads = 1;
+    cfg.upload_max = 1024;
+    let c = Client::new(Arc::new(cfg)).unwrap();
+    let _permit = c.gate.acquire().await.unwrap();
+    let (tx, hold) = oneshot::channel();
+    tx.send(()).unwrap();
+    let call = c.call(
+        &op,
+        "sendDocument",
+        Fields::new(),
+        vec![upload(200)],
+        Some(hold),
+    );
+    assert!(timeout(Duration::from_millis(20), call).await.is_err());
+    let t = op.finish(504, "failed", "upstream_timeout").unwrap();
+    assert_eq!(t.delivery_state, Delivery::NotStarted);
+    assert!(t.safe_to_retry);
+    let op = budget();
+    let e = c
+        .call(&op, "sendDocument", Fields::new(), vec![upload(2048)], None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.code, "asset_too_large");
+    assert_eq!(
+        op.finish(413, "failed", e.code).unwrap().delivery_state,
+        Delivery::NotStarted
+    );
+}
+
+#[tokio::test]
+async fn telegram_confirmation_requires_a_single_valid_response_and_never_replays() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let requests = count.clone();
+    let server = Server::new(Router::new().fallback(move |r: Request| {
+        let requests = requests.clone();
+        async move {
+            requests.fetch_add(1, Ordering::SeqCst);
+            let (parts, body) = r.into_parts();
+            let data = to_bytes(body, 65536).await.unwrap();
+            assert_eq!(parts.headers["content-length"], data.len().to_string());
+            let (status, data) = match parts.uri.path() {
+                "/botfixture/success" => (200, r#"{"ok":true,"result":{"message_id":1}}"#),
+                "/botfixture/rejected" => (400, r#"{"ok":false,"error_code":400}"#),
+                "/botfixture/soft" => (200, r#"{"ok":false,"error_code":429}"#),
+                "/botfixture/trailing" => (200, r#"{"ok":true} {"ok":false}"#),
+                "/botfixture/bad" => (200, "not JSON"),
+                "/botfixture/server" => (500, r#"{"ok":false,"error_code":500}"#),
+                "/botfixture/redirect" => {
+                    return (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [("location", "/botfixture/success")],
+                    )
+                        .into_response();
+                }
+                _ => panic!("unexpected mock request"),
+            };
+            (StatusCode::from_u16(status).unwrap(), data).into_response()
+        }
+    }))
+    .await;
+    let mut cfg = Config::fixture();
+    cfg.bot_token = "fixture".into();
+    cfg.telegram_url = server.url.clone();
+    let client = Client::new(Arc::new(cfg)).unwrap();
+    for (n, (name, state, safe)) in [
+        ("success", Delivery::Confirmed, false),
+        ("rejected", Delivery::Rejected, true),
+        ("soft", Delivery::Rejected, true),
+        ("trailing", Delivery::Unknown, false),
+        ("bad", Delivery::Unknown, false),
+        ("server", Delivery::Unknown, false),
+        ("redirect", Delivery::Unknown, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let op = budget();
+        let res = client
+            .call(&op, name, Fields::new(), vec![upload(42)], None)
+            .await
+            .unwrap();
+        let reply = Response::collect(vec![res]).unwrap();
+        let t = op.finish(reply.status, reply.outcome, "").unwrap();
+        assert_eq!(t.delivery_state, state, "{name}");
+        assert_eq!(t.safe_to_retry, safe, "{name}");
+        assert_eq!(count.load(Ordering::SeqCst), n + 1, "{name}");
+    }
+}

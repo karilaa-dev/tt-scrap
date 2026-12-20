@@ -1,0 +1,359 @@
+//! HTTP compatibility layer. Route/method checks and bounded JSON parsing
+//! happen before authentication, except for private account imports.
+mod response;
+use crate::{
+    Error, Result,
+    download::Downloader,
+    instagram,
+    operation::{self, Operation},
+    platform::Service,
+    telegram::Telegram,
+    validation::{self, Fields},
+};
+use axum::{
+    Router,
+    body::{Body, Bytes, HttpBody},
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, Method, Uri, request::Parts},
+    response::Response,
+};
+use futures_util::FutureExt;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
+use percent_encoding::percent_decode_str;
+use response::{Reply, RequestLog};
+use serde_json::{Value, json};
+use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use subtle::ConstantTimeEq;
+use tokio::time::{Instant, timeout_at};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const IMPORT: &str = "/v1/instagram/accounts/imports";
+const ACCOUNTS: &str = "/v1/instagram/accounts";
+const PROFILES: &str = "/v1/instagram/device-profiles";
+const PREPARATION: &str = "/v1/tiktok/identities/preparations";
+const LIMIT: usize = 1 << 20;
+
+pub struct Api {
+    service: Arc<Service>,
+    downloader: Arc<Downloader>,
+    telegram: Telegram,
+    shutdown: CancellationToken,
+}
+pub fn router(service: Arc<Service>, shutdown: CancellationToken) -> Result<Router> {
+    let downloader = Downloader::new(service.clone())?;
+    let telegram = Telegram::new(downloader.clone())?;
+    let api = Arc::new(Api {
+        service,
+        downloader,
+        telegram,
+        shutdown,
+    });
+    Ok(Router::new().fallback(handle).with_state(api))
+}
+
+fn methods(path: &str) -> Option<&'static str> {
+    match path {
+        "/docs" | "/redoc" | "/docs/oauth2-redirect" | "/openapi.json" => Some("GET, HEAD"),
+        "/health/live" | "/health/ready" | PROFILES | ACCOUNTS => Some("GET"),
+        PREPARATION => Some("GET, POST"),
+        IMPORT
+        | "/v1/tiktok/resolutions"
+        | "/v1/tiktok/extractions"
+        | "/v1/instagram/extractions"
+        | "/v1/tiktok/music"
+        | "/v1/tiktok/telegram-deliveries"
+        | "/v1/instagram/telegram-deliveries" => Some("POST"),
+        p if asset_token(p).is_some() => Some("GET"),
+        _ => None,
+    }
+}
+fn asset_token(path: &str) -> Option<&str> {
+    path.strip_prefix("/v1/assets/")
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+}
+fn get_header<'a>(h: &'a HeaderMap, key: &str) -> &'a str {
+    h.get(key).and_then(|s| s.to_str().ok()).unwrap_or("")
+}
+fn authenticate(h: &HeaderMap, key: &str) -> Result<()> {
+    let value = get_header(h, "authorization");
+    if let Some((scheme, token)) = value.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
+        && !token.is_empty()
+        && bool::from(token.as_bytes().ct_eq(key.as_bytes()))
+    {
+        return Ok(());
+    }
+    Err(Error::new(
+        "authentication_required",
+        "A valid bearer token is required",
+        401,
+    ))
+}
+fn request_id(h: &HeaderMap) -> String {
+    let s = get_header(h, "x-request-id").trim();
+    if s.is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        s.chars().take(128).collect()
+    }
+}
+
+enum Admitted {
+    Done(Reply),
+    Work(Fields),
+}
+async fn body_bytes(body: &mut Body, deadline: Instant) -> Result<Bytes> {
+    timeout_at(deadline, Limited::new(body, LIMIT).collect())
+        .await?
+        .map(|frames| frames.to_bytes())
+        .map_err(|e| {
+            if e.is::<LengthLimitError>() {
+                Error::invalid()
+            } else {
+                Error::new("request_canceled", "Request canceled by caller", 499)
+            }
+        })
+}
+
+// HTTP/1 clients may send a small body on a GET or a rejected request. If
+// it arrives separately from the headers, dropping it can silently break
+// keep-alive. Drain only bounded, non-sensitive bodies and otherwise
+// explicitly signal that the connection will close.
+async fn reusable(body: &mut Body, headers: &HeaderMap, path: &str, start: Instant) -> bool {
+    if body.is_end_stream() {
+        return true;
+    }
+    let Some(n) = body.size_hint().upper().filter(|n| *n <= 65536) else {
+        return false;
+    };
+    if path == IMPORT || headers.contains_key("expect") {
+        return false;
+    }
+    timeout_at(
+        start + Duration::from_millis(250),
+        Limited::new(body, n as usize).collect(),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok())
+}
+
+impl Api {
+    fn early(&self, path: &str, method: &Method, uri: &Uri) -> Result<Option<Reply>> {
+        let Some(allowed) = methods(path) else {
+            if let Some(trimmed) = path.strip_suffix('/')
+                && methods(trimmed).is_some_and(|v| v != "GET, HEAD")
+            {
+                let target = match uri.query() {
+                    Some(q) => format!("{trimmed}?{q}"),
+                    None => trimmed.into(),
+                };
+                return Ok(Some(Reply::empty(307).header("location", &target)?));
+            }
+            return Ok(Some(Reply::json(404, &json!({"detail":"Not Found"}))?));
+        };
+        if !allowed.split(", ").any(|v| method.as_str() == v) {
+            return Ok(Some(
+                Reply::json(405, &json!({"detail":"Method Not Allowed"}))?
+                    .header("allow", allowed)?,
+            ));
+        }
+        let reply = match path {
+            "/health/live" => Reply::json(200, &json!({"status":"ok"}))?,
+            "/health/ready" => {
+                if !self.service.instagram_ready() {
+                    return Err(Error::unavailable("Instagram backend is not ready"));
+                }
+                if !self.service.tt.ready() {
+                    return Err(Error::unavailable("TikTok identities are not ready"));
+                }
+                Reply::json(200, &json!({"status":"ready"}))?
+            }
+            "/openapi.json" => Reply::bytes(
+                200,
+                "application/json",
+                Bytes::from_static(include_bytes!("../../openapi.json")),
+            )?,
+            "/docs" => Reply::html(include_str!("docs.html"))?,
+            "/redoc" => Reply::html(include_str!("redoc.html"))?,
+            "/docs/oauth2-redirect" => Reply::html(include_str!("oauth.html"))?,
+            _ => return Ok(None),
+        };
+        Ok(Some(reply))
+    }
+
+    async fn admit(
+        &self,
+        path: &str,
+        parts: &Parts,
+        body: &mut Body,
+        started: Instant,
+    ) -> Result<Admitted> {
+        if let Some(reply) = self.early(path, &parts.method, &parts.uri)? {
+            return Ok(Admitted::Done(reply));
+        }
+        let h = &parts.headers;
+        let mime = get_header(h, "content-type");
+        let deadline = started + Duration::from_secs(15);
+        if path == IMPORT {
+            authenticate(h, &self.service.cfg.api_key)?;
+            let data = body_bytes(body, deadline).await?;
+            let credentials = instagram::credentials::parse(mime, data).await?;
+            let results = Box::pin(self.service.ig.import(credentials)).await?;
+            return Ok(Admitted::Done(Reply::json(
+                200,
+                &json!({"results":results}),
+            )?));
+        }
+        let fields = if parts.method == Method::POST {
+            let data = body_bytes(body, deadline).await?;
+            if path == PREPARATION && data.is_empty() {
+                Fields::new()
+            } else {
+                validation::object(&data, mime, path == PREPARATION)?
+            }
+        } else {
+            Fields::new()
+        };
+        authenticate(h, &self.service.cfg.api_key)?;
+        let reply = match path {
+            PROFILES => Reply::json(200, &json!({"profiles":instagram::device::PROFILES}))?,
+            ACCOUNTS => Reply::json(
+                200,
+                &json!({"accounts":self.service.ig.status(),"active_limit":self.service.cfg.active_accounts}),
+            )?,
+            PREPARATION => {
+                if !fields.is_empty() {
+                    return Err(Error::invalid());
+                }
+                let get = parts.method == Method::GET;
+                let status = if get {
+                    self.service.tt.status()
+                } else {
+                    self.service.tt.start()?
+                };
+                Reply::json(
+                    if get || status.state == "completed" {
+                        200
+                    } else {
+                        202
+                    },
+                    &status,
+                )?
+            }
+            _ => return Ok(Admitted::Work(fields)),
+        };
+        Ok(Admitted::Done(reply))
+    }
+    async fn execute(&self, path: &str, fields: Fields, op: &Operation) -> Result<Reply> {
+        if let Some(token) = asset_token(path) {
+            let id = percent_decode_str(token)
+                .decode_utf8()
+                .map_err(|_| Error::missing_asset())?;
+            let source = self.service.assets.get(&id)?;
+            let asset = self.downloader.asset(&source, op).await?;
+            return Reply::asset(asset);
+        }
+        let field = |name: &str| fields.get(name).unwrap_or(&Value::Null);
+        match path {
+            "/v1/tiktok/resolutions" => {
+                let url = validation::http_url(field("url"))?;
+                Reply::json(200, &self.service.resolver.resolve(&url, false, op).await?)
+            }
+            "/v1/tiktok/extractions" => {
+                let url = validation::http_url(field("url"))?;
+                Reply::json(
+                    200,
+                    &self
+                        .service
+                        .tiktok(&url, validation::refresh(&fields)?, op)
+                        .await?,
+                )
+            }
+            "/v1/instagram/extractions" => {
+                let url = validation::http_url(field("url"))?;
+                Reply::json(
+                    200,
+                    &self
+                        .service
+                        .instagram(&url, validation::refresh(&fields)?)
+                        .await?,
+                )
+            }
+            "/v1/tiktok/music" => {
+                let id = validation::integer(field("video_id"), true)?;
+                Reply::json(200, &self.service.music(&id, false, op).await?)
+            }
+            "/v1/tiktok/telegram-deliveries" | "/v1/instagram/telegram-deliveries" => {
+                let is_ig = path.starts_with("/v1/instagram");
+                let request = validation::telegram(fields, is_ig)?;
+                let result = Box::pin(self.telegram.deliver(request, is_ig, op)).await?;
+                let mut reply = Reply::bytes(result.status, &result.mime, result.body)?;
+                if let Some(method) = result.method {
+                    reply = reply.header("x-telegram-method", method)?;
+                }
+                reply.outcome = result.outcome;
+                Ok(reply)
+            }
+            _ => Err(Error::internal()),
+        }
+    }
+}
+
+async fn bounded<T, F: Future<Output = Result<T>>>(
+    op: &Operation,
+    f: impl FnOnce() -> F,
+) -> Result<T> {
+    let future = AssertUnwindSafe(f()).catch_unwind();
+    let result = if let Some(d) = op.deadline {
+        if op.expired() {
+            return Err(Error::timeout());
+        }
+        timeout_at(d, future).await?
+    } else {
+        future.await
+    };
+    result.map_err(|_| Error::internal())?
+}
+
+async fn handle(State(api): State<Arc<Api>>, req: Request) -> Response {
+    let started = Instant::now();
+    let path = percent_decode_str(req.uri().path())
+        .decode_utf8_lossy()
+        .into_owned();
+    let id = request_id(req.headers());
+    let log = RequestLog::new(&id, req.method(), &path, started, api.shutdown.clone());
+    let head = req.method() == Method::HEAD;
+    let stream =
+        operation::supported(&path) && get_header(req.headers(), "accept") == operation::NDJSON;
+    let (parts, mut body) = req.into_parts();
+    let (op, admission) = match Operation::parse(&parts.headers, &path, started) {
+        Ok(op) => {
+            let result = bounded(&op, || api.admit(&path, &parts, &mut body, started)).await;
+            (op, result)
+        }
+        Err(e) => (Operation::default(), Err(e)),
+    };
+    let reuse = !op.expired() && reusable(&mut body, &parts.headers, &path, started).await;
+    drop(body);
+    let reply = match admission {
+        Err(e) => Reply::error(e, &id),
+        Ok(Admitted::Done(reply)) => reply,
+        Ok(Admitted::Work(fields)) if stream => {
+            return response::stream(api, path, fields, op, log);
+        }
+        Ok(Admitted::Work(fields)) => bounded(&op, || api.execute(&path, fields, &op))
+            .await
+            .unwrap_or_else(|e| Reply::error(e, &id)),
+    };
+    let mut response = reply.respond(&op, head, log);
+    if !reuse {
+        response
+            .headers_mut()
+            .insert("connection", HeaderValue::from_static("close"));
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests;

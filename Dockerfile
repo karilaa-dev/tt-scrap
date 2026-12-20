@@ -1,23 +1,17 @@
-FROM golang:1.27.5-trixie AS build
-RUN apt-get update \
-    && apt-get install --yes --no-install-recommends libheif-dev pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+FROM rust:1.100.1-trixie AS build
 WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
-COPY openapi.go openapi.json ./
-COPY cmd/ ./cmd/
-COPY internal/ ./internal/
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/tt-scrap ./cmd/tt-scrap
+COPY Cargo.toml Cargo.lock LICENSE.md openapi.json ./
+COPY data/ data/
+COPY src/ src/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --locked --release --bin tt-scrap && \
+    install -Dm755 target/release/tt-scrap /out/tt-scrap
 
 FROM debian:trixie-slim AS runtime
-RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates libheif1 libheif-plugin-libde265 libheif-plugin-dav1d \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --uid 10001 --create-home --shell /usr/sbin/nologin scrap
 WORKDIR /app
 COPY --from=build /out/tt-scrap /usr/local/bin/tt-scrap
-USER scrap
+USER 10001:10001
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5m --retries=3 \
     CMD ["tt-scrap", "healthcheck"]
