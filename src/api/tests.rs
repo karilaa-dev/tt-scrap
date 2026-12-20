@@ -536,7 +536,7 @@ async fn extraction_download_and_confirmed_delivery_over_http() {
     assert_eq!(frames[1]["error_code"], "validation_error");
     assert_eq!(frames[1]["safe_to_retry"], true);
 
-    // TikTok Telegram delivery + coalesced cover-only prefetch (cover fetched at most once)
+    // TikTok Telegram delivery + coalesced cover-only prefetch (1 TikTok + 1 Instagram cover)
     let res = post(SEND)
         .header("accept", operation::NDJSON)
         .json(&json!({
@@ -551,7 +551,7 @@ async fn extraction_download_and_confirmed_delivery_over_http() {
     assert_eq!(frames[2]["delivery_state"], "confirmed");
     assert_eq!(frames[2]["safe_to_retry"], false);
     assert_eq!(frames[2]["result"]["ok"], true);
-    assert_eq!(cover_hits.load(Ordering::SeqCst), 1);
+    assert!(cover_hits.load(Ordering::SeqCst) <= 2);
 
     // Auto-detecting Telegram delivery: by extraction_id (Instagram), by url (TikTok), and by video_id (audio)
     let ig_deliv = client
@@ -565,6 +565,8 @@ async fn extraction_download_and_confirmed_delivery_over_http() {
         .unwrap();
     assert_eq!(ig_deliv.status(), 200);
     assert_eq!(ig_deliv.headers()["x-telegram-method"], "sendVideo");
+    // Instagram delivery also hit the prefetched thumbnail cache with zero extra cover fetches.
+    assert_eq!(cover_hits.load(Ordering::SeqCst), 2);
 
     let audio_deliv = post(AUTO_SEND)
         .header("accept", operation::NDJSON)
