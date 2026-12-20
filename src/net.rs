@@ -45,7 +45,7 @@ pub(crate) fn client_builder_raw(proxy: &str, connections: usize) -> Result<Clie
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(15))
         .tcp_keepalive(Duration::from_secs(30))
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_idle_timeout(Duration::from_secs(300))
         .pool_max_idle_per_host(connections)
         .http2_initial_stream_window_size(Some(4 << 20))
         .http2_initial_connection_window_size(Some(16 << 20))
@@ -383,6 +383,14 @@ pub async fn check_media_url(url: &Url, https_only: bool) -> bool {
 }
 
 #[cfg(not(test))]
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+#[cfg(not(test))]
+const DNS_CACHE_CAP: usize = 512;
+#[cfg(not(test))]
+static DNS_CACHE: LazyLock<Mutex<HashMap<String, (bool, std::time::Instant)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(not(test))]
 pub async fn check_media_url(url: &Url, https_only: bool) -> bool {
     if !valid_media_url(url, https_only) {
         return false;
@@ -394,6 +402,13 @@ pub async fn check_media_url(url: &Url, https_only: bool) -> bool {
     if trimmed.parse::<IpAddr>().is_ok() {
         return true;
     }
+    let key = trimmed.to_ascii_lowercase();
+    let now = std::time::Instant::now();
+    if let Some(&(ok, until)) = DNS_CACHE.lock().get(&key)
+        && now < until
+    {
+        return ok;
+    }
     let port = url.port_or_known_default().unwrap_or(443);
     let Ok(Ok(addrs)) = tokio::time::timeout(
         Duration::from_secs(5),
@@ -404,13 +419,24 @@ pub async fn check_media_url(url: &Url, https_only: bool) -> bool {
         return false;
     };
     let mut any = false;
+    let mut all_public = true;
     for addr in addrs {
         any = true;
         if !is_public_ip(addr.ip()) {
-            return false;
+            all_public = false;
+            break;
         }
     }
-    any
+    let ok = any && all_public;
+    let mut cache = DNS_CACHE.lock();
+    if cache.len() >= DNS_CACHE_CAP {
+        cache.retain(|_, (_, until)| *until > now);
+        if cache.len() >= DNS_CACHE_CAP {
+            cache.clear();
+        }
+    }
+    cache.insert(key, (ok, now + DNS_CACHE_TTL));
+    ok
 }
 
 #[cfg(not(test))]

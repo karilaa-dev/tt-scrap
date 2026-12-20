@@ -261,3 +261,37 @@ async fn premature_telegram_success_before_tail_commit_is_rejected_while_early_4
     assert_eq!(t.delivery_state, Delivery::Rejected);
     assert!(t.safe_to_retry);
 }
+
+#[test]
+fn pick_shard_pins_sequential_to_shard_zero_and_fans_out_bursts() {
+    let mut cfg = Config::fixture();
+    cfg.bot_token = "fixture".into();
+    cfg.uploads = 8;
+    let client = Client::new(Arc::new(cfg)).unwrap();
+    assert_eq!(client.pool.len(), POOL_SHARDS);
+
+    // Sequential picks always reuse shard 0 once prior call completes.
+    for _ in 0..4 {
+        let g = client.pick_shard();
+        assert_eq!(g.index, 0);
+    }
+
+    // Concurrent picks fan out across idle shards 0, 1, 2, 3.
+    let g0 = client.pick_shard();
+    let g1 = client.pick_shard();
+    let g2 = client.pick_shard();
+    let g3 = client.pick_shard();
+    assert_eq!([g0.index, g1.index, g2.index, g3.index], [0, 1, 2, 3]);
+
+    // Dropping shard 0 makes the next pick immediately prefer shard 0 again.
+    drop(g0);
+    let g_next = client.pick_shard();
+    assert_eq!(g_next.index, 0);
+    drop((g1, g2, g3, g_next));
+    assert!(
+        client
+            .pool
+            .iter()
+            .all(|s| s.in_flight.load(Ordering::Acquire) == 0)
+    );
+}

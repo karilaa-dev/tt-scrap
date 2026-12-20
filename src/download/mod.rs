@@ -20,18 +20,24 @@ use reqwest::{
     header::{HeaderMap, HeaderValue},
 };
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     sync::mpsc::UnboundedSender,
     time::{Instant, sleep, timeout},
 };
 
 const FIRST_PART: u64 = 1 << 20;
+#[cfg(not(test))]
+const WEAK_ETAG_TTL: Duration = Duration::from_secs(600);
+#[cfg(not(test))]
+const WEAK_ETAG_CAP: usize = 128;
+
 pub struct Downloader {
     pub service: Arc<Service>,
     pub store: Store,
     gate: Gate,
     direct: net::Transport,
+    weak_etag_hosts: Mutex<HashMap<String, Instant>>,
 }
 enum Binding {
     TikTok(identity::Lease),
@@ -76,8 +82,44 @@ impl Downloader {
             store: Store::new(cfg),
             direct: net::Transport::open_media("", cfg.connections)?,
             gate: Gate::new(cfg.download_concurrency, cfg.max_queue),
+            weak_etag_hosts: Mutex::new(HashMap::new()),
             service,
         }))
+    }
+
+    fn ranged_allowed(&self, raw: &str) -> bool {
+        let Ok(url) = Url::parse(raw) else {
+            return true;
+        };
+        let Some(host) = url.host_str() else {
+            return true;
+        };
+        let key = host.to_ascii_lowercase();
+        let mut map = self.weak_etag_hosts.lock();
+        if let Some(&until) = map.get(&key) {
+            if Instant::now() < until {
+                return false;
+            }
+            map.remove(&key);
+        }
+        true
+    }
+
+    fn record_weak_etag(&self, url: &Url) {
+        #[cfg(not(test))]
+        if let Some(host) = url.host_str() {
+            let now = Instant::now();
+            let mut map = self.weak_etag_hosts.lock();
+            if map.len() >= WEAK_ETAG_CAP {
+                map.retain(|_, until| *until > now);
+                if map.len() >= WEAK_ETAG_CAP {
+                    map.clear();
+                }
+            }
+            map.insert(host.to_ascii_lowercase(), now + WEAK_ETAG_TTL);
+        }
+        #[cfg(test)]
+        let _ = url;
     }
     pub async fn batch(&self, route: Arc<Route>) -> Result<Batch<'_>> {
         let binding = match &*route {
@@ -367,8 +409,13 @@ impl Transfer<'_> {
 
     async fn once(&self, source: &str) -> Result<Downloaded> {
         let cfg = &self.batch.dl.service.cfg;
-        let ranged =
-            cfg.parts > 1 && !matches!(self.source.asset.kind, Kind::Cover | Kind::Thumbnail);
+        // Streamed Telegram uploads consume bytes sequentially from byte 0;
+        // skipping Range probing avoids weak/missing-ETag double fetches and
+        // mid-stream 1 MiB stall gaps on cold connections.
+        let ranged = self.started.is_none()
+            && cfg.parts > 1
+            && !matches!(self.source.asset.kind, Kind::Cover | Kind::Thumbnail)
+            && self.batch.dl.ranged_allowed(source);
         let mut response = self
             .open(source, ranged.then_some((0, FIRST_PART)), None)
             .await?;
@@ -386,6 +433,7 @@ impl Transfer<'_> {
                     bounds = Some((end, total, tag.to_owned()));
                 } else {
                     // A weak or missing validator makes parallel assembly unsafe.
+                    self.batch.dl.record_weak_etag(response.response.url());
                     drop(response);
                     response = self.open(source, None, None).await?;
                     if response.response.status() != 200 {

@@ -185,8 +185,14 @@ impl Resolver {
                         "TikTok redirect lacks a location",
                         502,
                     )
-                })?;
-            url = redirect(&url, location)?;
+                })?
+                .to_owned();
+            // Drain small redirect bodies so reqwest returns the proxy TLS
+            // connection to the keep-alive pool for subsequent short links.
+            if res.content_length().is_none_or(|n| n <= 4096) {
+                let _ = timeout(Duration::from_millis(50), net::read_limited(res, 4096)).await;
+            }
+            url = redirect(&url, &location)?;
             if video_id(url.path()).is_some() {
                 return Ok(url);
             }

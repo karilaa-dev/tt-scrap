@@ -43,13 +43,30 @@ struct StandardUrls {
 
 struct Shard {
     http: reqwest::Client,
+    in_flight: AtomicUsize,
     last_used: AtomicU64,
+}
+
+struct ShardGuard<'a> {
+    shard: &'a Shard,
+    started: Instant,
+    #[cfg(test)]
+    index: usize,
+}
+
+impl Drop for ShardGuard<'_> {
+    fn drop(&mut self) {
+        self.shard.last_used.store(
+            self.started.elapsed().as_secs().saturating_add(1),
+            Ordering::Relaxed,
+        );
+        self.shard.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub(super) struct Client {
     cfg: Arc<Config>,
     pool: Arc<[Shard]>,
-    next: AtomicUsize,
     started: Instant,
     gate: Gate,
     base_url: String,
@@ -252,6 +269,7 @@ impl Client {
         for _ in 0..shards {
             pool.push(Shard {
                 http: net::client("", per_shard)?,
+                in_flight: AtomicUsize::new(0),
                 last_used: AtomicU64::new(0),
             });
         }
@@ -270,7 +288,6 @@ impl Client {
             .flatten();
         Ok(Self {
             pool: pool.into(),
-            next: AtomicUsize::new(0),
             started: Instant::now(),
             gate: Gate::new(cfg.uploads, cfg.max_queue),
             base_url,
@@ -302,14 +319,35 @@ impl Client {
         });
     }
 
-    fn pick_shard(&self) -> &Shard {
-        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.pool.len();
-        let shard = &self.pool[idx];
+    /// Select the least-busy shard, preferring the lowest shard index (Shard 0)
+    /// when idle so sequential/sporadic uploads reuse the hottest TCP CWND while
+    /// concurrent bursts immediately fan out across independent shards.
+    fn pick_shard(&self) -> ShardGuard<'_> {
+        let mut best_idx = 0usize;
+        let mut best_load = usize::MAX;
+        for (i, shard) in self.pool.iter().enumerate() {
+            let load = shard.in_flight.load(Ordering::Acquire);
+            if load == 0 {
+                best_idx = i;
+                break;
+            }
+            if load < best_load {
+                best_load = load;
+                best_idx = i;
+            }
+        }
+        let shard = &self.pool[best_idx];
+        shard.in_flight.fetch_add(1, Ordering::AcqRel);
         shard.last_used.store(
             self.started.elapsed().as_secs().saturating_add(1),
             Ordering::Relaxed,
         );
-        shard
+        ShardGuard {
+            shard,
+            started: self.started,
+            #[cfg(test)]
+            index: best_idx,
+        }
     }
 
     fn endpoint_url(&self, method: &str) -> Result<Url> {
@@ -350,8 +388,9 @@ impl Client {
             let mut content_type = String::with_capacity(30 + multipart.boundary.len());
             content_type.push_str("multipart/form-data; boundary=");
             content_type.push_str(&multipart.boundary);
-            let shard = self.pick_shard();
-            let request = shard
+            let shard_guard = self.pick_shard();
+            let request = shard_guard
+                .shard
                 .http
                 .post(url)
                 .header("content-type", content_type)
@@ -367,7 +406,7 @@ impl Client {
                 op.commit().await?;
             }
             op.start_upload();
-            let mut response = shard.http.execute(request).await.map_err(|e| {
+            let mut response = shard_guard.shard.http.execute(request).await.map_err(|e| {
                 if e.is_timeout() {
                     timed_out()
                 } else {

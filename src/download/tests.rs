@@ -193,3 +193,47 @@ async fn corrupt_media_wakes_early_consumer_without_final_byte() {
     test_support::close(&platform).await;
     t.close().await;
 }
+
+#[tokio::test]
+async fn streamed_delivery_skips_range_probe_for_single_continuous_get() {
+    let Some(mut t) = TestDb::new().await else {
+        return;
+    };
+    let data = Bytes::from(mp4::fixture(2 << 20));
+    let expected_len = data.len() as u64;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let range_seen = Arc::new(AtomicUsize::new(0));
+    let (c, r) = (calls.clone(), range_seen.clone());
+    let server = Server::new(Router::new().fallback(move |h: HeaderMap| {
+        let data = data.clone();
+        let (c, r) = (c.clone(), r.clone());
+        async move {
+            c.fetch_add(1, Ordering::SeqCst);
+            if h.contains_key("range") {
+                r.fetch_add(1, Ordering::SeqCst);
+            }
+            data.into_response()
+        }
+    }))
+    .await;
+    t.cfg.parts = 4;
+    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    let dl = Downloader::new(platform.clone()).unwrap();
+    let op = Operation::default();
+    let src = fixture(&dl, &server.url, Kind::Video);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let downloaded = dl
+        .batch(src.route.clone())
+        .await
+        .unwrap()
+        .transfer(&src, &op, 0, false, Some(&tx))
+        .await
+        .unwrap();
+    assert!(rx.try_recv().is_ok());
+    assert_eq!(downloaded.file.size, expected_len);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(range_seen.load(Ordering::SeqCst), 0);
+    drop(downloaded);
+    test_support::close(&platform).await;
+    t.close().await;
+}
