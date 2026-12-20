@@ -2,7 +2,7 @@ use super::{Api, bounded};
 use crate::{
     Error, Result,
     download::Downloaded,
-    operation::{self, Operation, Terminal},
+    operation::{self, Operation, Progress, Terminal},
     spool::{Buffer, CHUNK},
     validation::Fields,
 };
@@ -11,16 +11,17 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::Response,
 };
+use bytes::BytesMut;
 use serde::Serialize;
 use serde_json::{json, value::RawValue};
-use std::{convert::Infallible, sync::Arc};
+use std::{convert::Infallible, fmt::Write as _, io::Write as _, sync::Arc};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct RequestLog {
     id: String,
     method: Method,
-    pub(super) path: String,
+    pub(super) path: &'static str,
     start: Instant,
     stop: CancellationToken,
     wire: u16,
@@ -36,17 +37,10 @@ impl RequestLog {
         start: Instant,
         stop: CancellationToken,
     ) -> Self {
-        let safe = if path.starts_with("/v1/assets/") {
-            "/v1/assets/{token}"
-        } else if super::methods(path).is_none() {
-            "/unknown"
-        } else {
-            path
-        };
         Self {
             id: id.into(),
             method: method.clone(),
-            path: safe.into(),
+            path: super::route_label(path),
             start,
             stop,
             wire: 0,
@@ -106,16 +100,18 @@ pub(super) struct Reply {
     file: Option<Buffer>,
     pub outcome: &'static str,
     code: &'static str,
+    compact_json: bool,
 }
 impl Reply {
     pub fn empty(status: u16) -> Self {
         Self {
             status,
-            headers: HeaderMap::new(),
+            headers: HeaderMap::with_capacity(6),
             data: Bytes::new(),
             file: None,
             outcome: "succeeded",
             code: "",
+            compact_json: false,
         }
     }
     pub fn header(mut self, name: &'static str, value: &str) -> Result<Self> {
@@ -126,25 +122,46 @@ impl Reply {
         Ok(self)
     }
     pub fn bytes(status: u16, mime: &str, data: Bytes) -> Result<Self> {
-        let mut reply = Self::empty(status).header("content-type", mime)?;
+        let mut reply = Self::empty(status);
+        reply.headers.insert(
+            "content-type",
+            if mime == "application/json" {
+                HeaderValue::from_static("application/json")
+            } else {
+                HeaderValue::from_str(mime).map_err(|_| Error::internal())?
+            },
+        );
         reply.data = data;
         Ok(reply)
     }
+    pub fn static_json(status: u16, data: &'static [u8]) -> Self {
+        let mut reply = Self::empty(status);
+        reply
+            .headers
+            .insert("content-type", HeaderValue::from_static("application/json"));
+        reply.data = Bytes::from_static(data);
+        reply.compact_json = true;
+        reply
+    }
     pub fn json(status: u16, value: &impl Serialize) -> Result<Self> {
-        Self::bytes(
-            status,
-            "application/json",
-            serde_json::to_vec(value)
-                .map_err(|_| Error::internal())?
-                .into(),
-        )
+        let mut buf = Vec::with_capacity(512);
+        serde_json::to_writer(&mut buf, value).map_err(|_| Error::internal())?;
+        let mut reply = Self::empty(status);
+        reply
+            .headers
+            .insert("content-type", HeaderValue::from_static("application/json"));
+        reply.data = buf.into();
+        reply.compact_json = true;
+        Ok(reply)
     }
     pub fn html(data: &'static str) -> Result<Self> {
-        Self::bytes(
-            200,
-            "text/html; charset=utf-8",
-            Bytes::from_static(data.as_bytes()),
-        )
+        let mut reply = Self::empty(200);
+        reply.headers.insert(
+            "content-type",
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        reply.data = Bytes::from_static(data.as_bytes());
+        Ok(reply)
     }
     pub fn error(e: Error, id: &str) -> Self {
         let mut reply = Self::json(
@@ -198,11 +215,17 @@ impl Reply {
             .unwrap_or(self.data.len() as u64);
         self.headers.insert("content-length", size.into());
         self.headers.insert("x-request-id", log.id.parse().unwrap());
+        let mut timing = [0u8; 32];
+        let mut cur = std::io::Cursor::new(&mut timing[..]);
+        let _ = write!(
+            cur,
+            "app;dur={:.3}",
+            log.start.elapsed().as_secs_f64() * 1000.
+        );
+        let timing_len = cur.position() as usize;
         self.headers.insert(
             "server-timing",
-            format!("app;dur={:.3}", log.start.elapsed().as_secs_f64() * 1000.)
-                .parse()
-                .unwrap(),
+            HeaderValue::from_bytes(&timing[..timing_len]).unwrap(),
         );
         let body = if head {
             log.finish(status, code);
@@ -211,7 +234,7 @@ impl Reply {
             log.wire = status;
             Body::from_stream(async_stream::stream! {
                 while log.bytes < size {
-                    match buffer.chunk(log.bytes, CHUNK).await {
+                    match buffer.next_chunk(log.bytes, CHUNK).await {
                         Ok(data) if !data.is_empty() => {
                             log.bytes += data.len() as u64;
                             if log.bytes == size {
@@ -241,33 +264,67 @@ impl Reply {
     }
 }
 
-#[derive(Serialize)]
-struct TerminalFrame<T> {
-    #[serde(flatten)]
-    terminal: Terminal,
-    result: Option<T>,
+fn progress_line(p: &Progress) -> Bytes {
+    let mut out = BytesMut::with_capacity(96);
+    let _ = writeln!(
+        out,
+        "{{\"type\":\"{}\",\"attempt\":{},\"max_attempts\":{},\"stage\":\"{}\"}}",
+        p.kind, p.attempt, p.max_attempts, p.stage
+    );
+    out.freeze()
 }
-fn line(v: &impl Serialize) -> Bytes {
-    let mut data = serde_json::to_vec(v).expect("serializable progress");
-    data.push(b'\n');
-    data.into()
+
+fn write_terminal_prefix(out: &mut BytesMut, t: &Terminal) {
+    let _ = write!(
+        out,
+        "{{\"type\":\"{}\",\"attempt\":{},\"max_attempts\":{},\"status\":{},\"outcome\":\"{}\",\"error_code\":\"{}\",\"delivery_state\":\"{}\",\"safe_to_retry\":{},\"result\":",
+        t.kind,
+        t.attempt,
+        t.max_attempts,
+        t.status,
+        t.outcome,
+        t.error_code,
+        t.delivery_state.name(),
+        if t.safe_to_retry { "true" } else { "false" }
+    );
 }
 
 // A Telegram response can be pretty-printed JSON. Keep one physical line
 // per event while leaving compact responses borrowed and lossless.
-fn terminal_line(terminal: Terminal, data: &[u8]) -> Bytes {
-    if data.contains(&b'\n') || data.contains(&b'\r') {
-        line(&TerminalFrame {
-            terminal,
-            result: serde_json::from_slice::<serde_json::Value>(data).ok(),
-        })
-    } else {
-        line(&TerminalFrame {
-            terminal,
-            result: serde_json::from_slice::<&RawValue>(data).ok(),
-        })
+fn terminal_line(terminal: Terminal, data: &[u8], compact_json: bool) -> Bytes {
+    if compact_json {
+        let mut out = BytesMut::with_capacity(192 + data.len());
+        write_terminal_prefix(&mut out, &terminal);
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"}\n");
+        return out.freeze();
     }
+    if !data.contains(&b'\n') && !data.contains(&b'\r') {
+        if let Ok(raw) = serde_json::from_slice::<&RawValue>(data) {
+            let trimmed = raw.get().as_bytes();
+            let mut out = BytesMut::with_capacity(192 + trimmed.len());
+            write_terminal_prefix(&mut out, &terminal);
+            out.extend_from_slice(trimmed);
+            out.extend_from_slice(b"}\n");
+            return out.freeze();
+        }
+        let mut out = BytesMut::with_capacity(196);
+        write_terminal_prefix(&mut out, &terminal);
+        out.extend_from_slice(b"null}\n");
+        return out.freeze();
+    }
+    let mut out = BytesMut::with_capacity(196 + data.len());
+    write_terminal_prefix(&mut out, &terminal);
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) {
+        let _ = serde_json::to_writer((&mut out).writer(), &value);
+    } else {
+        out.extend_from_slice(b"null");
+    }
+    out.extend_from_slice(b"}\n");
+    out.freeze()
 }
+
+use bytes::BufMut as _;
 
 pub(super) fn stream(
     api: Arc<Api>,
@@ -286,7 +343,7 @@ pub(super) fn stream(
             tokio::select! {
                 biased;
                 Some(progress) = rx.recv() => {
-                    let data = line(&progress);
+                    let data = progress_line(&progress);
                     log.bytes += data.len() as u64;
                     yield Ok::<_, Infallible>(data);
                     if let Some(tx) = progress.flushed {
@@ -300,11 +357,11 @@ pub(super) fn stream(
         };
         let terminal = op.finish(reply.status, reply.outcome, reply.code).expect("admitted budget");
         while let Ok(progress) = rx.try_recv() {
-            let data = line(&progress);
+            let data = progress_line(&progress);
             log.bytes += data.len() as u64;
             yield Ok(data);
         }
-        let data = terminal_line(terminal, &reply.data);
+        let data = terminal_line(terminal, &reply.data, reply.compact_json);
         log.bytes += data.len() as u64;
         log.finish(reply.status, reply.code);
         yield Ok(data);
@@ -339,12 +396,13 @@ mod tests {
         let line = terminal_line(
             terminal(),
             b"{\r\n   \"ok\": true,\n \"id\": 9007199254740993123456\n}",
+            false,
         );
         assert_eq!(line.iter().filter(|v| **v == b'\n').count(), 1);
         let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
         assert_eq!(value["result"]["id"].to_string(), "9007199254740993123456");
         for raw in [b"{}".as_slice(), b"not json", b"{}{}"] {
-            let data = terminal_line(terminal(), raw);
+            let data = terminal_line(terminal(), raw, false);
             let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
             assert_eq!(value["result"].is_null(), raw != b"{}");
         }

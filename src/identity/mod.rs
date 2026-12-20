@@ -8,7 +8,7 @@ use crate::net::Transport;
 use crate::{
     Config, Error, Result,
     operation::Operation,
-    tiktok::{client::App, failure, session::Session},
+    tiktok::{client::App, detail::Aweme, failure, session::Session},
 };
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
@@ -295,27 +295,13 @@ impl Pool {
         }
     }
 
-    pub async fn detail(&self, id: &str, op: &Operation) -> Result<(Value, String, String)> {
-        self.lookup(Some(id), op).await
-    }
-
-    pub async fn feed(&self, op: &Operation) -> Result<Value> {
-        self.lookup(None, op).await.map(|(data, _, _)| data)
-    }
-
-    async fn lookup(&self, id: Option<&str>, op: &Operation) -> Result<(Value, String, String)> {
+    pub async fn detail(&self, id: &str, op: &Operation) -> Result<(Aweme, String, String)> {
         let mut lease = self.acquire(None).await?;
-        let fetch = || async {
-            match id {
-                Some(id) => lease.app.detail(id, &self.shared.cfg.session_id).await,
-                None => lease.app.feed_page("0", 0).await,
-            }
-        };
-        let mut result = fetch().await;
+        let mut result = lease.app.detail(id, &self.shared.cfg.session_id).await;
         if let Err(e) = &result
             && lease.recover(e, op)
         {
-            result = fetch().await;
+            result = lease.app.detail(id, &self.shared.cfg.session_id).await;
         }
         lease.finish(result.as_ref().err());
         Ok((
@@ -323,6 +309,18 @@ impl Pool {
             lease.id.to_string(),
             lease.app.session.lock().profile.user_agent(),
         ))
+    }
+
+    pub async fn feed(&self, op: &Operation) -> Result<Value> {
+        let mut lease = self.acquire(None).await?;
+        let mut result = lease.app.feed_page("0", 0).await;
+        if let Err(e) = &result
+            && lease.recover(e, op)
+        {
+            result = lease.app.feed_page("0", 0).await;
+        }
+        lease.finish(result.as_ref().err());
+        result.map_err(failure::public)
     }
 }
 
@@ -395,12 +393,11 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        // Serialize outside the scheduler lock. A database write can finish
-        // after a new lease, so only the exact snapshot written is cleared.
-        let session = self.app.session.lock();
+        // Snapshot the session state outside the scheduler lock, deferring JSON
+        // serialization to the background database writer so rapid requests on
+        // the same identity coalesce without blocking the hot request path.
+        let session = self.app.session.lock().clone();
         let registered = session.registered();
-        let raw = serde_json::value::to_raw_value(&*session);
-        drop(session);
         let mut s = self.shared.schedule.lock();
         let Schedule {
             slots,
@@ -440,25 +437,21 @@ impl Drop for Lease {
             }
             _ => {}
         }
-        if let Ok(session) = raw {
-            dirty.insert(
-                entry.id,
-                Arc::new(Checkpoint {
-                    id: entry.id,
-                    proxy_id: self.shared.proxies[entry.proxy].id,
-                    ordinal: entry.ordinal,
-                    session,
-                    assignments: entry.assignments,
-                    health: entry.health.clone(),
-                    finished: Utc::now(),
-                }),
-            );
-            self.shared.persist.notify_one();
-        } else {
-            tracing::error!("identity checkpoint encoding failed");
-        }
+        dirty.insert(
+            entry.id,
+            Arc::new(Checkpoint {
+                id: entry.id,
+                proxy_id: self.shared.proxies[entry.proxy].id,
+                ordinal: entry.ordinal,
+                session,
+                assignments: entry.assignments,
+                health: entry.health.clone(),
+                finished: Utc::now(),
+            }),
+        );
         drop(s);
         self.shared.changed.notify_waiters();
+        self.shared.persist.notify_one();
     }
 }
 

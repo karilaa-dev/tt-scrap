@@ -3,6 +3,7 @@
 mod response;
 use crate::{
     Error, Result,
+    cache::fast_uuid,
     download::Downloader,
     instagram,
     operation::{self, Operation},
@@ -22,11 +23,10 @@ use http_body_util::{BodyExt, LengthLimitError, Limited};
 use percent_encoding::percent_decode_str;
 use response::{Reply, RequestLog};
 use serde_json::{Value, json};
-use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{borrow::Cow, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 const IMPORT: &str = "/v1/instagram/accounts/imports";
 const ACCOUNTS: &str = "/v1/instagram/accounts";
@@ -52,6 +52,28 @@ pub fn router(service: Arc<Service>, shutdown: CancellationToken) -> Result<Rout
     Ok(Router::new().fallback(handle).with_state(api))
 }
 
+fn route_label(path: &str) -> &'static str {
+    match path {
+        "/docs" => "/docs",
+        "/redoc" => "/redoc",
+        "/docs/oauth2-redirect" => "/docs/oauth2-redirect",
+        "/openapi.json" => "/openapi.json",
+        "/health/live" => "/health/live",
+        "/health/ready" => "/health/ready",
+        PROFILES => PROFILES,
+        ACCOUNTS => ACCOUNTS,
+        PREPARATION => PREPARATION,
+        IMPORT => IMPORT,
+        "/v1/tiktok/resolutions" => "/v1/tiktok/resolutions",
+        "/v1/tiktok/extractions" => "/v1/tiktok/extractions",
+        "/v1/instagram/extractions" => "/v1/instagram/extractions",
+        "/v1/tiktok/music" => "/v1/tiktok/music",
+        "/v1/tiktok/telegram-deliveries" => "/v1/tiktok/telegram-deliveries",
+        "/v1/instagram/telegram-deliveries" => "/v1/instagram/telegram-deliveries",
+        p if p.starts_with("/v1/assets/") => "/v1/assets/{token}",
+        _ => "/unknown",
+    }
+}
 fn methods(path: &str) -> Option<&'static str> {
     match path {
         "/docs" | "/redoc" | "/docs/oauth2-redirect" | "/openapi.json" => Some("GET, HEAD"),
@@ -93,7 +115,10 @@ fn authenticate(h: &HeaderMap, key: &str) -> Result<()> {
 fn request_id(h: &HeaderMap) -> String {
     let s = get_header(h, "x-request-id").trim();
     if s.is_empty() {
-        Uuid::new_v4().to_string()
+        let mut buf = [0u8; 36];
+        fast_uuid().hyphenated().encode_lower(&mut buf).to_owned()
+    } else if s.len() <= 128 && s.is_ascii() {
+        s.to_owned()
     } else {
         s.chars().take(128).collect()
     }
@@ -150,16 +175,16 @@ impl Api {
                 };
                 return Ok(Some(Reply::empty(307).header("location", &target)?));
             }
-            return Ok(Some(Reply::json(404, &json!({"detail":"Not Found"}))?));
+            return Ok(Some(Reply::static_json(404, br#"{"detail":"Not Found"}"#)));
         };
         if !allowed.split(", ").any(|v| method.as_str() == v) {
             return Ok(Some(
-                Reply::json(405, &json!({"detail":"Method Not Allowed"}))?
+                Reply::static_json(405, br#"{"detail":"Method Not Allowed"}"#)
                     .header("allow", allowed)?,
             ));
         }
         let reply = match path {
-            "/health/live" => Reply::json(200, &json!({"status":"ok"}))?,
+            "/health/live" => Reply::static_json(200, br#"{"status":"ok"}"#),
             "/health/ready" => {
                 if !self.service.instagram_ready() {
                     return Err(Error::unavailable("Instagram backend is not ready"));
@@ -167,7 +192,7 @@ impl Api {
                 if !self.service.tt.ready() {
                     return Err(Error::unavailable("TikTok identities are not ready"));
                 }
-                Reply::json(200, &json!({"status":"ready"}))?
+                Reply::static_json(200, br#"{"status":"ready"}"#)
             }
             "/openapi.json" => Reply::bytes(
                 200,
@@ -318,15 +343,18 @@ async fn bounded<T, F: Future<Output = Result<T>>>(
 
 async fn handle(State(api): State<Arc<Api>>, req: Request) -> Response {
     let started = Instant::now();
-    let path = percent_decode_str(req.uri().path())
-        .decode_utf8_lossy()
-        .into_owned();
-    let id = request_id(req.headers());
-    let log = RequestLog::new(&id, req.method(), &path, started, api.shutdown.clone());
-    let head = req.method() == Method::HEAD;
-    let stream =
-        operation::supported(&path) && get_header(req.headers(), "accept") == operation::NDJSON;
     let (parts, mut body) = req.into_parts();
+    let raw_path = parts.uri.path();
+    let path: Cow<'_, str> = if raw_path.as_bytes().contains(&b'%') {
+        percent_decode_str(raw_path).decode_utf8_lossy()
+    } else {
+        Cow::Borrowed(raw_path)
+    };
+    let id = request_id(&parts.headers);
+    let log = RequestLog::new(&id, &parts.method, &path, started, api.shutdown.clone());
+    let head = parts.method == Method::HEAD;
+    let stream =
+        operation::supported(&path) && get_header(&parts.headers, "accept") == operation::NDJSON;
     let (op, admission) = match Operation::parse(&parts.headers, &path, started) {
         Ok(op) => {
             let result = bounded(&op, || api.admit(&path, &parts, &mut body, started)).await;
@@ -340,7 +368,7 @@ async fn handle(State(api): State<Arc<Api>>, req: Request) -> Response {
         Err(e) => Reply::error(e, &id),
         Ok(Admitted::Done(reply)) => reply,
         Ok(Admitted::Work(fields)) if stream => {
-            return response::stream(api, path, fields, op, log);
+            return response::stream(api, path.into_owned(), fields, op, log);
         }
         Ok(Admitted::Work(fields)) => bounded(&op, || api.execute(&path, fields, &op))
             .await

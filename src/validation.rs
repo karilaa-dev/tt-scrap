@@ -6,7 +6,10 @@ use url::Url;
 pub type Fields = Map<String, Value>;
 
 pub fn object(raw: &[u8], mime: &str, empty: bool) -> Result<Fields> {
-    if !mime.is_empty() {
+    if !mime.is_empty()
+        && !mime.eq_ignore_ascii_case("application/json")
+        && !mime.eq_ignore_ascii_case("application/json; charset=utf-8")
+    {
         let mime = mime.parse::<mime::Mime>().map_err(|_| Error::invalid())?;
         if mime.type_() != mime::APPLICATION
             || mime.subtype() != mime::JSON && mime.suffix() != Some(mime::JSON)
@@ -161,53 +164,66 @@ pub fn integer(v: &Value, positive: bool) -> Result<String> {
     })
 }
 
-const STRINGS: &[&str] = &[
-    "business_connection_id",
-    "callback_query_id",
-    "caption",
-    "parse_mode",
-    "performer",
-    "title",
-    "message_effect_id",
-];
-const INTS: &[&str] = &[
-    "message_thread_id",
-    "direct_messages_topic_id",
-    "receiver_user_id",
-    "duration",
-    "width",
-    "height",
-    "start_timestamp",
-];
-const BOOLS: &[&str] = &[
-    "show_caption_above_media",
-    "has_spoiler",
-    "supports_streaming",
-    "disable_content_type_detection",
-    "disable_notification",
-    "protect_content",
-    "allow_paid_broadcast",
-];
-const OBJECTS: &[&str] = &[
-    "suggested_post_parameters",
-    "reply_parameters",
-    "reply_markup",
-];
-const RESERVED: &[&str] = &[
-    "audio",
-    "cover",
-    "document",
-    "media",
-    "photo",
-    "thumbnail",
-    "video",
-];
+#[inline]
+fn is_string_field(key: &str) -> bool {
+    matches!(
+        key,
+        "business_connection_id"
+            | "callback_query_id"
+            | "caption"
+            | "parse_mode"
+            | "performer"
+            | "title"
+            | "message_effect_id"
+    )
+}
+#[inline]
+fn is_int_field(key: &str) -> bool {
+    matches!(
+        key,
+        "message_thread_id"
+            | "direct_messages_topic_id"
+            | "receiver_user_id"
+            | "duration"
+            | "width"
+            | "height"
+            | "start_timestamp"
+    )
+}
+#[inline]
+fn is_bool_field(key: &str) -> bool {
+    matches!(
+        key,
+        "show_caption_above_media"
+            | "has_spoiler"
+            | "supports_streaming"
+            | "disable_content_type_detection"
+            | "disable_notification"
+            | "protect_content"
+            | "allow_paid_broadcast"
+    )
+}
+#[inline]
+fn is_object_field(key: &str) -> bool {
+    matches!(
+        key,
+        "suggested_post_parameters" | "reply_parameters" | "reply_markup"
+    )
+}
+#[inline]
+fn is_reserved_field(key: &str) -> bool {
+    matches!(
+        key,
+        "audio" | "cover" | "document" | "media" | "photo" | "thumbnail" | "video"
+    )
+}
 
 pub fn known(field: &str) -> bool {
     matches!(field, "chat_id" | "caption_entities")
-        || [STRINGS, INTS, BOOLS, OBJECTS]
-            .iter()
-            .any(|list| list.contains(&field))
+        || is_string_field(field)
+        || is_int_field(field)
+        || is_bool_field(field)
+        || is_object_field(field)
 }
 
 pub enum Selector {
@@ -288,7 +304,7 @@ pub fn telegram(mut body: Fields, instagram: bool) -> Result<TelegramRequest> {
         return Err(Error::invalid());
     };
     if fields.get("chat_id").is_none_or(Value::is_null)
-        || RESERVED.iter().any(|k| fields.contains_key(*k))
+        || fields.keys().any(|k| is_reserved_field(k))
     {
         return Err(Error::invalid());
     }
@@ -297,8 +313,8 @@ pub fn telegram(mut body: Fields, instagram: bool) -> Result<TelegramRequest> {
             continue;
         }
         let key = key.as_str();
-        if STRINGS.contains(&key) && !v.is_string()
-            || OBJECTS.contains(&key) && !v.is_object()
+        if is_string_field(key) && !v.is_string()
+            || is_object_field(key) && !v.is_object()
             || key == "caption_entities"
                 && !v
                     .as_array()
@@ -306,9 +322,9 @@ pub fn telegram(mut body: Fields, instagram: bool) -> Result<TelegramRequest> {
         {
             return Err(Error::invalid());
         }
-        if INTS.contains(&key) || key == "chat_id" && !v.is_string() {
+        if is_int_field(key) || key == "chat_id" && !v.is_string() {
             *v = number(v)?;
-        } else if BOOLS.contains(&key) {
+        } else if is_bool_field(key) {
             *v = Value::Bool(boolean(v)?);
         }
     }

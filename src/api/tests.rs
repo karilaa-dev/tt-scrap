@@ -7,6 +7,7 @@ use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tower::ServiceExt;
+use uuid::Uuid;
 
 const RESOLVE: &str = "/v1/tiktok/resolutions";
 const EXTRACT: &str = "/v1/tiktok/extractions";

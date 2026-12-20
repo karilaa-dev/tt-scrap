@@ -114,3 +114,201 @@ fn tiktok_slides_music_and_large_numeric_id() {
     assert_eq!(v["likes"], 42);
     assert!(v["views"].is_null());
 }
+
+#[test]
+fn streaming_tiktok_parser_matches_value_normalization_on_fixtures_and_edge_cases() {
+    use crate::tiktok::detail;
+
+    fn strip_dynamic(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                for key in ["extraction_id", "asset_id", "download_url", "expires_at"] {
+                    if m.contains_key(key) {
+                        m.insert(key.into(), json!("<dyn>"));
+                    }
+                }
+                for child in m.values_mut() {
+                    strip_dynamic(child);
+                }
+            }
+            Value::Array(a) => {
+                for child in a {
+                    strip_dynamic(child);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let cfg = Config::fixture();
+    let assets_v = Assets::new(&cfg);
+    let assets_s = Assets::new(&cfg);
+    let route = || Route::TikTok {
+        identity: "i".into(),
+        user_agent: "ua".into(),
+        referer: "ref".into(),
+    };
+
+    // 1. Every TikTok fixture in tests/fixtures/extractions.json
+    let fixtures: Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/extractions.json")).unwrap();
+    for fx in fixtures.as_array().unwrap() {
+        if fx["expected"]["method"].is_string() {
+            continue;
+        }
+        let id = fx["expected"]["source_id"].as_str().unwrap();
+        let raw = serde_json::to_vec(&fx["input"]).unwrap();
+        let p_val = tiktok(&assets_v.batch(route()), id, &fx["input"], 0).unwrap();
+        let aweme = detail::parse_aweme(&raw).unwrap();
+        let p_str = tiktok_aweme(&assets_s.batch(route()), id, aweme, 0).unwrap();
+        let (mut jv, mut js) = (
+            serde_json::to_value(p_val).unwrap(),
+            serde_json::to_value(p_str).unwrap(),
+        );
+        strip_dynamic(&mut jv);
+        strip_dynamic(&mut js);
+        assert_eq!(js, jv, "fixture {}", fx["name"]);
+    }
+
+    // 2. Edge cases: ByteVC2 filtering, lexicographical play_addr tie-break,
+    // huge numeric IDs, arbitrary-precision floats in object slots, null/empty
+    // fallbacks, slideshow first() short-circuiting, escaped keys/strings.
+    let cases: &[(&str, &str)] = &[
+        (
+            "7685286340551855380",
+            r#"{"status_code":0,"aweme_details":[{"aweme_id":7685286340551855380,
+                "author":{"unique_id":"  creator_1  "},
+                "statistics":{"digg_count":"42","play_count":null},
+                "image_post_info":{"images":[
+                    {"display_image":{"url_list":["https://cdn/1.jpg"]}},
+                    {"display_image":"","owner_watermark_image":"https://cdn/2.jpg"},
+                    {"display_image":{},"owner_watermark_image":"https://cdn/never.jpg"}
+                ]},
+                "music":{"title":12345,"author":"a\\b","duration":"19","play_url":{"url_list":["https://cdn/a.mp3"]}}}]}"#,
+        ),
+        (
+            "1234567890123456789012345",
+            r#"{"aweme_detail":{"aweme_id":1234567890123456789012345,
+                "author":{"unique_id":999},
+                "statistics":{"digg_count":0,"play_count":1e4},
+                "image_post_info":1.5,
+                "music":1.5,
+                "video":{
+                    "duration":15500.9,
+                    "is_bytevc1":2,
+                    "play_addr":{"width":3840,"height":2160,"url_list":["https://cdn/bvc2.mp4"]},
+                    "play_addr_h264":{"width":1280,"height":720,"fps":30,"bit_rate":8000,"url_list":["https://cdn/h264.mp4"]},
+                    "play_addr_a":{"width":1280,"height":720,"fps":30,"bit_rate":8000,"url_list":["https://cdn/lex_first.mp4"]},
+                    "bit_rate":[
+                        {"fps":60,"bit_rate":9000,"play_addr":{"width":1920,"height":1080,"url_key":"x_bytevc2_1080","url_list":["https://cdn/bad.mp4"]}},
+                        {"fps":59.94,"bit_rate":5000,"play_addr":{"width":1920,"height":1080,"url_list":["https://cdn/smooth.mp4","https://cdn/backup.mp4"]}}
+                    ],
+                    "cover":null,
+                    "origin_cover":{"url_list":["https://cdn/cover.jpg"]}
+                }}}"#,
+        ),
+        (
+            "7412345678901234567",
+            r#"{"aweme_id":"7412345678901234567",
+                "video":{
+                    "duration":5000,
+                    "bit_rate":1234.5,
+                    "fps":"",
+                    "play_addr_z":{"width":720,"height":1280,"fps":"25","url_list":["https://cdn/z.mp4"]},
+                    "play_addr":{"width":720,"height":1280,"fps":"25","url_list":["https://cdn/a.mp4"]}
+                },
+                "music":{}}"#,
+        ),
+    ];
+
+    for &(id, raw) in cases {
+        let val: Value = serde_json::from_str(raw).unwrap();
+        let detail_v = tiktok_detail(&val, id).unwrap();
+        let p_val = tiktok(&assets_v.batch(route()), id, detail_v, 0).unwrap();
+
+        let env = detail::parse_envelope(raw.as_bytes()).unwrap();
+        let aweme = env.into_aweme(id).unwrap();
+        let p_str = tiktok_aweme(&assets_s.batch(route()), id, aweme, 0).unwrap();
+
+        // Check selected URLs match too!
+        let urls_v = match &p_val.details {
+            Details::TikTok { media } => media
+                .iter()
+                .map(|m| assets_v.get_id(m.asset_id).unwrap().urls.clone())
+                .collect::<Vec<_>>(),
+            _ => unreachable!(),
+        };
+        let urls_s = match &p_str.details {
+            Details::TikTok { media } => media
+                .iter()
+                .map(|m| assets_s.get_id(m.asset_id).unwrap().urls.clone())
+                .collect::<Vec<_>>(),
+            _ => unreachable!(),
+        };
+        assert_eq!(urls_s, urls_v, "urls mismatch for {id}");
+
+        let (mut jv, mut js) = (
+            serde_json::to_value(p_val).unwrap(),
+            serde_json::to_value(p_str).unwrap(),
+        );
+        strip_dynamic(&mut jv);
+        strip_dynamic(&mut js);
+        assert_eq!(js, jv, "post mismatch for {id}");
+    }
+
+    // 3. Non-object JSON rejected and error metadata preserved.
+    for bad in [b"[]" as &[u8], b"null", b"1.5", b"\"str\"", b"{broken"] {
+        assert!(detail::parse_envelope(bad).is_none());
+    }
+    let err_env =
+        detail::parse_envelope(br#"{"status_code":"10204","status_msg":"","message":"region"}"#)
+            .unwrap();
+    assert_eq!(err_env.status_code, 10204);
+    assert_eq!(err_env.message(), "region");
+}
+
+#[test]
+fn is_fast_https_matches_url_parse_across_edge_cases() {
+    let valid_fast = [
+        "https://cdn.example/video.mp4?expires=1793100000&sig=abc_123-def",
+        "https://v16-webapp-prime.tiktok.com/video/tos/useast2a/v09044g40000/?a=1&b=2#frag",
+        "https://a.b/c",
+        "https://example.com",
+        "https://sub-1.cdn2.example.co.uk/path/file.jpg",
+    ];
+    for s in valid_fast {
+        assert!(is_fast_https(s), "expected fast path for {s}");
+        assert!(Url::parse(s).is_ok_and(|u| net::https(&u)));
+    }
+    let tricky = [
+        "http://cdn.example/video.mp4",
+        "https://",
+        "https:///path",
+        "https://user:pass@cdn.example/v.mp4",
+        "https://cdn.example:443/v.mp4",
+        "https://127.0.0.1/v.mp4",
+        "https://[::1]/v.mp4",
+        "https://example.123/v.mp4",
+        "https://xn--bcher-kva.example/v.mp4",
+        "https://CDN.EXAMPLE/v.mp4",
+        "https://cdn..example/v.mp4",
+        "https://.cdn.example/v.mp4",
+        "https://cdn.example./v.mp4",
+        "https://-cdn.example/v.mp4",
+        "https://cdn-.example/v.mp4",
+        "https://cdn.example/a b",
+        "https://cdn.example/a\nb",
+        "https://cdn.example/%ZZ",
+        "https://cdn.example\\path",
+        "https://localhost/v.mp4",
+        "https://12345/v.mp4",
+    ];
+    for s in tricky {
+        if is_fast_https(s) {
+            assert!(
+                Url::parse(s).is_ok_and(|u| net::https(&u)),
+                "is_fast_https accepted invalid/non-https URL: {s}"
+            );
+        }
+    }
+}

@@ -4,9 +4,9 @@ mod prepare;
 
 use crate::{
     Error, Result,
-    cache::Gate,
+    cache::{Cache, Gate, UuidBuildHasher},
     download::Downloader,
-    media::Processor,
+    media::{MediaFile, Processor},
     model::Kind,
     operation::Operation,
     spool::Buffer,
@@ -19,10 +19,12 @@ use prepare::Prepared;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
 
 pub struct Telegram {
     dl: Arc<Downloader>,
     images: Processor,
+    thumbnails: Cache<MediaFile, Uuid, UuidBuildHasher>,
     pipelines: Gate,
     client: Client,
 }
@@ -42,7 +44,7 @@ impl Event {
             self.succeeded += 1;
         } else {
             self.telegram_status = c.status;
-            self.telegram_error = c.value["error_code"].as_i64().unwrap_or(0);
+            self.telegram_error = c.error_code;
         }
     }
     fn log(&self, result: &Result<Response>) {
@@ -75,6 +77,7 @@ impl Telegram {
         let cfg = &dl.service.cfg;
         Ok(Self {
             images: Processor::new(cfg),
+            thumbnails: Cache::with_hasher(256, UuidBuildHasher),
             pipelines: Gate::new(cfg.pipelines, cfg.max_queue),
             client: Client::new(cfg.clone())?,
             dl,

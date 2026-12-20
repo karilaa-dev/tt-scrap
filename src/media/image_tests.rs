@@ -170,3 +170,36 @@ fn photo_limits_include_aspect_ratio_padding() {
         assert!(ow <= w && oh <= h);
     }
 }
+
+#[tokio::test]
+async fn scaled_jpeg_thumbnails_match_output_size_with_and_without_exif_rotation() {
+    let p = Processor::new(&Config::fixture());
+    for (w, h, orient, expected) in [
+        (720u16, 1280u16, None, (180u32, 320u32)),
+        (1080, 1920, None, (180, 320)),
+        (900, 1600, None, (180, 320)),
+        // 1280x720 with EXIF Rotate90 becomes 720x1280 -> 180x320 thumbnail
+        (1280, 720, Some(6u8), (180, 320)),
+    ] {
+        let rgb = vec![120u8; usize::from(w) * usize::from(h) * 3];
+        let mut raw = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut raw, 85);
+        if let Some(tag) = orient {
+            let mut exif =
+                *b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+            exif[26] = tag;
+            encoder.add_app_segment(1, exif.to_vec()).unwrap();
+        }
+        encoder
+            .encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let out = p.prepare(file(raw), Mode::Thumbnail).await.unwrap();
+        assert_eq!(out.mime, "image/jpeg");
+        assert!(out.size <= 199_999);
+        assert_eq!(
+            decode(&out).dimensions(),
+            expected,
+            "failed for {w}x{h} orient={orient:?}"
+        );
+    }
+}

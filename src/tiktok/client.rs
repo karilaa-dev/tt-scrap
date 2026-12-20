@@ -2,7 +2,7 @@ use crate::{
     Error, Result,
     cookies::{Jar, Record},
     net::{self, METADATA_LIMIT, MediaResponse},
-    platform::{array, integer, normalize::tiktok_detail, text},
+    platform::{array, integer, text},
 };
 use bytes::Bytes;
 use chrono::Utc;
@@ -11,13 +11,14 @@ use reqwest::{
     Method, Response, Url,
     header::{self, HeaderMap},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::time::Duration;
 use tokio::time::timeout;
 
 use super::{
     codec::invalid,
-    failure::{classify, json_response, message, restricted},
+    detail::Aweme,
+    failure::{classify, detail_response, json_response, restricted},
     protocol,
     session::{Session, app_host, server_id},
 };
@@ -35,11 +36,20 @@ struct AccountJar<'a> {
 
 fn cookies(jar: &Jar, account: Option<&AccountJar<'_>>, url: &Url) -> String {
     let selected = jar.matching(url);
-    let mut values = selected
-        .iter()
-        .filter(|r| !ACCOUNT_NAMES.contains(&r.key.as_str()))
-        .map(|r| format!("{}={}", r.key, r.value))
-        .collect::<Vec<_>>();
+    let mut out = String::with_capacity(selected.len() * 32 + 96);
+    let push = |out: &mut String, k: &str, v: &str| {
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    };
+    for r in &selected {
+        if !ACCOUNT_NAMES.contains(&r.key.as_str()) {
+            push(&mut out, &r.key, &r.value);
+        }
+    }
     if let Some(account) = account
         && app_host(url)
         && url.path().starts_with("/aweme/")
@@ -50,13 +60,13 @@ fn cookies(jar: &Jar, account: Option<&AccountJar<'_>>, url: &Url) -> String {
                 .iter()
                 .any(|c| c.key == name && c.scope_matches(url))
             {
-                values.push(format!("{name}={}", account.token));
+                push(&mut out, name, account.token);
             } else if let Some(r) = selected.iter().find(|r| r.key == name) {
-                values.push(format!("{name}={}", r.value));
+                push(&mut out, name, &r.value);
             }
         }
     }
-    values.join("; ")
+    out
 }
 
 fn accept(jar: &mut Jar, mut scopes: Option<&mut Vec<Record>>, url: &Url, headers: &HeaderMap) {
@@ -290,13 +300,27 @@ impl App {
     }
 
     async fn bootstrap(&self) -> Result<()> {
+        // Fast path: avoid acquiring the async bootstrap mutex when already
+        // registered with a fresh SDK seed (99.9%+ of TikTok API calls).
+        {
+            let s = self.session.lock();
+            if s.registered()
+                && s.sdk.as_ref().is_some_and(|sdk| {
+                    let now = Utc::now();
+                    (0..3600).contains(&(now - sdk.fetched_at).num_seconds())
+                        && sdk.fetched_at <= now
+                })
+            {
+                return Ok(());
+            }
+        }
         let _lock = self.bootstrap.lock().await;
         self.register_locked().await?;
         let (url, body) = {
             let s = self.session.lock();
             if s.sdk.as_ref().is_some_and(|sdk| {
-                (0..3600).contains(&(Utc::now() - sdk.fetched_at).num_seconds())
-                    && sdk.fetched_at <= Utc::now()
+                let now = Utc::now();
+                (0..3600).contains(&(now - sdk.fetched_at).num_seconds()) && sdk.fetched_at <= now
             }) {
                 return Ok(());
             }
@@ -324,22 +348,28 @@ impl App {
         let mut url = self.origins[2].clone();
         url.set_path("/aweme/v1/feed/");
         let first = page == 0;
+        let feed_count = (u64::from(page) * 12).to_string();
         protocol::common(
             &mut url,
             &self.session.lock(),
-            json!({
-                "type":"0","count":"12","max_cursor":cursor,"min_cursor":"-1",
-                "pull_type":if first{"0"}else{"2"},
-                "is_cold_start":if first{"1"}else{"0"},
-                "req_from":"enter_auto","feed_count":u64::from(page)*12,"volume":"0"
-            }),
+            &[
+                ("type", "0"),
+                ("count", "12"),
+                ("max_cursor", cursor),
+                ("min_cursor", "-1"),
+                ("pull_type", if first { "0" } else { "2" }),
+                ("is_cold_start", if first { "1" } else { "0" }),
+                ("req_from", "enter_auto"),
+                ("feed_count", &feed_count),
+                ("volume", "0"),
+            ],
             Utc::now(),
         );
         let response = self.request(url, None, HeaderMap::new(), "", None).await?;
         json_response(response.into(), METADATA_LIMIT, DEFAULT_WAIT).await
     }
 
-    async fn detail_once(&self, id: &str, account: &str) -> Result<Value> {
+    async fn detail_once(&self, id: &str, account: &str) -> Result<Aweme> {
         if !(10..=25).contains(&id.len()) || !server_id(id) {
             return Err(Error::upstream("The TikTok app request failed."));
         }
@@ -349,25 +379,31 @@ impl App {
         protocol::common(
             &mut url,
             &self.session.lock(),
-            json!({"aweme_id":id,"origin_type":"others","request_source":"0","share_scene":"1"}),
+            &[
+                ("aweme_id", id),
+                ("origin_type", "others"),
+                ("request_source", "0"),
+                ("share_scene", "1"),
+            ],
             Utc::now(),
         );
         let res = self
             .request(url, None, HeaderMap::new(), account, None)
             .await?;
-        let data = json_response(res.into(), METADATA_LIMIT, DEFAULT_WAIT).await?;
-        if tiktok_detail(&data, id).is_none() {
-            let e = classify(200, integer(&data["status_code"]), message(&data), false);
-            return Err(if restricted(&e) {
+        let env = detail_response(res.into(), METADATA_LIMIT, DEFAULT_WAIT).await?;
+        let status_code = env.status_code;
+        let msg = env.message().to_owned();
+        env.into_aweme(id).ok_or_else(|| {
+            let e = classify(200, status_code, &msg, false);
+            if restricted(&e) {
                 e
             } else {
                 classify(404, 0, "", false)
-            });
-        }
-        Ok(data)
+            }
+        })
     }
 
-    pub async fn detail(&self, id: &str, token: &str) -> Result<Value> {
+    pub async fn detail(&self, id: &str, token: &str) -> Result<Aweme> {
         match self.detail_once(id, "").await {
             Err(e) if restricted(&e) && !token.is_empty() => {
                 fallback(e, self.detail_once(id, token).await)
@@ -387,7 +423,7 @@ impl App {
         if app_host(&url) && url.path().starts_with("/aweme/") {
             self.bootstrap().await?;
             if url.path().contains("/aweme/v1/play") {
-                protocol::common(&mut url, &self.session.lock(), json!({}), Utc::now());
+                protocol::common(&mut url, &self.session.lock(), &[], Utc::now());
             }
         }
         headers.insert(
@@ -451,6 +487,7 @@ fn fallback<T>(original: Error, result: Result<T>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[tokio::test]
     async fn concurrent_pages_share_registration_and_seed() {
         use crate::test_support::Server;

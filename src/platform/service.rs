@@ -6,16 +6,18 @@ use super::{
 };
 use crate::{
     Config, Error, Result,
-    cache::{Cache, Gate, Memo},
+    cache::{Cache, Gate, Memo, UuidBuildHasher},
     config::InstagramMethod,
     identity, instagram,
     model::{Assets, Extraction, MusicResponse, Post, Route},
     net,
     operation::Operation,
+    tiktok::detail::Aweme,
 };
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep, timeout};
+use uuid::Uuid;
 
 pub struct Service {
     pub cfg: Arc<Config>,
@@ -26,8 +28,8 @@ pub struct Service {
     tt_posts: Memo<Post>,
     ig_posts: Memo<Post>,
     music: Memo<MusicResponse>,
-    tt_extractions: Cache<Post>,
-    ig_extractions: Cache<Post>,
+    tt_extractions: Cache<Post, Uuid, UuidBuildHasher>,
+    ig_extractions: Cache<Post, Uuid, UuidBuildHasher>,
     gate: Gate,
     legacy_gate: Gate,
     legacy: net::Transport,
@@ -47,8 +49,8 @@ impl Service {
             ig,
             tt_posts: Memo::new(cap, cfg.metadata_ttl),
             ig_posts: Memo::new(cap, cfg.cache_ttl),
-            tt_extractions: Cache::new(cap / 12),
-            ig_extractions: Cache::new(cap / 12),
+            tt_extractions: Cache::with_hasher(cap / 12, UuidBuildHasher),
+            ig_extractions: Cache::with_hasher(cap / 12, UuidBuildHasher),
             music: Memo::new(cap, cfg.metadata_ttl),
             gate: Gate::new(cfg.extraction_concurrency, cfg.max_queue),
             legacy_gate: Gate::new(
@@ -72,19 +74,20 @@ impl Service {
         }
     }
     pub fn get(&self, id: &str, instagram: bool) -> Result<Arc<Post>> {
+        let id = Uuid::parse_str(id).map_err(|_| Error::missing_extraction())?;
         let cache = if instagram {
             &self.ig_extractions
         } else {
             &self.tt_extractions
         };
-        cache.get(id).ok_or_else(Error::missing_extraction)
+        cache.get(&id).ok_or_else(Error::missing_extraction)
     }
     async fn tiktok_detail<T>(
         &self,
         id: &str,
         referer: &str,
         op: &Operation,
-        build: impl FnOnce(Route, &Value) -> Result<T>,
+        build: impl FnOnce(Route, Aweme) -> Result<T>,
     ) -> Result<T> {
         let _permit = self.gate.acquire().await?;
         timeout(self.cfg.app_timeout, async {
@@ -94,18 +97,15 @@ impl Service {
                     break;
                 }
                 match self.tt.detail(id, op).await {
-                    Ok((data, identity, user_agent)) => {
-                        if let Some(detail) = normalize::tiktok_detail(&data, id) {
-                            return build(
-                                Route::TikTok {
-                                    identity,
-                                    user_agent,
-                                    referer: referer.into(),
-                                },
-                                detail,
-                            );
-                        }
-                        error = Error::upstream("TikTok app did not return the requested post");
+                    Ok((aweme, identity, user_agent)) => {
+                        return build(
+                            Route::TikTok {
+                                identity,
+                                user_agent,
+                                referer: referer.into(),
+                            },
+                            aweme,
+                        );
                     }
                     Err(e) => error = e,
                 }
@@ -128,7 +128,7 @@ impl Service {
             .lookup(id, refresh, || async {
                 let post = self
                     .tiktok_detail(id, &r.resolved_url, op, |route, data| {
-                        normalize::tiktok(
+                        normalize::tiktok_aweme(
                             &self.assets.batch(route),
                             id,
                             data,
@@ -139,7 +139,7 @@ impl Service {
                 let until = post.expiry.min(Instant::now() + self.cfg.metadata_ttl);
                 let post = Arc::new(post);
                 self.tt_extractions
-                    .insert(&post.extraction_id.to_string(), post.clone(), until);
+                    .insert_key(post.extraction_id, post.clone(), until);
                 Ok((post, until))
             })
             .await?;
@@ -182,7 +182,7 @@ impl Service {
                     op,
                     |route, data| {
                         let batch = self.assets.batch(route);
-                        let music = normalize::tiktok_music(&batch, id, &data["music"])
+                        let music = normalize::tiktok_music_parsed(&batch, id, data.music)
                             .filter(|m| m.audio.is_some())
                             .ok_or_else(|| Error::upstream("TikTok post has no music audio"))?;
                         Ok((
@@ -226,7 +226,7 @@ impl Service {
                 let post = Arc::new(result?);
                 let until = post.expiry;
                 self.ig_extractions
-                    .insert(&post.extraction_id.to_string(), post.clone(), until);
+                    .insert_key(post.extraction_id, post.clone(), until);
                 Ok((post, until))
             })
             .await?;

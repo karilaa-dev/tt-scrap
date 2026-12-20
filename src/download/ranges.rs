@@ -95,7 +95,7 @@ impl Transfer<'_> {
             let mut hash = Sha256::new();
             let mut offset = 0;
             while offset < total {
-                let bytes = writer.buffer.chunk(offset, CHUNK).await?;
+                let bytes = writer.buffer.next_chunk(offset, CHUNK).await?;
                 if bytes.is_empty() {
                     return Err(truncated());
                 }

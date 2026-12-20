@@ -4,6 +4,15 @@ use cookie::Cookie;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+#[derive(Clone, Copy, Default)]
+enum Expiry {
+    #[default]
+    Unparsed,
+    Never,
+    At(DateTime<Utc>),
+    Invalid,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Record {
@@ -20,6 +29,8 @@ pub struct Record {
     pub same_site: String,
     pub creation: String,
     pub last_accessed: String,
+    #[serde(skip)]
+    expiry: Expiry,
 }
 
 pub fn valid_value(value: &str) -> bool {
@@ -86,6 +97,7 @@ impl Record {
             c.expires_datetime()
                 .and_then(|v| DateTime::<Utc>::from_timestamp(v.unix_timestamp(), 0))
         };
+        let expiry = expires.map_or(Expiry::Never, Expiry::At);
         Some(Self {
             key: c.name().to_owned(),
             value: c.value().to_owned(),
@@ -101,12 +113,31 @@ impl Record {
                 .unwrap_or_default(),
             creation: now.to_rfc3339(),
             last_accessed: now.to_rfc3339(),
+            expiry,
         })
     }
+    fn parse_expiry(&mut self) {
+        if matches!(self.expiry, Expiry::Unparsed) {
+            self.expiry = if self.expires.is_empty() || self.expires == "Infinity" {
+                Expiry::Never
+            } else if let Ok(t) = DateTime::parse_from_rfc3339(&self.expires) {
+                Expiry::At(t.with_timezone(&Utc))
+            } else {
+                Expiry::Invalid
+            };
+        }
+    }
     pub fn live(&self, now: DateTime<Utc>) -> bool {
-        self.expires.is_empty()
-            || self.expires == "Infinity"
-            || DateTime::parse_from_rfc3339(&self.expires).is_ok_and(|t| t > now)
+        match self.expiry {
+            Expiry::Never => true,
+            Expiry::At(t) => t > now,
+            Expiry::Invalid => false,
+            Expiry::Unparsed => {
+                self.expires.is_empty()
+                    || self.expires == "Infinity"
+                    || DateTime::parse_from_rfc3339(&self.expires).is_ok_and(|t| t > now)
+            }
+        }
     }
     pub fn scope_matches(&self, url: &Url) -> bool {
         let host = url.host_str().unwrap_or("");
@@ -129,10 +160,13 @@ pub struct Jar {
 impl Jar {
     pub fn prune(&mut self) {
         let now = Utc::now();
-        self.cookies
-            .retain(|c| c.live(now) && valid_pair(&c.key, &c.value) && !c.domain.is_empty());
+        self.cookies.retain_mut(|c| {
+            c.parse_expiry();
+            c.live(now) && valid_pair(&c.key, &c.value) && !c.domain.is_empty()
+        });
     }
     pub fn set(&mut self, mut cookie: Record, limit: usize) {
+        cookie.parse_expiry();
         let live = cookie.live(Utc::now());
         if let Some(i) = self.cookies.iter().position(|c| c.same_scope(&cookie)) {
             if live {

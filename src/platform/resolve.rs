@@ -101,6 +101,10 @@ impl Resolver {
         refresh: bool,
         op: &crate::operation::Operation,
     ) -> Result<Arc<Resolution>> {
+        // Any cached entry already passed URL validation when stored.
+        if !refresh && let Some(hit) = self.cache.cache.get(raw) {
+            return Ok(hit);
+        }
         let url = Url::parse(raw)
             .ok()
             .filter(valid)

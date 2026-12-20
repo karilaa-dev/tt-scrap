@@ -222,13 +222,15 @@ impl Transfer<'_> {
         let cfg = &dl.service.cfg;
         let wait = self.op.stall_limit(cfg.header_timeout);
         let idle = self.op.stall_limit(cfg.idle_timeout);
-        let mut h = HeaderMap::new();
+        let mut h = HeaderMap::with_capacity(4);
         h.insert("accept-encoding", HeaderValue::from_static("identity"));
         if let Some((start, end)) = range {
-            h.insert(
-                "range",
-                format!("bytes={start}-{}", end - 1).parse().unwrap(),
-            );
+            use std::io::Write;
+            let mut buf = [0u8; 64];
+            let mut cur = std::io::Cursor::new(&mut buf[..]);
+            let _ = write!(cur, "bytes={start}-{}", end - 1);
+            let len = cur.position() as usize;
+            h.insert("range", HeaderValue::from_bytes(&buf[..len]).unwrap());
         }
         if let Some(tag) = etag {
             h.insert("if-range", tag.parse().map_err(|_| Error::network())?);
@@ -272,7 +274,8 @@ impl Transfer<'_> {
 
     async fn once(&self, source: &str) -> Result<Downloaded> {
         let cfg = &self.batch.dl.service.cfg;
-        let ranged = cfg.parts > 1;
+        let ranged =
+            cfg.parts > 1 && !matches!(self.source.asset.kind, Kind::Cover | Kind::Thumbnail);
         let mut response = self
             .open(source, ranged.then_some((0, FIRST_PART)), None)
             .await?;
@@ -326,6 +329,9 @@ impl Transfer<'_> {
             return Err(invalid("Upstream video is not MP4"));
         }
         let writer = self.batch.dl.store.open(total).await?;
+        if asset.kind == Kind::Video && self.started.is_some() && total.is_some() {
+            writer.enable_mp4_streaming();
+        }
         let file = |size| MediaFile {
             data: writer.buffer.clone(),
             filename: media::filename(&asset.filename, mime),

@@ -1,5 +1,5 @@
 use super::codec::random;
-use crate::{cookies::Jar, platform::array};
+use crate::{cache::fast_uuid, cookies::Jar, platform::array};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use lru::LruCache;
@@ -141,7 +141,7 @@ impl Session {
             version: 1,
             identity: Identity {
                 kind: "local".into(),
-                clientudid: Uuid::new_v4().to_string(),
+                clientudid: fast_uuid().to_string(),
                 openudid: hex::encode(random::<10>()),
                 created_at: Utc::now(),
                 device_id: String::new(),
@@ -197,7 +197,10 @@ impl Session {
     }
 
     pub fn route(&self, mut url: Url) -> Url {
-        for rule in self.routing_rules.iter().flatten() {
+        let Some(rules) = self.routing_rules.as_deref().filter(|r| !r.is_empty()) else {
+            return url;
+        };
+        for rule in rules {
             let p = &rule["param"];
             let host = url.host_str().unwrap_or("");
             let path = url.path();

@@ -132,6 +132,37 @@ pub async fn json_response(response: MediaResponse, limit: usize, idle: Duration
     data.ok_or_else(super::codec::invalid)
 }
 
+pub async fn detail_response(
+    response: MediaResponse,
+    limit: usize,
+    idle: Duration,
+) -> Result<super::detail::DetailEnvelope> {
+    let status = response.response.status();
+    let headers = response.response.headers();
+    let blocked = !net::header(headers, "tt_block").is_empty();
+    let retry = net::retry_after(net::header(headers, "retry-after"));
+    let data = match response.read(limit, idle).await {
+        Ok(b) => super::detail::parse_envelope(&b),
+        Err(e) if e.status == 504 => return Err(e),
+        Err(_) => None,
+    };
+    let code = data.as_ref().map_or(0, |d| d.status_code);
+    if !status.is_success() || blocked || code != 0 {
+        let mut e = classify(
+            status.as_u16(),
+            code,
+            data.as_ref()
+                .map_or("", super::detail::DetailEnvelope::message),
+            blocked,
+        );
+        if !retry.is_zero() {
+            e.cooldown = Some(retry);
+        }
+        return Err(e);
+    }
+    data.ok_or_else(super::codec::invalid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

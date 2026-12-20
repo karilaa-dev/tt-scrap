@@ -87,14 +87,6 @@ impl CookieScope {
             && self.cookie.name == other.cookie.name
             && self.cookie.path == other.cookie.path
     }
-    fn matches(&self, url: &Url) -> bool {
-        let host = url.host_str().unwrap_or("");
-        (host == self.domain()
-            || !self.cookie.domain.is_empty() && domain_match(host, self.domain()))
-            && path_match(url.path(), &self.cookie.path)
-            && (!self.cookie.secure || url.scheme() == "https")
-            && self.live(Utc::now())
-    }
 }
 
 impl State {
@@ -165,30 +157,42 @@ impl State {
                 h.insert(name, v);
             }
         }
+        let now = Utc::now();
         let mut matches = self
             .cookies
             .iter()
-            .filter(|c| c.matches(url))
+            .filter(|c| {
+                let host = url.host_str().unwrap_or("");
+                (host == c.domain()
+                    || !c.cookie.domain.is_empty() && domain_match(host, c.domain()))
+                    && path_match(url.path(), &c.cookie.path)
+                    && (!c.cookie.secure || url.scheme() == "https")
+                    && c.live(now)
+            })
             .collect::<Vec<_>>();
         matches.sort_by_key(|c| std::cmp::Reverse(c.cookie.path.len()));
         if !matches.is_empty() {
-            let value = matches
-                .iter()
-                .map(|c| {
-                    let SavedCookie {
-                        name,
-                        value,
-                        quoted,
-                        ..
-                    } = &c.cookie;
-                    if *quoted && !value.starts_with('"') {
-                        format!("{name}=\"{value}\"")
-                    } else {
-                        format!("{name}={value}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
+            let mut value = String::with_capacity(matches.len() * 32);
+            for (i, c) in matches.iter().enumerate() {
+                if i > 0 {
+                    value.push_str("; ");
+                }
+                let SavedCookie {
+                    name,
+                    value: val,
+                    quoted,
+                    ..
+                } = &c.cookie;
+                value.push_str(name);
+                value.push('=');
+                if *quoted && !val.starts_with('"') {
+                    value.push('"');
+                    value.push_str(val);
+                    value.push('"');
+                } else {
+                    value.push_str(val);
+                }
+            }
             if let Ok(v) = value.parse() {
                 h.insert("cookie", v);
             }

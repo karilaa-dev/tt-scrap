@@ -134,7 +134,7 @@ impl Plan {
                 }),
             )?;
             let asset = music.audio.as_ref().ok_or_else(Error::missing_asset)?;
-            let source = s.assets.get(&asset.asset_id.to_string())?;
+            let source = s.assets.get_id(asset.asset_id)?;
             return Ok(Self {
                 items: vec![Item {
                     source,
@@ -193,7 +193,7 @@ impl Plan {
             .into_iter()
             .map(|(descriptor, cover)| {
                 Ok(Item {
-                    source: s.assets.get(&descriptor.asset_id.to_string())?,
+                    source: s.assets.get_id(descriptor.asset_id)?,
                     cover,
                 })
             })

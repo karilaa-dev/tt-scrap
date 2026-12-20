@@ -39,21 +39,40 @@ impl Telegram {
         if document || item.source.asset.kind == Kind::Image || cfg.thumbnail_wait.is_zero() {
             return None;
         }
-        let src = self
-            .dl
-            .service
-            .assets
-            .get(&cover.asset_id.to_string())
-            .ok()?;
-        timeout(cfg.thumbnail_wait, async {
+        let target_name = || {
+            let mut s = String::with_capacity(50);
+            let mut buf = [0u8; 36];
+            s.push_str(
+                item.source
+                    .asset
+                    .asset_id
+                    .hyphenated()
+                    .encode_lower(&mut buf),
+            );
+            s.push_str("_thumbnail.jpg");
+            s
+        };
+        if let Some(cached) = self.thumbnails.get(&cover.asset_id) {
+            let mut file = (*cached).clone();
+            file.filename = target_name();
+            return Some(file);
+        }
+        let src = self.dl.service.assets.get_id(cover.asset_id).ok()?;
+        let prepared = timeout(cfg.thumbnail_wait, async {
             let op = op.optional();
             let mut file = batch.transfer(&src, &op, 0, false, None).await.ok()?.file;
-            file.filename = format!("{}_thumbnail.jpg", item.source.asset.asset_id);
+            file.filename = target_name();
             self.images.prepare(file, Mode::Thumbnail).await.ok()
         })
         .await
         .ok()
-        .flatten()
+        .flatten()?;
+        if let Ok(ttl) = (cover.expires_at - chrono::Utc::now()).to_std() {
+            let until = tokio::time::Instant::now() + ttl.min(cfg.cache_ttl);
+            self.thumbnails
+                .insert_key(cover.asset_id, Arc::new(prepared.clone()), until);
+        }
+        Some(prepared)
     }
 
     pub(super) async fn prepare(
@@ -70,27 +89,30 @@ impl Telegram {
         } else {
             self.dl.service.cfg.upload_max
         };
-        let (tx, mut rx) = mpsc::unbounded_channel::<MediaFile>();
-        let download = async {
-            let result = batch
-                .transfer(&item.source, op, max, false, stream.map(|_| &tx))
-                .await;
-            drop(tx);
-            result
-        };
-        let announcements = async {
-            let thumbnail = self.thumbnail(batch, item, document, op);
-            tokio::pin!(thumbnail);
-            // The cover gets a head start, then at most 50 ms of grace. Keep
-            // polling the main transfer while the cover finishes.
-            let (first, thumb) = tokio::select! {
-                thumb = &mut thumbnail => (rx.recv().await, thumb),
-                file = rx.recv() => {
-                    let grace = timeout(Duration::from_millis(50), &mut thumbnail).await;
-                    (file, grace.ok().flatten())
-                }
+        let (downloaded, thumbnail) = if let Some(stream) = stream {
+            let (tx, mut rx) = mpsc::unbounded_channel::<MediaFile>();
+            let download = async {
+                let result = batch
+                    .transfer(&item.source, op, max, false, Some(&tx))
+                    .await;
+                drop(tx);
+                result
             };
-            if let Some(stream) = stream {
+            let announcements = async {
+                // Drop the thumbnail future as soon as the 50 ms grace period
+                // expires so any in-flight cover download or image worker
+                // immediately releases its connection, gate permit, and RAM.
+                let (first, thumb) = {
+                    let thumbnail = self.thumbnail(batch, item, document, op);
+                    tokio::pin!(thumbnail);
+                    tokio::select! {
+                        thumb = &mut thumbnail => (rx.recv().await, thumb),
+                        file = rx.recv() => {
+                            let grace = timeout(Duration::from_millis(50), &mut thumbnail).await;
+                            (file, grace.ok().flatten())
+                        }
+                    }
+                };
                 let mut next = first;
                 while let Some(file) = next {
                     if !jpeg_document(kind, document, &file) && !file.data.failed() {
@@ -104,10 +126,14 @@ impl Telegram {
                     }
                     next = rx.recv().await;
                 }
-            }
-            Ok::<_, Error>(thumb)
+                Ok::<_, Error>(thumb)
+            };
+            tokio::try_join!(download, announcements)?
+        } else {
+            let download = batch.transfer(&item.source, op, max, false, None);
+            let thumb = async { Ok::<_, Error>(self.thumbnail(batch, item, document, op).await) };
+            tokio::try_join!(download, thumb)?
         };
-        let (downloaded, thumbnail) = tokio::try_join!(download, announcements)?;
         let mut file = downloaded.file;
         if kind == Kind::Image && !document {
             file = self.images.prepare(file, Mode::Photo).await?;

@@ -4,7 +4,10 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::{Config, Error, Result, cache::Cache};
+use crate::{
+    Config, Error, Result,
+    cache::{Cache, UuidBuildHasher, fast_uuid},
+};
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -66,7 +69,7 @@ pub struct Source {
 }
 
 pub struct Assets {
-    items: Cache<Source>,
+    items: Cache<Source, Uuid, UuidBuildHasher>,
     ttl: Duration,
 }
 
@@ -74,20 +77,26 @@ impl Assets {
     pub fn new(cfg: &Config) -> Self {
         // Six independently locked response caches share the other half.
         Self {
-            items: Cache::new(cfg.cache_max - 6 * (cfg.cache_max / 12)),
+            items: Cache::with_hasher(cfg.cache_max - 6 * (cfg.cache_max / 12), UuidBuildHasher),
             ttl: cfg.cache_ttl,
         }
     }
     pub fn get(&self, id: &str) -> Result<Arc<Source>> {
-        self.items.get(id).ok_or_else(Error::missing_asset)
+        let id = Uuid::parse_str(id).map_err(|_| Error::missing_asset())?;
+        self.get_id(id)
+    }
+    pub fn get_id(&self, id: Uuid) -> Result<Arc<Source>> {
+        self.items.get(&id).ok_or_else(Error::missing_asset)
     }
     pub fn batch(&self, route: Route) -> Batch<'_> {
+        let now = Instant::now();
         Batch {
             assets: self,
             route: Arc::new(route),
-            id: Uuid::new_v4(),
+            id: fast_uuid(),
             expires_at: Utc::now() + self.ttl,
-            expiry: Instant::now() + self.ttl,
+            now,
+            expiry: now + self.ttl,
         }
     }
 }
@@ -97,7 +106,17 @@ pub struct Batch<'a> {
     route: Arc<Route>,
     pub id: Uuid,
     pub expires_at: DateTime<Utc>,
+    now: Instant,
     pub expiry: Instant,
+}
+
+#[inline]
+fn download_url(id: Uuid) -> String {
+    let mut s = String::with_capacity(47);
+    s.push_str("/v1/assets/");
+    let mut buf = [0u8; 36];
+    s.push_str(id.hyphenated().encode_lower(&mut buf));
+    s
 }
 
 impl Batch<'_> {
@@ -110,18 +129,18 @@ impl Batch<'_> {
         duration: i64,
     ) -> Arc<Asset> {
         debug_assert!(!urls.is_empty());
-        let id = Uuid::new_v4();
+        let id = fast_uuid();
         let asset = Arc::new(Asset {
             asset_id: id,
             kind,
             position,
             filename,
             content_type: kind.mime(),
-            download_url: format!("/v1/assets/{id}"),
+            download_url: download_url(id),
             expires_at: self.expires_at,
         });
-        self.assets.items.insert(
-            &id.to_string(),
+        self.assets.items.insert_key_at(
+            id,
             Arc::new(Source {
                 asset: asset.clone(),
                 route: self.route.clone(),
@@ -130,6 +149,7 @@ impl Batch<'_> {
                 extraction_id: self.id,
             }),
             self.expiry,
+            self.now,
         );
         asset
     }

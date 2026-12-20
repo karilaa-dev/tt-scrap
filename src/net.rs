@@ -3,8 +3,10 @@ use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use reqwest::{Client, ClientBuilder, Proxy, Response, Url, redirect::Policy};
 use std::{
+    borrow::Borrow,
     collections::{HashMap, HashSet},
-    sync::Arc,
+    hash::{Hash, Hasher},
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 use tokio::sync::Semaphore;
@@ -12,21 +14,44 @@ use tokio::sync::Semaphore;
 pub const METADATA_LIMIT: usize = 16 << 20;
 pub const BROWSER: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
-pub fn client_builder(proxy: &str, connections: usize) -> Result<ClientBuilder> {
-    static TLS: std::sync::Once = std::sync::Once::new();
-    TLS.call_once(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    });
+static CRYPTO: LazyLock<Arc<rustls::crypto::CryptoProvider>> = LazyLock::new(|| {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default((*provider).clone());
+    provider
+});
+
+static ROOTS: LazyLock<Arc<rustls::RootCertStore>> = LazyLock::new(|| {
+    Arc::new(rustls::RootCertStore::from_iter(
+        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+    ))
+});
+
+pub(crate) fn root_certs() -> Arc<rustls::RootCertStore> {
+    ROOTS.clone()
+}
+
+pub(crate) fn client_builder_raw(proxy: &str, connections: usize) -> Result<ClientBuilder> {
+    let _ = &*CRYPTO;
     // Follow redirects explicitly at the appropriate trust boundary. Disable
     // transparent request replay (especially important for Telegram uploads).
+    // Configure generous HTTP/2 flow-control windows and 64 KiB frames so
+    // high-RTT CDN downloads and Telegram uploads do not stall at the 64 KiB
+    // HTTP/2 default window.
     let mut builder = Client::builder()
         .no_proxy()
         .redirect(Policy::none())
         .retry(reqwest::retry::never())
+        .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(15))
         .tcp_keepalive(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(connections);
+        .pool_max_idle_per_host(connections)
+        .http2_initial_stream_window_size(Some(4 << 20))
+        .http2_initial_connection_window_size(Some(16 << 20))
+        .http2_max_frame_size(Some(64 << 10))
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true);
     if !proxy.is_empty() {
         builder = builder
             .proxy(Proxy::all(proxy).map_err(|_| Error::unavailable("Invalid proxy address"))?);
@@ -34,8 +59,63 @@ pub fn client_builder(proxy: &str, connections: usize) -> Result<ClientBuilder> 
     Ok(builder)
 }
 
+pub fn client_builder(proxy: &str, connections: usize) -> Result<ClientBuilder> {
+    // Share the read-only WebPKI root store across all clients while keeping
+    // each client's TLS session cache isolated per proxy/route.
+    let mut tls = rustls::ClientConfig::builder_with_provider(CRYPTO.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Error::internal())?
+        .with_root_certificates(root_certs())
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(client_builder_raw(proxy, connections)?.use_preconfigured_tls(tls))
+}
+
 pub fn client(proxy: &str, connections: usize) -> Result<Client> {
     Ok(client_builder(proxy, connections)?.build()?)
+}
+
+trait OriginKey {
+    fn parts(&self) -> (&str, &str, u16);
+}
+impl PartialEq for dyn OriginKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+impl Eq for dyn OriginKey + '_ {}
+impl Hash for dyn OriginKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct OwnedOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+impl OriginKey for OwnedOrigin {
+    fn parts(&self) -> (&str, &str, u16) {
+        (&self.scheme, &self.host, self.port)
+    }
+}
+impl Hash for OwnedOrigin {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+impl<'a> Borrow<dyn OriginKey + 'a> for OwnedOrigin {
+    fn borrow(&self) -> &(dyn OriginKey + 'a) {
+        self
+    }
+}
+struct BorrowedOrigin<'a>(&'a str, &'a str, u16);
+impl OriginKey for BorrowedOrigin<'_> {
+    fn parts(&self) -> (&str, &str, u16) {
+        (self.0, self.1, self.2)
+    }
 }
 
 /// The idle connection limit in reqwest does not limit in-flight downloads.
@@ -45,7 +125,7 @@ pub fn client(proxy: &str, connections: usize) -> Result<Client> {
 pub struct Transport {
     client: Client,
     limit: usize,
-    origins: Arc<Mutex<HashMap<url::Origin, Arc<Semaphore>>>>,
+    origins: Arc<Mutex<HashMap<OwnedOrigin, Arc<Semaphore>>>>,
 }
 
 impl Transport {
@@ -61,9 +141,14 @@ impl Transport {
         Ok(Self::new(client(proxy, limit)?, limit))
     }
 
-    fn slots(&self, origin: url::Origin) -> Arc<Semaphore> {
+    fn slots(&self, url: &Url) -> Arc<Semaphore> {
+        let key = BorrowedOrigin(
+            url.scheme(),
+            url.host_str().unwrap_or(""),
+            url.port_or_known_default().unwrap_or(0),
+        );
         let mut origins = self.origins.lock();
-        if let Some(slots) = origins.get(&origin) {
+        if let Some(slots) = origins.get(&key as &dyn OriginKey) {
             return slots.clone();
         }
         // Keep frequently used origins inexpensive. Never retain an unbounded
@@ -72,7 +157,14 @@ impl Transport {
             origins.retain(|_, slots| Arc::strong_count(slots) > 1);
         }
         let slots = Arc::new(Semaphore::new(self.limit));
-        origins.insert(origin, slots.clone());
+        origins.insert(
+            OwnedOrigin {
+                scheme: key.0.to_owned(),
+                host: key.1.to_owned(),
+                port: key.2,
+            },
+            slots.clone(),
+        );
         slots
     }
 
@@ -82,7 +174,7 @@ impl Transport {
     ) -> reqwest::Result<Response> {
         let request = build(&self.client).build()?;
         let permit = self
-            .slots(request.url().origin())
+            .slots(request.url())
             .acquire_owned()
             .await
             .expect("transport slots stay open");
@@ -96,8 +188,26 @@ pub async fn read_limited(mut response: Response, max: usize) -> Result<Bytes> {
     if response.content_length().is_some_and(|n| n > max as u64) {
         return Err(Error::network());
     }
-    let mut body =
-        BytesMut::with_capacity(response.content_length().unwrap_or(0).min(65536) as usize);
+    let Some(first) = response.chunk().await? else {
+        return Ok(Bytes::new());
+    };
+    if first.len() > max {
+        return Err(Error::network());
+    }
+    let Some(second) = response.chunk().await? else {
+        return Ok(first);
+    };
+    if first.len() + second.len() > max {
+        return Err(Error::network());
+    }
+    let cap = response
+        .content_length()
+        .unwrap_or((first.len() + second.len()) as u64)
+        .min(max as u64)
+        .min(256 << 10) as usize;
+    let mut body = BytesMut::with_capacity(cap.max(first.len() + second.len()));
+    body.extend_from_slice(&first);
+    body.extend_from_slice(&second);
     while let Some(chunk) = response.chunk().await? {
         if body.len() + chunk.len() > max {
             return Err(Error::network());
@@ -220,16 +330,53 @@ impl MediaResponse {
         Ok(&self.prefix[..self.prefix.len().min(len)])
     }
     pub async fn read(mut self, max: usize, idle: Duration) -> Result<Bytes> {
-        let mut buf = BytesMut::new();
         if self.prefix.len() > max {
             return Err(Error::network());
         }
-        buf.extend_from_slice(&self.prefix);
-        while let Some(bytes) = tokio::time::timeout(idle, self.response.chunk()).await?? {
-            if bytes.len() > max - buf.len() {
+        let first = tokio::time::timeout(idle, self.response.chunk()).await??;
+        let Some(bytes) = first else {
+            return Ok(self.prefix);
+        };
+        if bytes.len() > max - self.prefix.len() {
+            return Err(Error::network());
+        }
+        if self.prefix.is_empty() {
+            let second = tokio::time::timeout(idle, self.response.chunk()).await??;
+            let Some(next) = second else {
+                return Ok(bytes);
+            };
+            if next.len() > max - bytes.len() {
                 return Err(Error::network());
             }
+            let cap = self
+                .length
+                .unwrap_or((bytes.len() + next.len()) as u64)
+                .min(max as u64)
+                .min(256 << 10) as usize;
+            let mut buf = BytesMut::with_capacity(cap.max(bytes.len() + next.len()));
             buf.extend_from_slice(&bytes);
+            buf.extend_from_slice(&next);
+            while let Some(chunk) = tokio::time::timeout(idle, self.response.chunk()).await?? {
+                if chunk.len() > max - buf.len() {
+                    return Err(Error::network());
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            return Ok(buf.freeze());
+        }
+        let cap = self
+            .length
+            .unwrap_or((self.prefix.len() + bytes.len()) as u64)
+            .min(max as u64)
+            .min(256 << 10) as usize;
+        let mut buf = BytesMut::with_capacity(cap.max(self.prefix.len() + bytes.len()));
+        buf.extend_from_slice(&self.prefix);
+        buf.extend_from_slice(&bytes);
+        while let Some(chunk) = tokio::time::timeout(idle, self.response.chunk()).await?? {
+            if chunk.len() > max - buf.len() {
+                return Err(Error::network());
+            }
+            buf.extend_from_slice(&chunk);
         }
         Ok(buf.freeze())
     }

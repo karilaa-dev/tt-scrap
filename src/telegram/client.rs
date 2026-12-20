@@ -4,19 +4,33 @@ use crate::{
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
-use reqwest::Body;
+use rand::Rng;
+use reqwest::{Body, Url};
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
 use serde_json::{Value, json};
-use std::{fmt::Write, sync::Arc};
+use std::{fmt, fmt::Write, sync::Arc};
 use tokio::{sync::oneshot, time::timeout};
-use uuid::Uuid;
 
 const HOLD: u64 = 64 << 10;
 const RESPONSE_LIMIT: usize = 8 << 20;
+
+struct StandardUrls {
+    send_video: Url,
+    send_photo: Url,
+    send_document: Url,
+    send_audio: Url,
+    send_media_group: Url,
+}
 
 pub(super) struct Client {
     cfg: Arc<Config>,
     http: reqwest::Client,
     gate: Gate,
+    base_url: String,
+    urls: Option<StandardUrls>,
 }
 pub(super) struct Upload {
     pub field: String,
@@ -27,8 +41,117 @@ pub(super) struct Call {
     pub status: u16,
     pub body: Bytes,
     pub mime: String,
-    pub value: Value,
+    pub error_code: i64,
     pub ok: bool,
+}
+
+/// Zero-allocation parser for Telegram Bot API JSON envelopes. Strictly
+/// validates single-document JSON syntax while ignoring the `result` payload.
+#[derive(Default)]
+struct EnvelopeMeta {
+    ok: Option<bool>,
+    error_code: Option<i64>,
+}
+
+enum AnyField {
+    Bool(bool),
+    I64(i64),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for AnyField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct AnyVisitor;
+        impl<'de> Visitor<'de> for AnyVisitor {
+            type Value = AnyField;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any json value")
+            }
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<AnyField, E> {
+                Ok(AnyField::Bool(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<AnyField, E> {
+                Ok(AnyField::I64(v))
+            }
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<AnyField, E> {
+                Ok(i64::try_from(v).map_or(AnyField::Other, AnyField::I64))
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<AnyField, E> {
+                Ok(AnyField::Other)
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<AnyField, E> {
+                Ok(AnyField::Other)
+            }
+            fn visit_unit<E>(self) -> std::result::Result<AnyField, E> {
+                Ok(AnyField::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<AnyField, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(AnyField::Other)
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<AnyField, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(AnyField::Other)
+            }
+        }
+        deserializer.deserialize_any(AnyVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for EnvelopeMeta {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct EnvelopeVisitor;
+        impl<'de> Visitor<'de> for EnvelopeVisitor {
+            type Value = EnvelopeMeta;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a Telegram JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<EnvelopeMeta, A::Error> {
+                let mut meta = EnvelopeMeta::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "ok" => {
+                            if let AnyField::Bool(b) = map.next_value::<AnyField>()? {
+                                meta.ok = Some(b);
+                            } else {
+                                meta.ok = None;
+                            }
+                        }
+                        "error_code" => {
+                            if let AnyField::I64(n) = map.next_value::<AnyField>()? {
+                                meta.error_code = Some(n);
+                            } else {
+                                meta.error_code = None;
+                            }
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(meta)
+            }
+        }
+        deserializer.deserialize_map(EnvelopeVisitor)
+    }
+}
+
+fn album_value(body: &Bytes) -> Value {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Number(_) | Value::Bool(_)) | Err(_) => {
+            Value::String(String::from_utf8_lossy(body).into_owned())
+        }
+        Ok(v) => v,
+    }
 }
 
 pub struct Response {
@@ -57,14 +180,22 @@ impl Response {
         let partial = !ok && calls.iter().any(|c| c.ok);
         let results = calls
             .into_iter()
-            .map(|c| json!({"method":c.method,"status_code":c.status,"response":c.value}))
+            .map(|c| {
+                json!({
+                    "method": c.method,
+                    "status_code": c.status,
+                    "response": album_value(&c.body),
+                })
+            })
             .collect::<Vec<_>>();
         let data = json!({"ok":ok,"partial":partial,"deliveries":results});
         Ok(Self {
             method: None,
             status: if ok { 200 } else { 207 },
             mime: "application/json".into(),
-            body: data.to_string().into(),
+            body: serde_json::to_vec(&data)
+                .map_err(|_| Error::internal())?
+                .into(),
             outcome: if ok {
                 "succeeded"
             } else if partial {
@@ -93,12 +224,42 @@ fn timed_out() -> Error {
 impl Client {
     pub fn new(cfg: Arc<Config>) -> Result<Self> {
         let http = net::client("", cfg.uploads.max(20))?;
+        let base_url = format!("{}/bot{}/", cfg.telegram_url, cfg.bot_token);
+        let urls = (!cfg.bot_token.is_empty())
+            .then(|| {
+                Some(StandardUrls {
+                    send_video: Url::parse(&format!("{base_url}sendVideo")).ok()?,
+                    send_photo: Url::parse(&format!("{base_url}sendPhoto")).ok()?,
+                    send_document: Url::parse(&format!("{base_url}sendDocument")).ok()?,
+                    send_audio: Url::parse(&format!("{base_url}sendAudio")).ok()?,
+                    send_media_group: Url::parse(&format!("{base_url}sendMediaGroup")).ok()?,
+                })
+            })
+            .flatten();
         Ok(Self {
             http,
             gate: Gate::new(cfg.uploads, cfg.max_queue),
+            base_url,
+            urls,
             cfg,
         })
     }
+
+    fn endpoint_url(&self, method: &str) -> Result<Url> {
+        if let Some(urls) = &self.urls {
+            match method {
+                "sendVideo" => return Ok(urls.send_video.clone()),
+                "sendPhoto" => return Ok(urls.send_photo.clone()),
+                "sendDocument" => return Ok(urls.send_document.clone()),
+                "sendAudio" => return Ok(urls.send_audio.clone()),
+                "sendMediaGroup" => return Ok(urls.send_media_group.clone()),
+                _ => {}
+            }
+        }
+        Url::parse(&format!("{}{method}", self.base_url))
+            .map_err(|_| failed("Telegram upload failed before a response"))
+    }
+
     pub async fn call(
         &self,
         op: &Operation,
@@ -117,17 +278,14 @@ impl Client {
         timeout(self.cfg.upload_timeout, async {
             let streamed = hold.is_some();
             let multipart = Multipart::new(fields, uploads)?;
-            let url = format!(
-                "{}/bot{}/{}",
-                self.cfg.telegram_url, self.cfg.bot_token, method
-            );
+            let url = self.endpoint_url(method)?;
+            let mut content_type = String::with_capacity(30 + multipart.boundary.len());
+            content_type.push_str("multipart/form-data; boundary=");
+            content_type.push_str(&multipart.boundary);
             let request = self
                 .http
                 .post(url)
-                .header(
-                    "content-type",
-                    format!("multipart/form-data; boundary={}", multipart.boundary),
-                )
+                .header("content-type", content_type)
                 .header("content-length", multipart.size)
                 .body(Body::wrap_stream(multipart.stream(hold, op.clone())))
                 .build()
@@ -151,33 +309,56 @@ impl Client {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("application/json")
                 .to_owned();
-            let mut data = BytesMut::new();
-            while let Some(chunk) = response
+            let body = match response
                 .chunk()
                 .await
                 .map_err(|_| failed("Telegram response could not be read"))?
             {
-                if chunk.len() > RESPONSE_LIMIT - data.len() {
-                    return Err(failed("Telegram response exceeds size limit"));
+                None => Bytes::new(),
+                Some(first) => {
+                    if first.len() > RESPONSE_LIMIT {
+                        return Err(failed("Telegram response exceeds size limit"));
+                    }
+                    match response
+                        .chunk()
+                        .await
+                        .map_err(|_| failed("Telegram response could not be read"))?
+                    {
+                        None => first,
+                        Some(second) => {
+                            if second.len() > RESPONSE_LIMIT - first.len() {
+                                return Err(failed("Telegram response exceeds size limit"));
+                            }
+                            let cap = response
+                                .content_length()
+                                .unwrap_or((first.len() + second.len()) as u64)
+                                .min(RESPONSE_LIMIT as u64)
+                                .min(65536) as usize;
+                            let mut data =
+                                BytesMut::with_capacity(cap.max(first.len() + second.len()));
+                            data.extend_from_slice(&first);
+                            data.extend_from_slice(&second);
+                            while let Some(chunk) = response
+                                .chunk()
+                                .await
+                                .map_err(|_| failed("Telegram response could not be read"))?
+                            {
+                                if chunk.len() > RESPONSE_LIMIT - data.len() {
+                                    return Err(failed("Telegram response exceeds size limit"));
+                                }
+                                data.extend_from_slice(&chunk);
+                            }
+                            data.freeze()
+                        }
+                    }
                 }
-                data.extend_from_slice(&chunk);
-            }
-            let body = data.freeze();
-            let value = match serde_json::from_slice::<Value>(&body) {
-                Ok(Value::Number(_) | Value::Bool(_)) | Err(_) => {
-                    Value::String(String::from_utf8_lossy(&body).into_owned())
-                }
-                Ok(v) => v,
             };
-            let ok = (200..300).contains(&status) && value["ok"] == true;
+            let meta = serde_json::from_slice::<EnvelopeMeta>(&body).unwrap_or_default();
+            let ok = (200..300).contains(&status) && meta.ok == Some(true);
+            let error_code = meta.error_code.unwrap_or(0);
             if ok {
                 op.confirm();
-            } else if status < 500
-                && value["ok"] == false
-                && value["error_code"]
-                    .as_i64()
-                    .is_some_and(|n| (400..500).contains(&n))
-            {
+            } else if status < 500 && meta.ok == Some(false) && (400..500).contains(&error_code) {
                 op.reject();
             }
             Ok(Call {
@@ -185,7 +366,7 @@ impl Client {
                 status,
                 body,
                 mime,
-                value,
+                error_code,
                 ok,
             })
         })
@@ -194,11 +375,31 @@ impl Client {
     }
 }
 
-fn quoted(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace(['\r', '\n', '\0'], "_")
+fn write_quoted(out: &mut String, text: &str) {
+    if !text
+        .bytes()
+        .any(|b| matches!(b, b'\\' | b'"' | b'\r' | b'\n' | 0))
+    {
+        out.push_str(text);
+        return;
+    }
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' | '\0' => out.push('_'),
+            _ => out.push(ch),
+        }
+    }
 }
+
+fn random_boundary() -> String {
+    let n: u128 = rand::thread_rng().r#gen();
+    let mut out = String::with_capacity(41);
+    let _ = write!(out, "tt-scrap-{n:032x}");
+    out
+}
+
 struct Multipart {
     boundary: String,
     size: u64,
@@ -208,23 +409,23 @@ struct Multipart {
 
 impl Multipart {
     fn new(fields: Fields, uploads: Vec<Upload>) -> Result<Self> {
-        let boundary = format!("tt-scrap-{}", Uuid::new_v4().simple());
-        let mut headers = String::new();
+        let boundary = random_boundary();
+        let mut headers = String::with_capacity(512);
         for (key, value) in fields {
             if value.is_null() || uploads.iter().any(|u| u.field == key) {
                 continue;
             }
-            let text = if let Value::String(s) = value {
-                s
+            headers.push_str("--");
+            headers.push_str(&boundary);
+            headers.push_str("\r\nContent-Disposition: form-data; name=\"");
+            write_quoted(&mut headers, &key);
+            headers.push_str("\"\r\n\r\n");
+            if let Value::String(s) = value {
+                headers.push_str(&s);
             } else {
-                value.to_string()
-            };
-            write!(
-                headers,
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{text}\r\n",
-                quoted(&key)
-            )
-            .unwrap();
+                let _ = write!(headers, "{value}");
+            }
+            headers.push_str("\r\n");
         }
         let mut size = 0u64;
         let mut parts = Vec::with_capacity(uploads.len());
@@ -232,21 +433,26 @@ impl Multipart {
             if file.data.size() != Some(file.size) {
                 return Err(Error::internal());
             }
-            write!(
-                headers,
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
-                quoted(&field),
-                quoted(&file.filename),
-                file.mime,
-            ).unwrap();
+            headers.push_str("--");
+            headers.push_str(&boundary);
+            headers.push_str("\r\nContent-Disposition: form-data; name=\"");
+            write_quoted(&mut headers, &field);
+            headers.push_str("\"; filename=\"");
+            write_quoted(&mut headers, &file.filename);
+            headers.push_str("\"\r\nContent-Type: ");
+            headers.push_str(file.mime);
+            headers.push_str("\r\n\r\n");
             size = size
                 .checked_add(headers.len() as u64)
                 .and_then(|s| s.checked_add(file.size))
                 .ok_or_else(too_large)?;
             parts.push((Bytes::from(headers), file));
-            headers = String::from("\r\n");
+            headers = String::with_capacity(128);
+            headers.push_str("\r\n");
         }
-        write!(headers, "--{boundary}--\r\n").unwrap();
+        headers.push_str("--");
+        headers.push_str(&boundary);
+        headers.push_str("--\r\n");
         size = size
             .checked_add(headers.len() as u64)
             .ok_or_else(too_large)?;
@@ -271,10 +477,15 @@ impl Multipart {
                 } else {
                     file.size
                 };
+                let streaming = hold.is_some();
                 for end in [before, file.size] {
                     while offset < end {
                         let size = (end - offset).min(CHUNK as u64) as usize;
-                        let chunk = file.data.chunk(offset, size).await?;
+                        let chunk = if streaming {
+                            file.data.take_chunk(offset, size).await?
+                        } else {
+                            file.data.next_chunk(offset, size).await?
+                        };
                         if chunk.is_empty() {
                             Err(Error::network())?;
                         }

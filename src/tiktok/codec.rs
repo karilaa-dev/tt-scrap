@@ -13,7 +13,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, GzBuilder, read::ZlibDecoder, write::ZlibEncoder};
 use hex_literal::hex;
 use md5::Md5;
-use rand::{RngCore, rngs::OsRng};
+use rand::RngCore;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use sm3::Sm3;
@@ -29,10 +29,22 @@ const SALT: [u8; 64] = hex!(
 );
 pub const FLAGS: [u8; 8] = hex!("0004000000000000");
 
+#[inline]
 pub fn random<const N: usize>() -> [u8; N] {
     let mut a = [0; N];
-    OsRng.fill_bytes(&mut a);
+    rand::thread_rng().fill_bytes(&mut a);
     a
+}
+
+#[inline]
+fn hex_encode_16(digest: &[u8]) -> [u8; 32] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 32];
+    for (i, &b) in digest[..16].iter().enumerate() {
+        out[2 * i] = HEX[(b >> 4) as usize];
+        out[2 * i + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
 }
 pub fn invalid() -> Error {
     Error::new(
@@ -239,46 +251,48 @@ pub fn argus(
         .chain_update(seed)
         .chain_update(KEY)
         .finalize();
-    let mut body = padded(payload);
-    simon(&mut body, &h);
+    let pad_len = 16 - (payload.len() % 16);
+    let body_len = payload.len() + pad_len;
+    let mut out = Vec::with_capacity(2 + 9 + 8 + body_len + 2 + 16);
+    out.extend_from_slice(&seed[..2]);
+    out.extend_from_slice(&prefix);
+    out.extend_from_slice(&FLAGS);
+    let body_start = out.len();
+    out.extend_from_slice(payload);
+    out.resize(body_start + body_len, pad_len as u8);
+    simon(&mut out[body_start..], &h);
     let first = u32::from(seed[2]);
     let mask = (!((first >> 5) ^ (u32::from(seed[3]) | (first << 11)) ^ first)).to_le_bytes();
-    let mut bytes = Vec::with_capacity(body.len() + 40);
-    bytes.extend_from_slice(&prefix);
-    bytes.extend_from_slice(&FLAGS);
-    bytes.extend_from_slice(&body);
-    for (b, m) in bytes[9..].iter_mut().zip(mask.into_iter().cycle()) {
+    for (b, m) in out[11..].iter_mut().zip(mask.into_iter().cycle()) {
         *b ^= m;
     }
-    bytes[9..].reverse();
-    bytes.extend_from_slice(&seed[2..]);
+    out[11..].reverse();
+    out.extend_from_slice(&seed[2..]);
     if let Some(pad) = padding {
-        bytes.extend_from_slice(pad);
+        out.extend_from_slice(pad);
     } else {
-        random_pad(&mut bytes);
+        let size = 16 - (out.len() - 2) % 16;
+        out.extend_from_slice(&random::<16>()[..size - 1]);
+        out.push(size as u8);
     }
-    let len = bytes.len();
+    let enc_len = out.len() - 2;
     cbc::Encryptor::<Aes128>::new(&Md5::digest(&KEY[..16]), &Md5::digest(&KEY[16..]))
-        .encrypt_padded_mut::<NoPadding>(&mut bytes, len)
+        .encrypt_padded_mut::<NoPadding>(&mut out[2..], enc_len)
         .map_err(|_| invalid())?;
-    Ok(STANDARD.encode([&seed[..2], &bytes].concat()))
+    Ok(STANDARD.encode(&out))
 }
 
 pub fn ladon(timestamp: i64, seed: [u8; 4]) -> String {
-    let digest = hex::encode(
-        Md5::new()
-            .chain_update(seed)
-            .chain_update(b"1233")
-            .finalize(),
-    );
-    let mut material = digest
-        .as_bytes()
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .copied()
-        .map(u64::from_le_bytes);
-    let [mut key, mut a, mut b, mut c] = std::array::from_fn(|_| material.next().unwrap());
+    let raw_digest = Md5::new()
+        .chain_update(seed)
+        .chain_update(b"1233")
+        .finalize();
+    let digest = hex_encode_16(&raw_digest);
+    let chunks = digest.as_chunks::<8>().0;
+    let mut key = u64::from_le_bytes(chunks[0]);
+    let mut a = u64::from_le_bytes(chunks[1]);
+    let mut b = u64::from_le_bytes(chunks[2]);
+    let mut c = u64::from_le_bytes(chunks[3]);
     let mut keys = [0u64; 34];
     keys[0] = key;
     for (i, slot) in keys[1..].iter_mut().enumerate() {
@@ -287,8 +301,15 @@ pub fn ladon(timestamp: i64, seed: [u8; 4]) -> String {
         (a, b, c) = (b, c, n);
         *slot = key;
     }
-    let mut bytes = padded(format!("{timestamp}-2142840551-1233").as_bytes());
-    for block in bytes.as_chunks_mut::<16>().0 {
+    let mut buf = [0u8; 68];
+    buf[..4].copy_from_slice(&seed);
+    let mut cursor = std::io::Cursor::new(&mut buf[4..]);
+    let _ = write!(cursor, "{timestamp}-2142840551-1233");
+    let plain_len = cursor.position() as usize;
+    let pad = 16 - (plain_len % 16);
+    let body_len = plain_len + pad;
+    buf[4 + plain_len..4 + body_len].fill(pad as u8);
+    for block in buf[4..4 + body_len].as_chunks_mut::<16>().0 {
         let (mut l, mut r) = (le64(block), le64(&block[8..]));
         for &k in &keys {
             r = k ^ l.wrapping_add(r.rotate_right(8));
@@ -297,12 +318,12 @@ pub fn ladon(timestamp: i64, seed: [u8; 4]) -> String {
         block[..8].copy_from_slice(&l.to_le_bytes());
         block[8..].copy_from_slice(&r.to_le_bytes());
     }
-    STANDARD.encode([&seed[..], &bytes].concat())
+    STANDARD.encode(&buf[..4 + body_len])
 }
 
 pub fn proof(version: u8, nonce: u32, query: &str, body: &[u8; 16]) -> Result<[u8; 12]> {
     let marker = [0, 0, 0, 1];
-    let key = || hex::encode(Md5::digest(nonce.to_be_bytes()));
+    let key = || hex_encode_16(&Md5::digest(nonce.to_be_bytes()));
     let flip = |data: &[u8]| u32::from_le_bytes(std::array::from_fn(|i| data[i].rotate_left(4)));
     let words = match version {
         1..=6 => [&marker[..], body, query.as_bytes()].map(|data| match version {
@@ -314,14 +335,14 @@ pub fn proof(version: u8, nonce: u32, query: &str, body: &[u8; 16]) -> Result<[u
             _ => {
                 let mut bytes = padded(data);
                 let k = key();
-                let (key, iv) = k.as_bytes().split_at(16);
+                let (key, iv) = k.split_at(16);
                 ofb::Ofb::<Aes128>::new(key.into(), iv.into()).apply_keystream(&mut bytes);
                 le32(&bytes[bytes.len() - 4..])
             }
         }),
         7 => {
             let mut enc = marker;
-            rc4::Rc4::<rc4::consts::U32>::new(key().as_bytes().into()).apply_keystream(&mut enc);
+            rc4::Rc4::<rc4::consts::U32>::new((&key()).into()).apply_keystream(&mut enc);
             [
                 be32(&enc).reverse_bits(),
                 le32(&Md5::digest(body)[12..]),

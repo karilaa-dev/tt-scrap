@@ -65,19 +65,21 @@ pub fn private_client(
     connections: usize,
     timeout: Duration,
 ) -> Result<net::Transport> {
-    let builder = net::client_builder(proxy, connections)?.timeout(timeout);
+    let builder = net::client_builder_raw(proxy, connections)?.timeout(timeout);
     // The private API requires HTTP/2 and TLS 1.3. Certificate and hostname
     // verification are always enabled. Redirects are disabled in net.
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider
-        .cipher_suites
-        .retain(|s| s.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    static IG_PROVIDER: std::sync::LazyLock<Arc<rustls::crypto::CryptoProvider>> =
+        std::sync::LazyLock::new(|| {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider
+                .cipher_suites
+                .retain(|s| s.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+            Arc::new(provider)
+        });
+    let mut config = rustls::ClientConfig::builder_with_provider(IG_PROVIDER.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| Error::internal())?
-        .with_root_certificates(rustls::RootCertStore::from_iter(
-            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-        ))
+        .with_root_certificates(net::root_certs())
         .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec()];
     Ok(net::Transport::new(

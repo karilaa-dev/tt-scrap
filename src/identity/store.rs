@@ -1,7 +1,6 @@
 use super::*;
 use crate::{database, net};
 use futures_util::TryStreamExt;
-use serde_json::value::RawValue;
 use sqlx::{Connection, PgConnection, Row, postgres::PgConnectOptions, types::Json};
 
 #[derive(Serialize)]
@@ -9,7 +8,7 @@ pub(super) struct Checkpoint {
     pub id: Uuid,
     pub proxy_id: i64,
     pub ordinal: i16,
-    pub session: Box<RawValue>,
+    pub session: Session,
     pub assignments: i64,
     pub health: Health,
     pub finished: DateTime<Utc>,
