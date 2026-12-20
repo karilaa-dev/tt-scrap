@@ -11,7 +11,7 @@ docker run --detach --name tt-scrap-test-db \
     -p 127.0.0.1:15432:5432 \
     -e POSTGRES_USER=scrap_test \
     -e POSTGRES_PASSWORD=scrap_test \
-    -e POSTGRES_DB=scrap_test postgres:18
+    -e POSTGRES_DB=scrap_test postgres:19
 docker exec tt-scrap-test-db pg_isready -U scrap_test -d scrap_test
 export TIKTOK_APP_TEST_DB_URL=postgresql://scrap_test:scrap_test@127.0.0.1:15432/scrap_test
 make check
