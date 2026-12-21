@@ -242,8 +242,12 @@ static ROUTE_HOST: LazyLock<Regex> =
 static PATTERNS: LazyLock<Mutex<LruCache<String, Option<Regex>>>> =
     LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(1024).unwrap())));
 
+pub fn is_app_host_name(url: &Url) -> bool {
+    url.host_str().is_some_and(|h| APP_HOST.is_match(h))
+}
+
 pub fn app_host(url: &Url) -> bool {
-    crate::net::https(url) && url.host_str().is_some_and(|h| APP_HOST.is_match(h))
+    crate::net::https(url) && is_app_host_name(url)
 }
 
 fn pattern(s: &str, path: &str) -> bool {

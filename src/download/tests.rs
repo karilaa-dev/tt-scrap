@@ -76,6 +76,7 @@ async fn pinned_parallel_ranges_and_single_connection_disk_fallback() {
         let dl = Downloader::new(platform.clone()).unwrap();
         let op = Operation::default();
         for path in ["parallel", "weak", "changed"] {
+            dl.weak_etag_hosts.lock().clear();
             attempts.store(0, Ordering::Relaxed);
             let src = fixture(&dl, &format!("{}/{path}", server.url), Kind::Video);
             let result = timeout(Duration::from_secs(10), dl.asset(&src, &op))
@@ -406,6 +407,337 @@ async fn tiktok_non_app_cdn_downloads_run_concurrently_without_exclusive_identit
     r1.unwrap();
     r2.unwrap();
     assert_eq!(peak.load(Ordering::SeqCst), 2);
+    test_support::close(&platform).await;
+    t.close().await;
+}
+
+fn budgeted_op(budget_ms: u64, attempt: u8) -> Operation {
+    let mut h = HeaderMap::new();
+    h.insert(
+        "x-tt-operation-budget-ms",
+        budget_ms.to_string().parse().unwrap(),
+    );
+    h.insert(
+        crate::operation::ATTEMPT,
+        attempt.to_string().parse().unwrap(),
+    );
+    Operation::parse(&h, "/v1/tiktok/telegram-deliveries", Instant::now()).unwrap()
+}
+
+#[tokio::test]
+async fn stream_shared_allows_continuous_download_beyond_3s_stall_limit_and_enforces_idle_stalls() {
+    let Some(mut t) = TestDb::new().await else {
+        return;
+    };
+    let data = Bytes::from(mp4::fixture(64 << 10));
+    let expected = data.clone();
+    let server = Server::new(Router::new().fallback(move |uri: Uri| {
+        let data = data.clone();
+        async move {
+            if uri.path() == "/slow-continuous" {
+                // Deliver 4 chunks spaced 900ms apart (3.6s total > 3s stall_limit,
+                // while every individual chunk arrives well within 3s and total < 10s budget).
+                let total = data.len();
+                let quarter = total / 4;
+                let parts = vec![
+                    data.slice(..quarter),
+                    data.slice(quarter..quarter * 2),
+                    data.slice(quarter * 2..quarter * 3),
+                    data.slice(quarter * 3..),
+                ];
+                let stream = async_stream::stream! {
+                    for (i, part) in parts.into_iter().enumerate() {
+                        if i > 0 {
+                            sleep(Duration::from_millis(900)).await;
+                        }
+                        yield Ok::<_, std::io::Error>(part);
+                    }
+                };
+                return (
+                    [
+                        ("content-type", "video/mp4"),
+                        ("content-length", total.to_string().as_str()),
+                    ],
+                    Body::from_stream(stream),
+                )
+                    .into_response();
+            }
+            // /stall: deliver headers then stall body longer than idle_timeout.
+            let total = data.len();
+            let first = data.slice(..1024);
+            let stream = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(first);
+                sleep(Duration::from_secs(5)).await;
+            };
+            (
+                [
+                    ("content-type", "video/mp4"),
+                    ("content-length", total.to_string().as_str()),
+                ],
+                Body::from_stream(stream),
+            )
+                .into_response()
+        }
+    }))
+    .await;
+    t.cfg.download_attempts = 1;
+    t.cfg.idle_timeout = Duration::from_secs(10);
+    t.cfg.download_timeout = Duration::from_secs(20);
+    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    let dl = Downloader::new(platform.clone()).unwrap();
+
+    // Continuous 3.6s download MUST succeed under a 10s budgeted operation.
+    let op = budgeted_op(10_000, 1);
+    let src = fixture(&dl, &format!("{}/slow-continuous", server.url), Kind::Video);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (done, hold) = timeout(Duration::from_secs(8), dl.stream_shared(src, 0, &op, &tx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rx.try_recv().is_ok());
+    assert_eq!(done.file.size, expected.len() as u64);
+    drop((done, hold));
+
+    // Stalled body MUST fail promptly at the 3s budgeted stall limit (not 10s/20s).
+    let op_stall = budgeted_op(10_000, 1);
+    let src_stall = fixture(&dl, &format!("{}/stall", server.url), Kind::Video);
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let began = Instant::now();
+    let err = timeout(
+        Duration::from_secs(6),
+        dl.stream_shared(src_stall, 0, &op_stall, &tx2),
+    )
+    .await
+    .unwrap()
+    .err()
+    .unwrap();
+    assert_eq!(err.code, "upstream_timeout");
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert_eq!(dl.store.used(), 0);
+    test_support::close(&platform).await;
+    t.close().await;
+}
+
+#[tokio::test]
+async fn stream_shared_enforces_subscriber_retry_ledgers_and_clears_failed_buffers() {
+    let Some(mut t) = TestDb::new().await else {
+        return;
+    };
+    let good = Bytes::from(mp4::fixture(32 << 10));
+    let mut bad = mp4::fixture(32 << 10);
+    bad.truncate(bad.len() - 1);
+    let bad = Bytes::from(bad);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let server = Server::new(Router::new().fallback(move |uri: Uri| {
+        let good = good.clone();
+        let bad = bad.clone();
+        let c = c.clone();
+        async move {
+            let n = c.fetch_add(1, Ordering::SeqCst);
+            if uri.path() == "/always-fail" {
+                return (StatusCode::BAD_GATEWAY, "upstream down").into_response();
+            }
+            if n == 0 {
+                // Known-length truncated attempt (allocates buffer generation 1 then fails).
+                let declared = (bad.len() + 1).to_string();
+                return (
+                    [
+                        ("content-type", "video/mp4"),
+                        ("content-length", declared.as_str()),
+                    ],
+                    bad,
+                )
+                    .into_response();
+            }
+            // Second attempt succeeds with unknown length (no new `started` emission).
+            let stream = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(good);
+            };
+            ([("content-type", "video/mp4")], Body::from_stream(stream)).into_response()
+        }
+    }))
+    .await;
+    t.cfg.download_attempts = 3;
+    t.cfg.retry_delay = Duration::ZERO;
+    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    let dl = Downloader::new(platform.clone()).unwrap();
+
+    // Case 1: Caller already on attempt 3 of 3 MUST NOT trigger any retry upstream.
+    calls.store(0, Ordering::SeqCst);
+    let op3 = budgeted_op(10_000, 3);
+    let src_fail = fixture(&dl, &format!("{}/always-fail", server.url), Kind::Video);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let err = dl
+        .stream_shared(src_fail, 0, &op3, &tx)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code, "upstream_network_error");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Case 2: Attempt 1 fails pre-verification (known length), attempt 2 succeeds
+    // with unknown length. NDJSON observer sees attempt 2, and `started` is cleared
+    // so only the winning buffer stays resident while `hold` is alive.
+    calls.store(0, Ordering::SeqCst);
+    let op1 = budgeted_op(10_000, 1);
+    let mut events = op1.observe();
+    let src_retry = fixture(&dl, &format!("{}/flaky", server.url), Kind::Video);
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    let (done, hold) = dl.stream_shared(src_retry, 0, &op1, &tx2).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Drop the stale first-generation MediaFile received on rx2; SharedProgress.started
+    // must already be cleared so only `done`'s buffer remains in dl.store.
+    drop(rx2.try_recv());
+    let used_with_hold = dl.store.used();
+    assert!(used_with_hold <= done.file.size + 4096);
+    let mut seen_attempts = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        seen_attempts.push((ev.attempt, ev.stage));
+    }
+    assert_eq!(seen_attempts, vec![(1, "admission"), (2, "media")]);
+    drop((done, hold));
+    assert_eq!(dl.store.used(), 0);
+    test_support::close(&platform).await;
+    t.close().await;
+}
+
+#[tokio::test]
+async fn tiktok_media_rejects_insecure_redirects_app_host_bypass_and_classifies_errors() {
+    let Some(mut t) = TestDb::new().await else {
+        return;
+    };
+    assert!(needs_tiktok_lease(&[
+        "http://api16-normal.tiktokv.com/aweme/v1/play/".into()
+    ]));
+    assert!(needs_tiktok_lease(&[
+        "https://api16-normal.tiktokv.com/aweme/v1/play/".into()
+    ]));
+    assert!(!needs_tiktok_lease(&[
+        "https://v16-webapp.tiktokcdn.com/video.mp4".into()
+    ]));
+
+    let server = Server::new(Router::new().fallback(|uri: Uri| async move {
+        match uri.path() {
+            "/downgrade" => (
+                StatusCode::FOUND,
+                [("location", "http://127.0.0.1:9/plain.mp4")],
+            )
+                .into_response(),
+            "/tt-not-found" => (StatusCode::NOT_FOUND, r#"{"status_code":404}"#).into_response(),
+            "/tt-blocked" => (
+                StatusCode::OK,
+                [("tt_block", "1"), ("content-type", "application/json")],
+                r#"{"status_code":10000,"status_msg":"blocked"}"#,
+            )
+                .into_response(),
+            _ => (StatusCode::OK, "ok").into_response(),
+        }
+    }))
+    .await;
+    t.cfg.download_attempts = 1;
+    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    let dl = Downloader::new(platform.clone()).unwrap();
+    let identity_id = platform.tt.first_id().unwrap();
+    let route = Route::TikTok {
+        identity: identity_id,
+        user_agent: "fixture-ua".into(),
+        referer: "https://www.tiktok.com/".into(),
+    };
+    let batch_reg = platform.assets.batch(route);
+    let a_downgrade = batch_reg.register(
+        vec![format!("{}/downgrade", server.url)],
+        Kind::Video,
+        "v.mp4".into(),
+        0,
+        1,
+    );
+    let a_404 = batch_reg.register(
+        vec![format!("{}/tt-not-found", server.url)],
+        Kind::Video,
+        "v2.mp4".into(),
+        1,
+        1,
+    );
+    let a_block = batch_reg.register(
+        vec![format!("{}/tt-blocked", server.url)],
+        Kind::Video,
+        "v3.mp4".into(),
+        2,
+        1,
+    );
+    let op = Operation::default();
+    let err_downgrade = dl
+        .asset(&platform.assets.get_id(a_downgrade.asset_id).unwrap(), &op)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err_downgrade.code, "upstream_network_error");
+    assert_eq!(err_downgrade.message, "Media URL is invalid");
+
+    let err_404 = dl
+        .asset(&platform.assets.get_id(a_404.asset_id).unwrap(), &op)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err_404.code, "post_not_found");
+
+    let err_block = dl
+        .asset(&platform.assets.get_id(a_block.asset_id).unwrap(), &op)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err_block.code, "upstream_blocked");
+    test_support::close(&platform).await;
+    t.close().await;
+}
+
+#[tokio::test]
+async fn weak_etag_host_cache_records_original_and_final_hosts_across_redirects() {
+    let Some(mut t) = TestDb::new().await else {
+        return;
+    };
+    let data = Bytes::from(mp4::fixture(2 << 20));
+    let range_calls = Arc::new(AtomicUsize::new(0));
+    let rc = range_calls.clone();
+    let final_server = Server::new(Router::new().fallback(move |h: HeaderMap| {
+        let data = data.clone();
+        let rc = rc.clone();
+        async move {
+            if h.contains_key("range") {
+                rc.fetch_add(1, Ordering::SeqCst);
+                let span = format!("bytes 0-{}/{}", FIRST_PART - 1, data.len());
+                return (
+                    StatusCode::PARTIAL_CONTENT,
+                    [("content-range", span.as_str()), ("etag", "W/\"weak\"")],
+                    data.slice(..FIRST_PART as usize),
+                )
+                    .into_response();
+            }
+            data.into_response()
+        }
+    }))
+    .await;
+    let target = format!("{}/final.mp4", final_server.url);
+    let redirect_server = Server::new(Router::new().fallback(move || {
+        let target = target.clone();
+        async move { (StatusCode::FOUND, [("location", target.as_str())]).into_response() }
+    }))
+    .await;
+
+    t.cfg.parts = 4;
+    let platform = test_support::service(t.cfg.clone(), &final_server.url).await;
+    let dl = Downloader::new(platform.clone()).unwrap();
+    let op = Operation::default();
+    let src = fixture(&dl, &format!("{}/start", redirect_server.url), Kind::Video);
+    dl.asset(&src, &op).await.unwrap();
+    assert_eq!(range_calls.load(Ordering::SeqCst), 1);
+
+    // Second fetch against the original URL skips the Range probe because the
+    // original host was recorded alongside the final redirect host.
+    let src2 = fixture(&dl, &format!("{}/start", redirect_server.url), Kind::Video);
+    dl.asset(&src2, &op).await.unwrap();
+    assert_eq!(range_calls.load(Ordering::SeqCst), 1);
     test_support::close(&platform).await;
     t.close().await;
 }

@@ -163,8 +163,17 @@ impl ClientSpec {
         #[cfg_attr(test, allow(unused_mut))]
         let mut builder = client_builder_raw_reqwest(&self.proxy, self.connections)?;
         #[cfg(not(test))]
-        if self.proxy.is_empty() {
-            builder = builder.dns_resolver(Arc::new(PublicDns));
+        {
+            let proxy_host = Url::parse(&self.proxy).ok().and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+            });
+            let scheme = Url::parse(&self.proxy).ok().map(|u| u.scheme().to_owned());
+            if self.proxy.is_empty() || matches!(scheme.as_deref(), Some("socks5")) {
+                builder = builder.dns_resolver(Arc::new(PublicDns {
+                    exempt_host: proxy_host,
+                }));
+            }
         }
         builder.build()
     }
@@ -275,14 +284,22 @@ impl Transport {
     }
 
     fn pick_shard(&self) -> TransportShardGuard {
+        for (i, shard) in self.shards.iter().enumerate() {
+            if shard
+                .in_flight
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return TransportShardGuard {
+                    shards: self.shards.clone(),
+                    index: i,
+                };
+            }
+        }
         let mut best_idx = 0usize;
         let mut best_load = usize::MAX;
         for (i, shard) in self.shards.iter().enumerate() {
             let load = shard.in_flight.load(Ordering::Acquire);
-            if load == 0 {
-                best_idx = i;
-                break;
-            }
             if load < best_load {
                 best_load = load;
                 best_idx = i;
@@ -498,7 +515,7 @@ pub fn is_safe_media_host(host: &str) -> bool {
         || lower.ends_with(".internal"))
 }
 
-pub fn valid_media_url(url: &Url, https_only: bool) -> bool {
+pub fn valid_media_url_strict(url: &Url, https_only: bool) -> bool {
     let scheme_ok = if https_only {
         url.scheme() == "https"
     } else {
@@ -510,33 +527,37 @@ pub fn valid_media_url(url: &Url, https_only: bool) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
+    is_safe_media_host(host)
+}
+
+pub fn valid_media_url(url: &Url, https_only: bool) -> bool {
     #[cfg(not(test))]
-    if !is_safe_media_host(host) {
-        return false;
+    {
+        valid_media_url_strict(url, https_only)
     }
-    let _ = host;
-    true
+    #[cfg(test)]
+    {
+        let scheme_ok = if https_only {
+            url.scheme() == "https"
+        } else {
+            matches!(url.scheme(), "http" | "https")
+        };
+        scheme_ok
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some()
+    }
 }
 
-/// Validate a media URL and, in non-test builds, verify that DNS resolution
-/// yields only public IP addresses. This protects both proxied and direct
-/// media fetches (including redirects) against private-IP SSRF.
-#[cfg(test)]
-pub async fn check_media_url(url: &Url, https_only: bool) -> bool {
-    valid_media_url(url, https_only)
-}
-
-#[cfg(not(test))]
-const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
-#[cfg(not(test))]
-const DNS_CACHE_CAP: usize = 512;
-#[cfg(not(test))]
-static DNS_CACHE: LazyLock<Mutex<HashMap<String, (bool, std::time::Instant)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-#[cfg(not(test))]
-pub async fn check_media_url(url: &Url, https_only: bool) -> bool {
-    if !valid_media_url(url, https_only) {
+/// Core public-IP media URL validation shared between production lookups and
+/// deterministic unit tests. Never caches positive authorization verdicts so
+/// independently resolved destinations re-check DNS on every request and hop.
+pub async fn check_media_url_with<F, Fut>(url: &Url, https_only: bool, resolve: F) -> bool
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>>,
+{
+    if !valid_media_url_strict(url, https_only) {
         return false;
     }
     let Some(host) = url.host_str() else {
@@ -546,70 +567,73 @@ pub async fn check_media_url(url: &Url, https_only: bool) -> bool {
     if trimmed.parse::<IpAddr>().is_ok() {
         return true;
     }
-    let key = trimmed.to_ascii_lowercase();
-    let now = std::time::Instant::now();
-    if let Some(&(ok, until)) = DNS_CACHE.lock().get(&key)
-        && now < until
-    {
-        return ok;
-    }
     let port = url.port_or_known_default().unwrap_or(443);
-    let Ok(Ok(addrs)) = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((trimmed, port)),
-    )
-    .await
+    let Ok(Ok(addrs)) =
+        tokio::time::timeout(Duration::from_secs(5), resolve(trimmed.to_owned(), port)).await
     else {
         return false;
     };
-    let mut any = false;
-    let mut all_public = true;
-    for addr in addrs {
-        any = true;
-        if !is_public_ip(addr.ip()) {
-            all_public = false;
-            break;
-        }
-    }
-    let ok = any && all_public;
-    let mut cache = DNS_CACHE.lock();
-    if cache.len() >= DNS_CACHE_CAP {
-        cache.retain(|_, (_, until)| *until > now);
-        if cache.len() >= DNS_CACHE_CAP {
-            cache.clear();
-        }
-    }
-    cache.insert(key, (ok, now + DNS_CACHE_TTL));
-    ok
+    !addrs.is_empty() && addrs.iter().all(|addr| is_public_ip(addr.ip()))
+}
+
+/// Validate a media URL and, in non-test builds, verify with a fresh uncached
+/// DNS lookup that resolution yields only public IP addresses.
+#[cfg(test)]
+pub async fn check_media_url(url: &Url, https_only: bool) -> bool {
+    valid_media_url(url, https_only)
 }
 
 #[cfg(not(test))]
-struct PublicDns;
+pub async fn check_media_url(url: &Url, https_only: bool) -> bool {
+    check_media_url_with(url, https_only, |host, port| async move {
+        let addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
+        Ok(addrs.collect())
+    })
+    .await
+}
+
+#[cfg(any(not(test), test))]
+fn validate_resolved_addrs(
+    host: &str,
+    exempt_host: Option<&str>,
+    addrs: Vec<std::net::SocketAddr>,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    if exempt_host.is_some_and(|e| e.eq_ignore_ascii_case(host.trim_matches(['[', ']']))) {
+        return Ok(addrs);
+    }
+    if !is_safe_media_host(host) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "blocked non-public media host",
+        ));
+    }
+    if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "blocked non-public media IP",
+        ));
+    }
+    Ok(addrs)
+}
+
+#[cfg(not(test))]
+struct PublicDns {
+    exempt_host: Option<String>,
+}
 
 #[cfg(not(test))]
 impl reqwest::dns::Resolve for PublicDns {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
+        let exempt_host = self.exempt_host.clone();
         Box::pin(async move {
-            if !is_safe_media_host(&host) {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "blocked non-public media host",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .collect();
-            if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "blocked non-public media IP",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+            let valid = validate_resolved_addrs(&host, exempt_host.as_deref(), addrs)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            Ok(Box::new(valid.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
@@ -835,5 +859,89 @@ mod tests {
                 .iter()
                 .all(|s| s.in_flight.load(Ordering::Acquire) == 0)
         );
+    }
+
+    #[tokio::test]
+    async fn production_dns_policy_blocks_rebinding_mixed_private_and_insecure_schemes() {
+        use std::net::SocketAddr;
+        let url = Url::parse("https://cdn.example.com/video.mp4").unwrap();
+        let pub_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let priv_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let cgnat_addr: SocketAddr = "100.64.0.1:443".parse().unwrap();
+
+        // Public-only answers pass; a subsequent rebind to private fails immediately (no stale cache).
+        assert!(check_media_url_with(&url, true, |_, _| async move { Ok(vec![pub_addr]) }).await);
+        assert!(!check_media_url_with(&url, true, |_, _| async move { Ok(vec![priv_addr]) }).await);
+        // Mixed public + private answers must fail closed.
+        assert!(
+            !check_media_url_with(
+                &url,
+                true,
+                |_, _| async move { Ok(vec![pub_addr, cgnat_addr]) }
+            )
+            .await
+        );
+        // Empty answers and resolver errors fail closed.
+        assert!(!check_media_url_with(&url, true, |_, _| async move { Ok(vec![]) }).await);
+        assert!(
+            !check_media_url_with(&url, true, |_, _| async move {
+                Err(std::io::Error::other("dns failed"))
+            })
+            .await
+        );
+        // HTTP fails when https_only is enforced, and credentials fail always.
+        let http_url = Url::parse("http://cdn.example.com/video.mp4").unwrap();
+        assert!(
+            !check_media_url_with(&http_url, true, |_, _| async move { Ok(vec![pub_addr]) }).await
+        );
+        let cred_url = Url::parse("https://user:pass@cdn.example.com/video.mp4").unwrap();
+        assert!(
+            !check_media_url_with(&cred_url, true, |_, _| async move { Ok(vec![pub_addr]) }).await
+        );
+
+        // Connect-time resolver validation exempts only the configured proxy host.
+        assert!(
+            validate_resolved_addrs("proxy.internal", Some("proxy.internal"), vec![priv_addr])
+                .is_ok()
+        );
+        assert!(
+            validate_resolved_addrs(
+                "target.example.com",
+                Some("proxy.internal"),
+                vec![priv_addr]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_resolved_addrs("target.example.com", Some("proxy.internal"), vec![pub_addr])
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn media_transport_cas_shard_selection_spreads_simultaneous_workers() {
+        let transport = Transport::open_media("", 16).unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(MEDIA_SHARDS));
+        let hold = Arc::new(tokio::sync::Barrier::new(MEDIA_SHARDS));
+        let mut tasks = Vec::new();
+        for _ in 0..MEDIA_SHARDS {
+            let t = transport.clone();
+            let b = barrier.clone();
+            let h = hold.clone();
+            tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                let guard = t.pick_shard();
+                let idx = guard.index;
+                h.wait().await;
+                drop(guard);
+                idx
+            }));
+        }
+        let mut picked = Vec::new();
+        for t in tasks {
+            picked.push(t.await.unwrap());
+        }
+        picked.sort_unstable();
+        assert_eq!(picked, (0..MEDIA_SHARDS).collect::<Vec<_>>());
     }
 }

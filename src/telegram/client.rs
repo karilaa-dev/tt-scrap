@@ -344,21 +344,34 @@ impl Client {
     /// when idle so sequential/sporadic uploads reuse the hottest TCP CWND while
     /// concurrent bursts immediately fan out across independent shards.
     fn pick_shard(&self) -> ShardGuard<'_> {
-        let mut best_idx = 0usize;
-        let mut best_load = usize::MAX;
+        let mut best_idx = None;
         for (i, shard) in self.pool.iter().enumerate() {
-            let load = shard.in_flight.load(Ordering::Acquire);
-            if load == 0 {
-                best_idx = i;
+            if shard
+                .in_flight
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                best_idx = Some(i);
                 break;
             }
-            if load < best_load {
-                best_load = load;
-                best_idx = i;
-            }
         }
-        let shard = &self.pool[best_idx];
-        shard.in_flight.fetch_add(1, Ordering::AcqRel);
+        let idx = match best_idx {
+            Some(i) => i,
+            None => {
+                let mut best_idx = 0usize;
+                let mut best_load = usize::MAX;
+                for (i, shard) in self.pool.iter().enumerate() {
+                    let load = shard.in_flight.load(Ordering::Acquire);
+                    if load < best_load {
+                        best_load = load;
+                        best_idx = i;
+                    }
+                }
+                self.pool[best_idx].in_flight.fetch_add(1, Ordering::AcqRel);
+                best_idx
+            }
+        };
+        let shard = &self.pool[idx];
         shard.last_used.store(
             self.started.elapsed().as_secs().saturating_add(1),
             Ordering::Relaxed,
@@ -367,7 +380,7 @@ impl Client {
             shard,
             started: self.started,
             #[cfg(test)]
-            index: best_idx,
+            index: idx,
         }
     }
 

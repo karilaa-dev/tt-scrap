@@ -230,8 +230,9 @@ impl Pool {
 
     /// Resolve a TikTok identity's CDN media transport without locking its
     /// exclusive API lease (`busy`), while still enforcing pool readiness and
-    /// identity/proxy cooldowns.
-    pub fn media_route(&self, id: &str) -> Result<MediaRoute> {
+    /// identity/proxy cooldowns. Also returns the proxy's current health
+    /// version for concurrency-safe outcome reporting.
+    pub fn media_route(&self, id: &str) -> Result<(MediaRoute, u64)> {
         if !self.ready() {
             return Err(Error::unavailable("The identity pool is unavailable."));
         }
@@ -253,20 +254,47 @@ impl Pool {
             .get(&uuid)
             .ok_or_else(|| Error::upstream("The requested identity is unavailable."))?;
         let e = &s.slots[index];
+        let proxy = &s.proxies[e.proxy];
         let now = Utc::now().timestamp_millis();
-        if e.health.cooldown_until > now || s.proxies[e.proxy].health.cooldown_until > now {
+        if e.health.cooldown_until > now || proxy.health.cooldown_until > now {
             return Err(Error::new(
                 "upstream_rate_limited",
                 "All eligible identities are temporarily cooling down.",
                 429,
             ));
         }
-        if self.shared.cfg.data_only {
-            return Ok(MediaRoute::Direct);
+        let route = if self.shared.cfg.data_only {
+            MediaRoute::Direct
+        } else {
+            MediaRoute::Proxy(self.shared.proxies[e.proxy].media.clone())
+        };
+        Ok((route, proxy.version))
+    }
+
+    /// Concurrency-safe proxy health update for lease-free TikTok CDN transfers.
+    pub fn report_media_outcome(&self, id: &str, proxy_version: u64, error: Option<&Error>) {
+        let Ok(uuid) = Uuid::parse_str(id) else {
+            return;
+        };
+        let mut s = self.shared.schedule.lock();
+        let Some(&index) = s.by_id.get(&uuid) else {
+            return;
+        };
+        let proxy_index = s.slots[index].proxy;
+        let proxy = &mut s.proxies[proxy_index];
+        match error {
+            None => {
+                if proxy.version == proxy_version && proxy.health.failures > 0 {
+                    proxy.health.reset();
+                    proxy.version += 1;
+                }
+            }
+            Some(e) if matches!(e.code, "upstream_network_error" | "upstream_timeout") => {
+                proxy.health.failed(e, true);
+                proxy.version += 1;
+            }
+            _ => {}
         }
-        Ok(MediaRoute::Proxy(
-            self.shared.proxies[e.proxy].media.clone(),
-        ))
     }
     pub fn addresses(&self) -> Vec<String> {
         self.shared
@@ -438,7 +466,7 @@ impl Lease {
         self.outcome = Some(error.cloned().map_or(Ok(()), Err));
     }
     pub fn recover(&self, e: &Error, op: &Operation) -> bool {
-        if !failure::recoverable(e) || !op.retry("identity_recovery") {
+        if !failure::recoverable(e) || !op.retry_with_error("identity_recovery", Some(e)) {
             return false;
         }
         let recreate = e.code == "identity_rejected";

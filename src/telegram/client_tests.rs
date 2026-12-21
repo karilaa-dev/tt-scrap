@@ -296,3 +296,33 @@ fn pick_shard_pins_sequential_to_shard_zero_and_fans_out_bursts() {
             .all(|s| s.in_flight.load(Ordering::Acquire) == 0)
     );
 }
+
+#[tokio::test]
+async fn pick_shard_cas_spreads_simultaneous_tasks_across_distinct_idle_shards() {
+    let mut cfg = Config::fixture();
+    cfg.bot_token = "fixture".into();
+    cfg.uploads = POOL_SHARDS;
+    let client = Arc::new(Client::new(Arc::new(cfg)).unwrap());
+    let start = Arc::new(tokio::sync::Barrier::new(POOL_SHARDS));
+    let hold = Arc::new(tokio::sync::Barrier::new(POOL_SHARDS));
+    let mut tasks = Vec::new();
+    for _ in 0..POOL_SHARDS {
+        let c = client.clone();
+        let s = start.clone();
+        let h = hold.clone();
+        tasks.push(tokio::spawn(async move {
+            s.wait().await;
+            let guard = c.pick_shard();
+            let idx = guard.index;
+            h.wait().await;
+            drop(guard);
+            idx
+        }));
+    }
+    let mut picked = Vec::new();
+    for t in tasks {
+        picked.push(t.await.unwrap());
+    }
+    picked.sort_unstable();
+    assert_eq!(picked, (0..POOL_SHARDS).collect::<Vec<_>>());
+}

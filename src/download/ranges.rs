@@ -123,11 +123,11 @@ impl Ranges<'_> {
         let mut last = invalid_range();
         for i in 0..t.batch.dl.service.cfg.download_attempts {
             if i > 0 {
-                if !t.op.may_retry() {
+                if !t.op.check_may_retry(&last) {
                     break;
                 }
                 sleep(t.delay(i - 1)).await;
-                if !t.op.retry("media_range") {
+                if !t.op.retry_with_error("media_range", Some(&last)) {
                     break;
                 }
             }

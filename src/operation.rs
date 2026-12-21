@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     time::Instant,
 };
 
@@ -12,9 +12,128 @@ pub const NDJSON: &str = "application/x-ndjson";
 pub const ATTEMPT: &str = "x-tt-operation-attempt";
 pub const MAX_ATTEMPTS: u8 = 3;
 
+struct SharedSubscriber {
+    id: u64,
+    op: Operation,
+    evicted: Option<Error>,
+}
+
+struct SharedGroupState {
+    next_id: u64,
+    subs: Vec<SharedSubscriber>,
+}
+
+/// Coordinates retry budgets and stall policies across multiple subscribers
+/// sharing one live `Downloader::stream_shared` transfer.
+pub(crate) struct SharedGroup {
+    state: Mutex<SharedGroupState>,
+    changed: Arc<Notify>,
+    on_retry: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl SharedGroup {
+    pub(crate) fn new(
+        changed: Arc<Notify>,
+        on_retry: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SharedGroupState {
+                next_id: 1,
+                subs: Vec::new(),
+            }),
+            changed,
+            on_retry: Arc::new(on_retry),
+        })
+    }
+
+    pub(crate) fn join(&self, op: Operation) -> u64 {
+        let mut s = self.state.lock();
+        let id = s.next_id;
+        s.next_id += 1;
+        s.subs.push(SharedSubscriber {
+            id,
+            op,
+            evicted: None,
+        });
+        id
+    }
+
+    pub(crate) fn leave(&self, id: u64) {
+        let mut s = self.state.lock();
+        if let Some(pos) = s.subs.iter().position(|sub| sub.id == id) {
+            s.subs.swap_remove(pos);
+        }
+    }
+
+    pub(crate) fn evicted_error(&self, id: u64) -> Option<Error> {
+        self.state
+            .lock()
+            .subs
+            .iter()
+            .find(|sub| sub.id == id)
+            .and_then(|sub| sub.evicted.clone())
+    }
+
+    fn has_budgeted(&self) -> bool {
+        self.state
+            .lock()
+            .subs
+            .iter()
+            .any(|sub| sub.evicted.is_none() && sub.op.is_budgeted())
+    }
+
+    fn may_retry(&self, err: Option<&Error>) -> bool {
+        let mut any = false;
+        let mut evicted_any = false;
+        {
+            let mut s = self.state.lock();
+            for sub in &mut s.subs {
+                if sub.evicted.is_some() {
+                    continue;
+                }
+                if sub.op.may_retry() {
+                    any = true;
+                } else if let Some(e) = err {
+                    sub.evicted = Some(e.clone());
+                    evicted_any = true;
+                }
+            }
+        }
+        if evicted_any {
+            self.changed.notify_waiters();
+        }
+        any
+    }
+
+    fn retry(&self, stage: &'static str, err: Option<&Error>) -> bool {
+        let mut any = false;
+        let mut evicted_any = false;
+        {
+            let mut s = self.state.lock();
+            for sub in &mut s.subs {
+                if sub.evicted.is_some() {
+                    continue;
+                }
+                if sub.op.retry(stage) {
+                    any = true;
+                } else {
+                    sub.evicted = Some(err.cloned().unwrap_or_else(Error::timeout));
+                    evicted_any = true;
+                }
+            }
+        }
+        (self.on_retry)();
+        if evicted_any || any {
+            self.changed.notify_waiters();
+        }
+        any
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Operation {
     inner: Option<Arc<Mutex<State>>>,
+    shared: Option<Arc<SharedGroup>>,
     pub deadline: Option<Instant>,
     optional: bool,
 }
@@ -140,8 +259,22 @@ impl Operation {
                 finished: false,
                 observer: None,
             }))),
+            shared: None,
             optional: false,
         })
+    }
+
+    pub(crate) fn shared(group: Arc<SharedGroup>) -> Self {
+        Self {
+            inner: None,
+            shared: Some(group),
+            deadline: None,
+            optional: false,
+        }
+    }
+
+    pub fn is_budgeted(&self) -> bool {
+        self.inner.is_some() || self.shared.as_ref().is_some_and(|g| g.has_budgeted())
     }
 
     pub fn observe(&self) -> mpsc::UnboundedReceiver<Progress> {
@@ -164,7 +297,7 @@ impl Operation {
         !self.optional
     }
     pub fn stall_limit(&self, configured: Duration) -> Duration {
-        if self.inner.is_some() {
+        if self.is_budgeted() {
             configured.min(Duration::from_secs(3))
         } else {
             configured
@@ -174,11 +307,26 @@ impl Operation {
         self.deadline.is_some_and(|d| Instant::now() >= d)
     }
     pub fn may_retry(&self) -> bool {
+        if let Some(group) = &self.shared {
+            return !self.optional && group.may_retry(None);
+        }
         self.inner
             .as_ref()
             .is_none_or(|s| !self.optional && !self.expired() && s.lock().can_retry())
     }
+    pub(crate) fn check_may_retry(&self, err: &Error) -> bool {
+        if let Some(group) = &self.shared {
+            return !self.optional && group.may_retry(Some(err));
+        }
+        self.may_retry()
+    }
     pub fn retry(&self, stage: &'static str) -> bool {
+        self.retry_with_error(stage, None)
+    }
+    pub(crate) fn retry_with_error(&self, stage: &'static str, err: Option<&Error>) -> bool {
+        if let Some(group) = &self.shared {
+            return !self.optional && group.retry(stage, err);
+        }
         let Some(s) = &self.inner else {
             return true;
         };

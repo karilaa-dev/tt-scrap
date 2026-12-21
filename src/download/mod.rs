@@ -9,10 +9,10 @@ use crate::{
     media::{self, MediaFile},
     model::{Kind, Route, Source},
     net::{self, MediaResponse},
-    operation::Operation,
+    operation::{Operation, SharedGroup},
     platform::Service,
-    spool::{Buffer, Store, Writer},
-    tiktok::{failure, session::app_host},
+    spool::{Store, Writer},
+    tiktok::{client::classify_media_response, failure, session::is_app_host_name},
 };
 use parking_lot::Mutex;
 use reqwest::{
@@ -32,10 +32,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const FIRST_PART: u64 = 1 << 20;
-#[cfg(not(test))]
 const WEAK_ETAG_TTL: Duration = Duration::from_secs(600);
-#[cfg(not(test))]
 const WEAK_ETAG_CAP: usize = 128;
+
+type SharedKey = (Uuid, u64, bool);
 
 #[derive(Default)]
 struct SharedProgress {
@@ -46,10 +46,29 @@ struct SharedProgress {
 }
 
 struct SharedDownload {
-    key: (Uuid, u64),
-    progress: Mutex<SharedProgress>,
-    changed: Notify,
+    key: SharedKey,
+    progress: Arc<Mutex<SharedProgress>>,
+    changed: Arc<Notify>,
+    group: Arc<SharedGroup>,
     cancel: CancellationToken,
+}
+
+impl SharedDownload {
+    fn new(key: SharedKey) -> Arc<Self> {
+        let progress = Arc::new(Mutex::new(SharedProgress::default()));
+        let changed = Arc::new(Notify::new());
+        let progress_retry = progress.clone();
+        let group = SharedGroup::new(changed.clone(), move || {
+            progress_retry.lock().started = None;
+        });
+        Arc::new(Self {
+            key,
+            progress,
+            changed,
+            group,
+            cancel: CancellationToken::new(),
+        })
+    }
 }
 
 struct InFlightSlot {
@@ -63,6 +82,7 @@ struct InFlightSlot {
 pub struct SharedHold {
     dl: Arc<Downloader>,
     entry: Option<Arc<SharedDownload>>,
+    sub_id: Option<u64>,
 }
 
 impl Drop for SharedHold {
@@ -70,6 +90,9 @@ impl Drop for SharedHold {
         let Some(entry) = self.entry.take() else {
             return;
         };
+        if let Some(id) = self.sub_id.take() {
+            entry.group.leave(id);
+        }
         let mut map = self.dl.in_flight.lock();
         if let Some(slot) = map.get_mut(&entry.key)
             && Arc::ptr_eq(&slot.shared, &entry)
@@ -89,11 +112,13 @@ pub struct Downloader {
     gate: Gate,
     direct: net::Transport,
     weak_etag_hosts: Mutex<HashMap<String, Instant>>,
-    in_flight: Mutex<HashMap<(Uuid, u64), InFlightSlot>>,
+    in_flight: Mutex<HashMap<SharedKey, InFlightSlot>>,
 }
 enum Binding {
     TikTok(identity::Lease),
     TikTokMedia {
+        identity: String,
+        proxy_version: u64,
         transport: net::Transport,
         user_agent: String,
         referer: String,
@@ -118,7 +143,7 @@ pub struct Downloaded {
 
 fn needs_tiktok_lease(urls: &[String]) -> bool {
     urls.iter().any(|raw| {
-        Url::parse(raw).is_err_and(|_| true) || Url::parse(raw).is_ok_and(|u| app_host(&u))
+        Url::parse(raw).is_err_and(|_| true) || Url::parse(raw).is_ok_and(|u| is_app_host_name(&u))
     })
 }
 
@@ -170,21 +195,24 @@ impl Downloader {
         true
     }
 
-    fn record_weak_etag(&self, url: &Url) {
-        #[cfg(not(test))]
-        if let Some(host) = url.host_str() {
-            let now = Instant::now();
-            let mut map = self.weak_etag_hosts.lock();
+    fn record_weak_etag(&self, original: &str, final_url: &Url) {
+        let now = Instant::now();
+        let mut map = self.weak_etag_hosts.lock();
+        if map.len() >= WEAK_ETAG_CAP {
+            map.retain(|_, until| *until > now);
             if map.len() >= WEAK_ETAG_CAP {
-                map.retain(|_, until| *until > now);
-                if map.len() >= WEAK_ETAG_CAP {
-                    map.clear();
-                }
+                map.clear();
             }
-            map.insert(host.to_ascii_lowercase(), now + WEAK_ETAG_TTL);
         }
-        #[cfg(test)]
-        let _ = url;
+        let until = now + WEAK_ETAG_TTL;
+        if let Ok(parsed) = Url::parse(original)
+            && let Some(host) = parsed.host_str()
+        {
+            map.insert(host.to_ascii_lowercase(), until);
+        }
+        if let Some(host) = final_url.host_str() {
+            map.insert(host.to_ascii_lowercase(), until);
+        }
     }
     pub async fn batch(&self, route: Arc<Route>) -> Result<Batch<'_>> {
         let binding = match &*route {
@@ -218,11 +246,14 @@ impl Downloader {
                 user_agent,
                 referer,
             } if !sources.is_empty() && sources.iter().all(|s| !needs_tiktok_lease(&s.urls)) => {
-                let transport = match self.service.tt.media_route(identity)? {
+                let (route, proxy_version) = self.service.tt.media_route(identity)?;
+                let transport = match route {
                     identity::MediaRoute::Proxy(t) => t,
                     identity::MediaRoute::Direct => self.direct.clone(),
                 };
                 Binding::TikTokMedia {
+                    identity: identity.clone(),
+                    proxy_version,
                     transport,
                     user_agent: user_agent.clone(),
                     referer: referer.clone(),
@@ -266,11 +297,14 @@ impl Downloader {
         op: &Operation,
         started: &UnboundedSender<MediaFile>,
     ) -> Result<(Downloaded, SharedHold)> {
+        if op.expired() {
+            return Err(Error::timeout());
+        }
         let effective_max = limit(maximum, self.service.cfg.max_bytes);
-        let key = (source.asset.asset_id, effective_max);
+        let key: SharedKey = (source.asset.asset_id, effective_max, op.is_budgeted());
         enum Join {
-            Joined(Arc<SharedDownload>),
-            Leader(Arc<SharedDownload>),
+            Joined(Arc<SharedDownload>, Option<u64>),
+            Leader(Arc<SharedDownload>, u64),
             Fallback,
         }
         let join = {
@@ -279,17 +313,13 @@ impl Downloader {
                 let mut p = slot.shared.progress.lock();
                 if matches!(p.done, Some(Err(_))) {
                     drop(p);
-                    let entry = Arc::new(SharedDownload {
-                        key,
-                        progress: Mutex::new(SharedProgress::default()),
-                        changed: Notify::new(),
-                        cancel: CancellationToken::new(),
-                    });
+                    let entry = SharedDownload::new(key);
+                    let sub_id = entry.group.join(op.clone());
                     *slot = InFlightSlot {
                         shared: entry.clone(),
                         subscribers: 1,
                     };
-                    Join::Leader(entry)
+                    Join::Leader(entry, sub_id)
                 } else {
                     let can_share = match (&p.done, &p.started) {
                         (Some(Ok(done)), _) => done.file.data.try_share(),
@@ -299,18 +329,15 @@ impl Downloader {
                     if can_share {
                         p.shared = true;
                         slot.subscribers += 1;
-                        Join::Joined(slot.shared.clone())
+                        let sub_id = p.done.is_none().then(|| slot.shared.group.join(op.clone()));
+                        Join::Joined(slot.shared.clone(), sub_id)
                     } else {
                         Join::Fallback
                     }
                 }
             } else {
-                let entry = Arc::new(SharedDownload {
-                    key,
-                    progress: Mutex::new(SharedProgress::default()),
-                    changed: Notify::new(),
-                    cancel: CancellationToken::new(),
-                });
+                let entry = SharedDownload::new(key);
+                let sub_id = entry.group.join(op.clone());
                 map.insert(
                     key,
                     InFlightSlot {
@@ -318,13 +345,13 @@ impl Downloader {
                         subscribers: 1,
                     },
                 );
-                Join::Leader(entry)
+                Join::Leader(entry, sub_id)
             }
         };
 
-        let entry = match join {
-            Join::Joined(e) => e,
-            Join::Leader(e) => {
+        let (entry, sub_id) = match join {
+            Join::Joined(e, sub_id) => (e, sub_id),
+            Join::Leader(e, sub_id) => {
                 let dl = self.clone();
                 let entry_task = e.clone();
                 let source_task = source.clone();
@@ -347,6 +374,7 @@ impl Downloader {
                                     }
                                 }
                                 let mut p = self.entry.progress.lock();
+                                p.started = None;
                                 if p.done.is_none() {
                                     p.done = Some(Err(Error::network()));
                                 }
@@ -375,11 +403,11 @@ impl Downloader {
                         }
                     };
                     let dl_fetch = dl.clone();
+                    let shared_op = Operation::shared(entry_task.group.clone());
                     let fetch = async move {
                         let mut batch = dl_fetch
                             .batch_for_sources(source_task.route.clone(), &[&source_task])
                             .await?;
-                        let shared_op = Operation::default();
                         let out = loop {
                             let result = batch
                                 .transfer(&source_task, &shared_op, maximum, false, Some(&tx))
@@ -412,6 +440,10 @@ impl Downloader {
                     }
                     {
                         let mut p = entry_task.progress.lock();
+                        // Clear any earlier generation's buffer before
+                        // publishing completion so failed attempts never stay
+                        // resident through a successful upload.
+                        p.started = None;
                         if let Ok(ref d) = result
                             && p.shared
                         {
@@ -422,7 +454,7 @@ impl Downloader {
                     cleanup.finished = true;
                     entry_task.changed.notify_waiters();
                 });
-                e
+                (e, Some(sub_id))
             }
             Join::Fallback => {
                 let mut batch = self
@@ -441,6 +473,7 @@ impl Downloader {
                     SharedHold {
                         dl: self.clone(),
                         entry: None,
+                        sub_id: None,
                     },
                 ));
             }
@@ -449,11 +482,20 @@ impl Downloader {
         let hold = SharedHold {
             dl: self.clone(),
             entry: Some(entry.clone()),
+            sub_id,
         };
-        let deadline = Instant::now() + op.stall_limit(self.service.cfg.download_timeout);
+        let default_deadline = Instant::now() + self.service.cfg.download_timeout;
+        let deadline = op
+            .deadline
+            .map_or(default_deadline, |d| d.min(default_deadline));
         let mut seen_gen = 0u64;
         loop {
             let notified = entry.changed.notified();
+            if let Some(id) = hold.sub_id
+                && let Some(err) = entry.group.evicted_error(id)
+            {
+                return Err(failure::public(err));
+            }
             let (next_file, next_gen, done) = {
                 let p = entry.progress.lock();
                 let f = (p.generation > seen_gen)
@@ -462,9 +504,6 @@ impl Downloader {
                 (f, p.generation, p.done.clone())
             };
             if let Some(file) = next_file {
-                if seen_gen > 0 && !op.retry("media") {
-                    return Err(Error::timeout());
-                }
                 seen_gen = next_gen;
                 let _ = started.send(file);
             }
@@ -477,10 +516,10 @@ impl Downloader {
         }
     }
 
-    /// Lightweight lease-free cover fetch for background thumbnail prefetch.
-    /// Never locks a TikTok identity or Instagram account slot, and skips any
-    /// TikTok app-API host URLs so signing/cookies stay exclusively on leased
-    /// transfers.
+    /// Lightweight lease-free cover fetch for background thumbnail prefetch
+    /// and standalone thumbnail preparation. Enforces route readiness and
+    /// cooldown checks, HTTPS redirect policies, TikTok app-host exclusion,
+    /// and spool memory accounting.
     pub async fn fetch_cover(
         &self,
         source: &Source,
@@ -494,7 +533,7 @@ impl Downloader {
         };
         let mut headers = HeaderMap::with_capacity(3);
         headers.insert("accept-encoding", HeaderValue::from_static("identity"));
-        let (transport, is_tiktok, https_only) = match &*source.route {
+        let (transport, is_tiktok, require_https_all) = match &*source.route {
             Route::TikTok {
                 identity,
                 user_agent,
@@ -506,7 +545,8 @@ impl Downloader {
                 if let Ok(v) = referer.parse() {
                     headers.insert("referer", v);
                 }
-                let t = match self.service.tt.media_transport(identity)? {
+                let (route, _) = self.service.tt.media_route(identity).ok()?;
+                let t = match route {
                     identity::MediaRoute::Proxy(t) => t,
                     identity::MediaRoute::Direct => self.direct.clone(),
                 };
@@ -526,10 +566,12 @@ impl Downloader {
             let Ok(mut url) = Url::parse(raw) else {
                 continue;
             };
+            let initial_https = url.scheme() == "https";
             let fetched = timeout(wait, async {
-                for _ in 0..5 {
+                for hop in 0..5 {
+                    let https_only = require_https_all || (hop > 0 && (is_tiktok || initial_https));
                     if !net::check_media_url(&url, https_only).await
-                        || (is_tiktok && app_host(&url))
+                        || (is_tiktok && is_app_host_name(&url))
                     {
                         return None;
                     }
@@ -549,14 +591,47 @@ impl Downloader {
                     if status != 200 {
                         return None;
                     }
-                    let bytes = net::read_limited(res, cap).await.ok()?;
-                    if bytes.is_empty() {
+                    let mut media_res = MediaResponse::from(res);
+                    if media_res.length.is_some_and(|n| n > cap as u64) {
                         return None;
                     }
-                    let mime = media::detect(&bytes[..bytes.len().min(512)], Kind::Cover)?;
+                    let peek_len = media_res.length.unwrap_or(512).min(512) as usize;
+                    let prefix = media_res.peek(peek_len, wait).await.ok()?;
+                    if prefix.is_empty() {
+                        return None;
+                    }
+                    let mime = media::detect(prefix, Kind::Cover)?;
+                    let writer = self.store.open(media_res.length).await.ok()?;
+                    let mut offset = 0u64;
+                    let mut prefix_chunk =
+                        (!media_res.prefix.is_empty()).then_some(media_res.prefix);
+                    loop {
+                        let bytes = if let Some(b) = prefix_chunk.take() {
+                            b
+                        } else {
+                            let Some(b) = media_res.response.chunk().await.ok()? else {
+                                break;
+                            };
+                            b
+                        };
+                        let next = offset.checked_add(bytes.len() as u64)?;
+                        if next > cap as u64 || media_res.length.is_some_and(|n| next > n) {
+                            return None;
+                        }
+                        writer.write(offset, bytes).await.ok()?;
+                        offset = next;
+                    }
+                    if media_res.length.is_some_and(|n| offset != n) {
+                        return None;
+                    }
+                    let size = writer.seal().ok()?;
+                    if size == 0 {
+                        return None;
+                    }
+                    writer.verify().ok()?;
                     return Some(MediaFile {
-                        size: bytes.len() as u64,
-                        data: Buffer::from_bytes(bytes),
+                        size,
+                        data: writer.buffer.clone(),
                         filename: media::filename(&source.asset.filename, mime),
                         mime,
                     });
@@ -578,17 +653,31 @@ impl Batch<'_> {
     /// Release the lease on success or final failure. None asks the caller to
     /// repeat the entire batch once on the same recovered TikTok identity.
     pub(crate) fn complete<T>(&mut self, result: Result<T>, op: &Operation) -> Option<Result<T>> {
-        if let Binding::TikTok(lease) = &mut self.binding {
-            let recovery = self.recovery.lock().take();
-            let error = recovery.as_ref().or_else(|| result.as_ref().err());
-            if !self.retried
-                && let Some(e) = error
-                && lease.recover(e, op)
-            {
-                self.retried = true;
-                return None;
+        match &mut self.binding {
+            Binding::TikTok(lease) => {
+                let recovery = self.recovery.lock().take();
+                let error = recovery.as_ref().or_else(|| result.as_ref().err());
+                if !self.retried
+                    && let Some(e) = error
+                    && lease.recover(e, op)
+                {
+                    self.retried = true;
+                    return None;
+                }
+                lease.finish(error);
             }
-            lease.finish(error);
+            Binding::TikTokMedia {
+                identity,
+                proxy_version,
+                ..
+            } => {
+                self.dl.service.tt.report_media_outcome(
+                    identity,
+                    *proxy_version,
+                    result.as_ref().err(),
+                );
+            }
+            _ => {}
         }
         Some(result.map_err(failure::public))
     }
@@ -647,7 +736,7 @@ impl Transfer<'_> {
         let attempts = urls.len().max(self.batch.dl.service.cfg.download_attempts);
         let mut last = Error::network();
         for i in 0..attempts {
-            if i > 0 && !self.op.retry("media") {
+            if i > 0 && !self.op.retry_with_error("media", Some(&last)) {
                 break;
             }
             let began = Instant::now();
@@ -664,7 +753,7 @@ impl Transfer<'_> {
             );
             if failure::recoverable(&last)
                 || matches!(last.code, "asset_too_large" | "service_not_configured")
-                || !self.op.may_retry()
+                || !self.op.check_may_retry(&last)
             {
                 break;
             }
@@ -714,6 +803,7 @@ impl Transfer<'_> {
                 transport,
                 user_agent,
                 referer,
+                ..
             } => {
                 if let Ok(v) = user_agent.parse() {
                     h.insert("user-agent", v);
@@ -721,8 +811,9 @@ impl Transfer<'_> {
                 if let Ok(v) = referer.parse() {
                     h.insert("referer", v);
                 }
-                for _ in 0..10 {
-                    if !net::check_media_url(&url, false).await || app_host(&url) {
+                for hop in 0..10 {
+                    let https_only = hop > 0;
+                    if !net::check_media_url(&url, https_only).await || is_app_host_name(&url) {
                         return Err(invalid("Media URL is invalid"));
                     }
                     let res = timeout(
@@ -731,7 +822,7 @@ impl Transfer<'_> {
                     )
                     .await??;
                     if !matches!(res.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-                        return Ok(res.into());
+                        return classify_media_response(res.into(), idle).await;
                     }
                     let loc = net::header(res.headers(), "location");
                     if loc.is_empty() {
@@ -744,8 +835,10 @@ impl Transfer<'_> {
             Binding::Instagram(lease) => lease.open(url, &h, wait).await,
             Binding::Direct => {
                 h.insert("user-agent", HeaderValue::from_static(net::BROWSER));
-                for _ in 0..10 {
-                    if !net::check_media_url(&url, false).await {
+                let initial_https = url.scheme() == "https";
+                for hop in 0..10 {
+                    let https_only = hop > 0 && initial_https;
+                    if !net::check_media_url(&url, https_only).await {
                         return Err(invalid("Media URL is invalid"));
                     }
                     let res = timeout(
@@ -793,7 +886,9 @@ impl Transfer<'_> {
                     bounds = Some((end, total, tag.to_owned()));
                 } else {
                     // A weak or missing validator makes parallel assembly unsafe.
-                    self.batch.dl.record_weak_etag(response.response.url());
+                    self.batch
+                        .dl
+                        .record_weak_etag(source, response.response.url());
                     drop(response);
                     response = self.open(source, None, None).await?;
                     if response.response.status() != 200 {

@@ -121,6 +121,35 @@ pub struct App {
     origins: [Url; 3],
 }
 
+pub(crate) async fn classify_media_response(
+    mut res: MediaResponse,
+    idle: Duration,
+) -> Result<MediaResponse> {
+    let status = res.response.status().as_u16();
+    let mime = net::header(res.response.headers(), "content-type")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let bad = status >= 400
+        || !net::header(res.response.headers(), "tt_block").is_empty()
+        || mime == "application/json"
+        || mime.ends_with("+json");
+    if bad
+        || status == 200
+            && res
+                .peek(512, idle)
+                .await?
+                .trim_ascii_start()
+                .starts_with(b"{")
+    {
+        json_response(res, 256 << 10, idle).await?;
+        return Err(invalid());
+    }
+    Ok(res)
+}
+
 impl App {
     pub fn new(session: Session, http: net::Transport, direct: Option<net::Transport>) -> Self {
         Self {
@@ -433,31 +462,8 @@ impl App {
             header::ACCEPT_ENCODING,
             header::HeaderValue::from_static("identity"),
         );
-        let mut res =
-            MediaResponse::from(self.request(url, None, headers, token, Some(wait)).await?);
-        let status = res.response.status().as_u16();
-        let mime = net::header(res.response.headers(), "content-type")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let bad = status >= 400
-            || !net::header(res.response.headers(), "tt_block").is_empty()
-            || mime == "application/json"
-            || mime.ends_with("+json");
-        if bad
-            || status == 200
-                && res
-                    .peek(512, idle)
-                    .await?
-                    .trim_ascii_start()
-                    .starts_with(b"{")
-        {
-            json_response(res, 256 << 10, idle).await?;
-            return Err(invalid());
-        }
-        Ok(res)
+        let res = MediaResponse::from(self.request(url, None, headers, token, Some(wait)).await?);
+        classify_media_response(res, idle).await
     }
 
     pub async fn media(

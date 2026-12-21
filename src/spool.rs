@@ -25,6 +25,7 @@ const MP4_MOOV_LIMIT: u64 = 8 << 20;
 const MP4_MAX_BOXES: usize = 10000;
 const MAX_MEMORY_SEGMENTS: usize = 4096;
 const SEGMENT_META_BYTES: u64 = 128;
+const MAX_SEGMENT_META: u64 = (MAX_MEMORY_SEGMENTS.saturating_sub(16) as u64) * SEGMENT_META_BYTES;
 const COALESCE_LIMIT: usize = 8192;
 const COALESCE_TARGET: usize = 32768;
 
@@ -665,9 +666,17 @@ fn write_file(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
 impl Writer {
     /// Enable incremental MP4 container scanning and streaming reclamation of
     /// uploaded `mdat` payload segments for sole-consumer Telegram uploads.
+    /// Only activates when the full worst-case segment metadata headroom fits
+    /// in the memory budget so later metadata growth cannot fail a transfer
+    /// after reclamation has made disk spill impossible.
     pub(crate) fn enable_mp4_streaming(&self) {
         let mut s = self.buffer.0.state.lock();
-        if !s.shared && s.expected.is_some() && matches!(s.backing, Backing::Writable(_)) {
+        if !s.shared
+            && let Some(expected) = s.expected
+            && let Backing::Writable(m) = &mut s.backing
+            && m.reservation
+                .grow(expected.saturating_add(MAX_SEGMENT_META))
+        {
             s.mp4 = Some(Mp4StreamTracker::default());
         }
     }
@@ -691,6 +700,7 @@ impl Writer {
                     backing,
                     mp4,
                     read_hint,
+                    reclaimed,
                     any_reclaimed,
                     ..
                 } = &mut *s;
@@ -698,12 +708,24 @@ impl Writer {
                     Backing::Writable(m) => {
                         let has_reclaimed = *any_reclaimed;
                         if has_reclaimed && m.ready.len() >= MAX_MEMORY_SEGMENTS {
-                            let empty_prefix =
-                                m.ready.iter().take_while(|seg| seg.data.is_empty()).count();
-                            if empty_prefix > 1 {
-                                let drop_n = empty_prefix - 1;
-                                m.ready.drain(..drop_n);
-                                *read_hint = read_hint.saturating_sub(drop_n);
+                            let mut write_idx = 0usize;
+                            for read_idx in 0..m.ready.len() {
+                                if write_idx > 0
+                                    && m.ready[write_idx - 1].data.is_empty()
+                                    && m.ready[read_idx].data.is_empty()
+                                {
+                                    m.ready[write_idx - 1].end = m.ready[read_idx].end;
+                                } else {
+                                    if write_idx != read_idx {
+                                        m.ready.swap(write_idx, read_idx);
+                                    }
+                                    write_idx += 1;
+                                }
+                            }
+                            if write_idx < m.ready.len() {
+                                m.ready.truncate(write_idx);
+                                *read_hint = 0;
+                                *reclaimed = 0;
                             }
                         }
                         let coalesce = offset == ready_before
@@ -1530,6 +1552,48 @@ mod tests {
         }
         assert!(!w2.buffer.try_share());
         drop(w2);
+        assert_eq!(store.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn tight_budget_mp4_streaming_spills_instead_of_failing_after_reclamation() {
+        let data = crate::media::mp4::fixture(64 << 10);
+        let total = data.len() as u64;
+        // Budget fits the payload itself, but NOT worst-case segment metadata.
+        let mut cfg = Config::fixture();
+        cfg.memory_file = total + 128;
+        cfg.memory_total = total + 128;
+        let store = Store::new(&cfg);
+        let w = store.open(Some(total)).await.unwrap();
+        // enable_mp4_streaming must decline destructive reclamation when
+        // metadata headroom does not fit in the tight budget.
+        w.enable_mp4_streaming();
+        // Feed >16 distinct chunks (>COALESCE_LIMIT each so they do not coalesce)
+        // while reading concurrently via take_chunk.
+        let step = COALESCE_LIMIT + 1;
+        let mut off = 0usize;
+        let mut read_off = 0u64;
+        let mut collected = Vec::new();
+        while off < data.len() {
+            let end = (off + step).min(data.len());
+            w.write(off as u64, Bytes::copy_from_slice(&data[off..end]))
+                .await
+                .unwrap();
+            off = end;
+            while read_off < off as u64 {
+                let chunk = w.buffer.take_chunk(read_off, step).await.unwrap();
+                collected.extend_from_slice(&chunk);
+                read_off += chunk.len() as u64;
+            }
+        }
+        assert_eq!(w.seal().unwrap(), total);
+        assert_eq!(
+            crate::media::mp4::dimensions(&w.buffer).await.unwrap(),
+            (1280, 720)
+        );
+        w.verify().unwrap();
+        assert_eq!(collected, data);
+        drop(w);
         assert_eq!(store.used(), 0);
     }
 }

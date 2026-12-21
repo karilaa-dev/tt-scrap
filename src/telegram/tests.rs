@@ -248,3 +248,200 @@ async fn documents_preflight_every_item_convert_webp_and_report_partial_delivery
     test_support::close(&s).await;
     t.close().await;
 }
+
+#[tokio::test]
+async fn single_permit_upload_does_not_deadlock_after_failed_streamed_attempt_and_unknown_length_retry()
+ {
+    let Some(mut t) = TestDb::new().await else {
+        return;
+    };
+    let good_bytes = Bytes::from(mp4::fixture(64 << 10));
+    let mut bad_bytes = mp4::fixture(64 << 10);
+    bad_bytes.truncate(bad_bytes.len() - 1);
+    let bad_bytes = Bytes::from(bad_bytes);
+    let media_calls = Arc::new(AtomicUsize::new(0));
+    let tg_calls = Arc::new(AtomicUsize::new(0));
+    let first_prefix_seen = Arc::new(Notify::new());
+    let (mc, tc, seen) = (
+        media_calls.clone(),
+        tg_calls.clone(),
+        first_prefix_seen.clone(),
+    );
+    let server = Server::new(Router::new().fallback(move |req: Request| {
+        let good = good_bytes.clone();
+        let bad = bad_bytes.clone();
+        let (mc, tc, seen) = (mc.clone(), tc.clone(), seen.clone());
+        async move {
+            if req.uri().path() == "/video" {
+                let n = mc.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Known-length attempt that streams prefix, waits until Telegram
+                    // begins reading (acquiring the sole upload permit), then fails truncation.
+                    let declared = (bad.len() + 1).to_string();
+                    let stream = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(bad.slice(..16384));
+                        seen.notified().await;
+                        yield Ok::<_, std::io::Error>(bad.slice(16384..));
+                    };
+                    return (
+                        [
+                            ("content-type", "video/mp4"),
+                            ("content-length", declared.as_str()),
+                        ],
+                        Body::from_stream(stream),
+                    )
+                        .into_response();
+                }
+                // Retry succeeds with unknown length (no early announcement).
+                let stream = async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(good);
+                };
+                return ([("content-type", "video/mp4")], Body::from_stream(stream))
+                    .into_response();
+            }
+            assert_eq!(req.uri().path(), "/botfixture/sendVideo");
+            let attempt = tc.fetch_add(1, Ordering::SeqCst);
+            let mut body = req.into_body().into_data_stream();
+            let mut total = 0usize;
+            while let Some(chunk) = body.next().await {
+                match chunk {
+                    Ok(b) => {
+                        total += b.len();
+                        if attempt == 0 && total > 4096 {
+                            seen.notify_one();
+                        }
+                    }
+                    Err(_) => {
+                        return (StatusCode::BAD_REQUEST, r#"{"ok":false,"error_code":400}"#)
+                            .into_response();
+                    }
+                }
+            }
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                r#"{"ok":true,"result":{"message_id":77}}"#,
+            )
+                .into_response()
+        }
+    }))
+    .await;
+    t.cfg.telegram_url = server.url.clone();
+    t.cfg.bot_token = "fixture".into();
+    t.cfg.uploads = 1;
+    t.cfg.download_attempts = 2;
+    t.cfg.retry_delay = Duration::ZERO;
+    let s = test_support::service(t.cfg.clone(), &server.url).await;
+    let dl = Downloader::new(s.clone()).unwrap();
+    let tg = Telegram::new(dl.clone()).unwrap();
+    let plan = plan(
+        &dl,
+        json!([{"url": format!("{}/video", server.url), "type": "video"}]),
+        json!({"chat_id": 42}),
+        false,
+    );
+    let op = budget();
+    let mut event = Event::default();
+    let res = timeout(Duration::from_secs(5), tg.send(plan, &op, &mut event))
+        .await
+        .expect("single-permit fallback upload must not deadlock")
+        .unwrap();
+    assert_eq!(res.status, 200);
+    assert_eq!(media_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(tg_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(dl.store.used(), 0);
+    test_support::close(&s).await;
+    t.close().await;
+}
+
+#[tokio::test]
+async fn standalone_thumbnails_coalesce_concurrent_misses_and_account_spool_memory() {
+    let Some(mut t) = TestDb::new().await else {
+        return;
+    };
+    let cover_bytes =
+        Bytes::from_static(include_bytes!("../../tests/fixtures/media/animated.webp"));
+    let cover_calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Notify::new());
+    let (cc, g) = (cover_calls.clone(), gate.clone());
+    let server = Server::new(Router::new().fallback(move |req: Request| {
+        let cover = cover_bytes.clone();
+        let (cc, g) = (cc.clone(), g.clone());
+        async move {
+            match req.uri().path() {
+                "/cover" => {
+                    cc.fetch_add(1, Ordering::SeqCst);
+                    g.notified().await;
+                    ([("content-type", "image/webp")], cover).into_response()
+                }
+                "/video" => (
+                    [("content-type", "video/mp4")],
+                    Bytes::from(mp4::fixture(32 << 10)),
+                )
+                    .into_response(),
+                "/botfixture/sendVideo" => {
+                    let _ = parts(req).await;
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        r#"{"ok":true,"result":{"message_id":88}}"#,
+                    )
+                        .into_response()
+                }
+                other => panic!("unexpected path {other}"),
+            }
+        }
+    }))
+    .await;
+    t.cfg.telegram_url = server.url.clone();
+    t.cfg.bot_token = "fixture".into();
+    t.cfg.thumbnail_wait = Duration::from_secs(3);
+    let s = test_support::service(t.cfg.clone(), &server.url).await;
+    let dl = Downloader::new(s.clone()).unwrap();
+    let tg = Arc::new(Telegram::new(dl.clone()).unwrap());
+    let b = s.assets.batch(Route::Legacy);
+    let post = normalize::legacy(
+        &b,
+        "source",
+        &json!({
+            "cover": format!("{}/cover", server.url),
+            "media": [{"url": format!("{}/video", server.url), "type": "video"}]
+        }),
+    )
+    .unwrap();
+    let p1 = Plan::from_post(
+        &s,
+        &post,
+        json!({"chat_id": 1}).as_object().unwrap().clone(),
+        false,
+    )
+    .unwrap();
+    let p2 = Plan::from_post(
+        &s,
+        &post,
+        json!({"chat_id": 2}).as_object().unwrap().clone(),
+        false,
+    )
+    .unwrap();
+
+    let (tg1, tg2) = (tg.clone(), tg.clone());
+    let t1 = tokio::spawn(async move {
+        let op = Operation::default();
+        let mut ev = Event::default();
+        tg1.send(p1, &op, &mut ev).await
+    });
+    let t2 = tokio::spawn(async move {
+        let op = Operation::default();
+        let mut ev = Event::default();
+        tg2.send(p2, &op, &mut ev).await
+    });
+    // Wait until cover fetch starts, then release it.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    gate.notify_waiters();
+    t1.await.unwrap().unwrap();
+    t2.await.unwrap().unwrap();
+    assert_eq!(cover_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(dl.store.used(), 0);
+    test_support::close(&s).await;
+    t.close().await;
+}

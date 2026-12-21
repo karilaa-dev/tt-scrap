@@ -199,32 +199,80 @@ impl Telegram {
             file.filename = target_name();
             return Some(file);
         }
-        let in_flight = self.in_flight_thumbs.lock().get(&cover.asset_id).cloned();
-        if let Some(mut rx) = in_flight
-            && let Ok(Ok(done)) = timeout(cfg.thumbnail_wait, rx.wait_for(|v| v.is_some())).await
-            && let Some(mut file) = done.as_ref().and_then(|v| v.clone())
-        {
-            file.filename = target_name();
-            return Some(file);
+        enum ThumbRole {
+            Wait(watch::Receiver<Option<Option<MediaFile>>>),
+            Fetch(watch::Sender<Option<Option<MediaFile>>>),
         }
-        let src = self.dl.service.assets.get_id(cover.asset_id).ok()?;
-        let prepared = timeout(cfg.thumbnail_wait, async {
-            let mut file = self
-                .dl
-                .fetch_cover(&src, COVER_PREFETCH_LIMIT, cfg.thumbnail_wait)
-                .await?;
-            file.filename = target_name();
-            self.images.prepare(file, Mode::Thumbnail).await.ok()
-        })
-        .await
-        .ok()
-        .flatten()?;
-        if let Ok(ttl) = (cover.expires_at - chrono::Utc::now()).to_std() {
-            let until = tokio::time::Instant::now() + ttl.min(cfg.cache_ttl);
-            self.thumbnails
-                .insert_key(cover.asset_id, Arc::new(prepared.clone()), until);
+        let role = {
+            let mut in_flight = self.in_flight_thumbs.lock();
+            if let Some(rx) = in_flight.get(&cover.asset_id) {
+                ThumbRole::Wait(rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                in_flight.insert(cover.asset_id, rx);
+                ThumbRole::Fetch(tx)
+            }
+        };
+        match role {
+            ThumbRole::Wait(mut rx) => {
+                let done = timeout(cfg.thumbnail_wait, rx.wait_for(|v| v.is_some()))
+                    .await
+                    .ok()?
+                    .ok()?;
+                let mut file = done.as_ref().and_then(|v| v.clone())?;
+                file.filename = target_name();
+                Some(file)
+            }
+            ThumbRole::Fetch(tx) => {
+                struct StandaloneGuard<'a> {
+                    tg: &'a Telegram,
+                    id: Uuid,
+                    tx: watch::Sender<Option<Option<MediaFile>>>,
+                    result: Option<MediaFile>,
+                }
+                impl Drop for StandaloneGuard<'_> {
+                    fn drop(&mut self) {
+                        self.tg.in_flight_thumbs.lock().remove(&self.id);
+                        let _ = self.tx.send(Some(self.result.take()));
+                    }
+                }
+                let mut guard = StandaloneGuard {
+                    tg: self,
+                    id: cover.asset_id,
+                    tx,
+                    result: None,
+                };
+                let src = self.dl.service.assets.get_id(cover.asset_id).ok()?;
+                let deadline = tokio::time::Instant::now() + cfg.thumbnail_wait;
+                let _permit =
+                    tokio::time::timeout_at(deadline, self.prefetch_slots.clone().acquire_owned())
+                        .await
+                        .ok()?
+                        .ok()?;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                let prepared = timeout(remaining, async {
+                    let mut file = self
+                        .dl
+                        .fetch_cover(&src, COVER_PREFETCH_LIMIT, remaining)
+                        .await?;
+                    file.filename = target_name();
+                    self.images.prepare(file, Mode::Thumbnail).await.ok()
+                })
+                .await
+                .ok()
+                .flatten()?;
+                if let Ok(ttl) = (cover.expires_at - chrono::Utc::now()).to_std() {
+                    let until = tokio::time::Instant::now() + ttl.min(cfg.cache_ttl);
+                    self.thumbnails
+                        .insert_key(cover.asset_id, Arc::new(prepared.clone()), until);
+                }
+                guard.result = Some(prepared.clone());
+                Some(prepared)
+            }
         }
-        Some(prepared)
     }
 
     pub(super) async fn prepare_streamed(

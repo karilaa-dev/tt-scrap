@@ -210,10 +210,12 @@ impl Telegram {
                     if start.file.data.failed() {
                         continue;
                     }
+                    // Release the previous attempt's upload future and permit
+                    // before creating the replacement upload.
+                    drop(upload.take());
+                    drop(current.take());
                     let (release, hold) = oneshot::channel();
                     current = Some((start.file.data.clone(), release));
-                    // Replacing a failed attempt drops its unsent tail and
-                    // request future. Only the winning buffer can commit.
                     upload = Some(Box::pin(self.single(
                         op, start, plan.fields.clone(), plan.document, Some(hold),
                     )));
@@ -246,12 +248,25 @@ impl Telegram {
         // this upload finishes, then drops it immediately.
         event.stage = "upload";
         event.attempts += 1;
-        let call = match (current, upload) {
+        let matched = match (current, upload) {
             (Some((buffer, release)), Some(task)) if buffer.same(&prepared.file.data) => {
+                Some((release, task))
+            }
+            (stale_current, stale_upload) => {
+                // Drop any superseded streaming upload and its permit before
+                // starting a fallback upload so TELEGRAM_UPLOAD_CONCURRENCY=1
+                // cannot deadlock waiting on itself.
+                drop(stale_current);
+                drop(stale_upload);
+                None
+            }
+        };
+        let call = match matched {
+            Some((release, task)) => {
                 let _ = release.send(());
                 task.await?
             }
-            _ => {
+            None => {
                 self.single(op, prepared, plan.fields.clone(), plan.document, None)
                     .await?
             }

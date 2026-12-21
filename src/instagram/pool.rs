@@ -133,10 +133,21 @@ impl Pool {
         let r = self.registry.lock();
         r.by_id.get(id).map(|&i| r.slots[i].account.clone())
     }
-    /// Return an active account's CDN media transport without acquiring a slot lease.
+    /// Return an active, non-cooled-down account's CDN media transport without
+    /// acquiring a slot lease.
     pub fn media_transport(&self, id: &str) -> Option<net::Transport> {
-        self.find(id)
-            .and_then(|a| (!a.live.lock().row.dead).then(|| a.media.clone()))
+        let account = {
+            let r = self.registry.lock();
+            if r.closed {
+                return None;
+            }
+            r.by_id.get(id).map(|&i| r.slots[i].account.clone())
+        }?;
+        let live = account.live.lock();
+        if live.row.dead || live.row.cooldown.is_some_and(|t| t > Utc::now()) {
+            return None;
+        }
+        Some(account.media.clone())
     }
     pub fn ready(&self) -> bool {
         let r = self.registry.lock();
