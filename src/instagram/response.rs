@@ -134,58 +134,81 @@ pub fn check_login(v: &Value, status: u16, h: &HeaderMap) -> Result<()> {
     })
 }
 
+// Account effects and retry policy form one decision. A verification
+// challenge stops the request. Expiry can try a saved login once first.
+enum Decision {
+    Retry,
+    Stop,
+    Expired,
+    DisableAndRetry(&'static str),
+    DisableAndStop(&'static str),
+}
+
 pub struct Failure {
     pub error: Error,
-    pub disable: Option<&'static str>,
-    pub retry: bool,
+    decision: Decision,
 }
 
 impl Failure {
     pub fn retry(error: Error) -> Self {
         Self {
             error,
-            retry: true,
-            disable: None,
+            decision: Decision::Retry,
         }
     }
+
     pub fn recovery(mut error: Error) -> Self {
-        match error.code {
-            "challenge_required" | "feedback_required" | "account_restricted" => Self {
-                disable: Some(error.code),
-                error,
-                retry: false,
-            },
-            "session_expired"
-            | "account_mismatch"
-            | "login_rejected"
-            | "unsupported_two_factor" => Self {
-                disable: Some(error.code),
-                error,
-                retry: true,
-            },
+        let decision = match error.code {
+            "challenge_required" | "feedback_required" | "account_restricted" => {
+                Decision::DisableAndStop(error.code)
+            }
+            "session_expired" => Decision::Expired,
+            "account_mismatch" | "login_rejected" | "unsupported_two_factor" => {
+                Decision::DisableAndRetry(error.code)
+            }
             _ => {
                 error.cooldown.get_or_insert(Duration::from_secs(60));
-                Self::retry(error)
+                Decision::Retry
             }
+        };
+        Self { error, decision }
+    }
+
+    pub fn expired(&self) -> bool {
+        matches!(self.decision, Decision::Expired)
+    }
+
+    pub fn disable_reason(&self) -> Option<&'static str> {
+        match self.decision {
+            Decision::Expired => Some("session_expired"),
+            Decision::DisableAndRetry(reason) | Decision::DisableAndStop(reason) => Some(reason),
+            Decision::Retry | Decision::Stop => None,
         }
     }
+
+    pub fn can_retry(&self) -> bool {
+        matches!(
+            self.decision,
+            Decision::Retry | Decision::Expired | Decision::DisableAndRetry(_)
+        )
+    }
+
     fn deleted() -> Self {
         Self {
             error: Error::new("content_deleted", "Instagram post is unavailable", 404),
-            disable: None,
-            retry: false,
+            decision: Decision::Stop,
         }
     }
 }
+
 fn api_error(v: &Value, status: u16, retry: &str) -> Option<Failure> {
-    let auth = |reason, msg, again| Failure {
+    let auth = |msg, decision| Failure {
         error: Error::new("upstream_authentication_error", msg, 502),
-        disable: Some(reason),
-        retry: again,
+        decision,
     };
     match classify(v) {
         Some(Problem::Verify(reason, msg)) => {
-            let mut failure = auth(reason, msg, false);
+            let mut failure = auth(msg, Decision::DisableAndStop(reason));
             if status == 429 || !retry.is_empty() {
                 failure.error.cooldown = Some(retry_delay(retry));
             }
@@ -200,9 +223,8 @@ fn api_error(v: &Value, status: u16, retry: &str) -> Option<Failure> {
             .limited(retry_delay(retry)),
         )),
         Some(Problem::Expired) => Some(auth(
-            "session_expired",
             "Instagram session requires renewal",
-            true,
+            Decision::Expired,
         )),
         Some(Problem::Deleted) => Some(Failure::deleted()),
         Some(Problem::Failed) => Some(Failure::retry(Error::upstream(
@@ -239,29 +261,36 @@ pub fn metadata(
             "Instagram metadata response is incomplete or too large",
         ));
     };
-    let mut merged = None;
-    // The common single record is returned without copying its tree. The API
-    // may stream successive JSON documents sharing the same array fields.
+    // A health decision is provisional until every record is complete. Keep
+    // the first failure but still validate trailing documents before acting.
+    enum Records {
+        Empty,
+        Data(Map<String, Value>),
+        Rejected(Failure),
+    }
+    let mut records = Records::Empty;
     for record in serde_json::Deserializer::from_slice(body).into_iter::<Value>() {
-        let Ok(Value::Object(m)) = record else {
+        let Ok(value @ Value::Object(_)) = record else {
             return Err(invalid("Instagram returned malformed metadata"));
         };
-        let record = Value::Object(m);
-        if let Some(e) = api_error(&record, status, retry) {
-            return Err(e);
+        if matches!(records, Records::Rejected(_)) {
+            continue;
         }
-        let Value::Object(m) = record else {
-            unreachable!()
-        };
-        if let Some(old) = &mut merged {
-            merge(old, m);
-        } else {
-            merged = Some(m);
+        if let Some(error) = api_error(&value, status, retry) {
+            records = Records::Rejected(error);
+        } else if let Value::Object(m) = value {
+            if let Records::Data(old) = &mut records {
+                merge(old, m);
+            } else {
+                records = Records::Data(m);
+            }
         }
     }
-    merged
-        .map(Value::Object)
-        .ok_or_else(|| invalid("Instagram returned empty metadata"))
+    match records {
+        Records::Empty => Err(invalid("Instagram returned empty metadata")),
+        Records::Rejected(error) => Err(error),
+        Records::Data(m) => Ok(Value::Object(m)),
+    }
 }
 
 fn merge(old: &mut Map<String, Value>, m: Map<String, Value>) {
@@ -309,6 +338,14 @@ mod tests {
                 Some("feedback_required"),
                 false,
             ),
+            (200, r#"{"challenge_required":true}invalid"#, None, true),
+            (200, r#"{"message":"login_required"}[]"#, None, true),
+            (
+                200,
+                r#"{"status":"ok"}{"message":"login_required"}"#,
+                Some("session_expired"),
+                true,
+            ),
             (400, r#"{"message":"media_not_found"}"#, None, false),
             (
                 403,
@@ -320,7 +357,10 @@ mod tests {
             let failure = metadata(status, "172800", Some(data.as_bytes()))
                 .err()
                 .unwrap();
-            assert_eq!((failure.disable, failure.retry), (disabled, retry));
+            assert_eq!(
+                (failure.disable_reason(), failure.can_retry()),
+                (disabled, retry)
+            );
             if status == 429 {
                 assert_eq!(failure.error.cooldown, Some(Duration::from_secs(172800)));
             }

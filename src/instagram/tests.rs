@@ -40,20 +40,20 @@ async fn independent_slots_priority_and_cancel_safe_update() {
     let lease = p.acquire(None, &HashSet::new()).await.unwrap();
     let account = lease.account.clone();
     let media = p.media("1").await.unwrap();
-    let p2 = p.clone();
-    let queued = tokio::spawn(async move { p2.media("1").await });
-    tokio::task::yield_now().await;
+    let mut queued = Box::pin(p.media("1"));
+    assert!(futures_util::poll!(&mut queued).is_pending());
     assert_eq!(
         p.acquire(None, &HashSet::new()).await.err().unwrap().code,
         "service_busy"
     );
-    queued.abort();
-    let _ = queued.await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), p.pause(account.clone()))
-            .await
-            .is_err()
+    drop(queued);
+    let mut pause = Box::pin(p.pause(account.clone()));
+    assert!(futures_util::poll!(&mut pause).is_pending());
+    assert_eq!(
+        p.pause(account.clone()).await.err().unwrap().code,
+        "import_busy"
     );
+    drop(pause);
     drop(lease);
     let lease = p.acquire(None, &HashSet::new()).await.unwrap();
     assert_eq!(lease.account.id, "1");
@@ -71,6 +71,28 @@ async fn independent_slots_priority_and_cancel_safe_update() {
     );
     drop(media);
     assert!(p.media("1").await.is_ok());
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_trailing_record_does_not_disable_a_live_session() {
+    let mut cfg = crate::Config::fixture();
+    cfg.ig_attempts = 1;
+    let server = Server::new(Router::new().fallback(|uri: Uri| async move {
+        if uri.path().contains("/11/") {
+            r#"{"challenge_required":true}{"status":"#
+        } else {
+            r#"{"items":[1]}{"items":[2]}"#
+        }
+    }))
+    .await;
+    let p = Pool::fixture(Arc::new(cfg), &server.url).await;
+    let account = p.add(fixture("123")).unwrap();
+    let error = p.detail("11").await.unwrap_err();
+    assert_eq!(error.code, "upstream_extraction_error");
+    assert!(p.ready() && !p.store.dirty());
+    assert!(!account.live.lock().row.dead);
+    assert_eq!(p.detail("12").await.unwrap().0["items"], json!([1, 2]));
     p.close().await.unwrap();
 }
 

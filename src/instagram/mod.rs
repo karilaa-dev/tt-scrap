@@ -2,6 +2,7 @@ pub mod accounts;
 mod bloks;
 pub mod credentials;
 pub mod device;
+mod health;
 mod login;
 mod pool;
 mod response;

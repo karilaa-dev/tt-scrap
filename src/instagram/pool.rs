@@ -1,5 +1,6 @@
 use super::{
     accounts, device,
+    health::{Availability, Refresh},
     login::{self, Endpoints},
     store::{self, Store, Stored},
 };
@@ -7,7 +8,7 @@ use crate::{
     Config, Error, Result,
     net::{self, MediaResponse},
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use parking_lot::Mutex;
 use reqwest::{
     Url,
@@ -25,21 +26,40 @@ pub(super) struct Live {
     pub row: Stored,
     pub dirty: bool,
 }
-type RefreshGate = Arc<AsyncMutex<Option<(DateTime<Utc>, Error)>>>;
 
 pub(super) struct Account {
     pub id: String,
     pub live: Mutex<Live>,
     pub private: net::Transport,
     media: net::Transport,
-    pub refresh: RefreshGate,
+    pub refresh: Arc<AsyncMutex<Refresh>>,
+}
+
+// Pause admission before waiting for the outstanding metadata leases. Media
+// has an independent quota and can keep using already signed URLs.
+enum Metadata {
+    Open(usize),
+    Draining(usize),
+}
+
+impl Metadata {
+    fn count(&self) -> usize {
+        match *self {
+            Self::Open(n) | Self::Draining(n) => n,
+        }
+    }
+
+    fn release(&mut self) {
+        match self {
+            Self::Open(n) | Self::Draining(n) => *n -= 1,
+        }
+    }
 }
 
 struct Slot {
     account: Arc<Account>,
-    busy: usize,
+    metadata: Metadata,
     downloads: usize,
-    updating: bool,
 }
 
 #[derive(Default)]
@@ -154,9 +174,8 @@ impl Pool {
         r.by_id.insert(account.id.clone(), index);
         r.slots.push(Slot {
             account: account.clone(),
-            busy: 0,
+            metadata: Metadata::Open(0),
             downloads: 0,
-            updating: false,
         });
         self.changed.notify_waiters();
         Ok(account)
@@ -176,7 +195,7 @@ impl Pool {
             r.by_id.get(id).map(|&i| r.slots[i].account.clone())
         }?;
         let live = account.live.lock();
-        if live.row.dead || live.row.cooldown.is_some_and(|t| t > Utc::now()) {
+        if live.row.availability(Utc::now()) != Availability::Ready {
             return None;
         }
         Some(account.media.clone())
@@ -268,16 +287,18 @@ impl Pool {
             let slot = &r.slots[index];
             let a = &slot.account;
             let live = a.live.lock();
-            if live.row.dead || live.row.cooldown.is_some_and(|t| t > now) || avoid.contains(&a.id)
-            {
+            if live.row.availability(now) != Availability::Ready || avoid.contains(&a.id) {
                 continue;
             }
             available = true;
-            if slot.updating || slot.busy >= self.cfg.account_concurrency {
+            let Metadata::Open(busy) = slot.metadata else {
+                continue;
+            };
+            if busy >= self.cfg.account_concurrency {
                 continue;
             }
-            if (slot.busy, slot.downloads) < load {
-                load = (slot.busy, slot.downloads);
+            if (busy, slot.downloads) < load {
+                load = (busy, slot.downloads);
                 best = Some(index);
                 if load == (0, 0) {
                     break;
@@ -312,7 +333,10 @@ impl Pool {
                         slot.downloads += 1;
                         Use::Media
                     } else {
-                        slot.busy += 1;
+                        let Metadata::Open(busy) = &mut slot.metadata else {
+                            unreachable!("only open slots are selected")
+                        };
+                        *busy += 1;
                         Use::Metadata
                     };
                     return Ok(Lease {
@@ -338,7 +362,15 @@ impl Pool {
         let lease = {
             let mut r = self.registry.lock();
             let index = r.by_id[&account.id];
-            r.slots[index].updating = true;
+            let slot = &mut r.slots[index];
+            let Metadata::Open(busy) = slot.metadata else {
+                return Err(Error::new(
+                    "import_busy",
+                    "An Instagram account import is already running",
+                    409,
+                ));
+            };
+            slot.metadata = Metadata::Draining(busy);
             Lease {
                 pool: self.clone(),
                 index,
@@ -353,7 +385,7 @@ impl Pool {
                 if r.closed {
                     return Err(closed());
                 }
-                if r.slots[lease.index].busy == 0 {
+                if r.slots[lease.index].metadata.count() == 0 {
                     break;
                 }
             }
@@ -386,8 +418,8 @@ impl Drop for Lease {
         let slot = &mut r.slots[self.index];
         match self.use_for {
             Use::Media => slot.downloads -= 1,
-            Use::Metadata => slot.busy -= 1,
-            Use::Update => slot.updating = false,
+            Use::Metadata => slot.metadata.release(),
+            Use::Update => slot.metadata = Metadata::Open(slot.metadata.count()),
         }
         self.pool.changed.notify_waiters();
     }

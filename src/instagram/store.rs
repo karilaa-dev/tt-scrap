@@ -30,6 +30,7 @@ pub struct Stored {
     pub reason: String,
     pub cooldown: Option<DateTime<Utc>>,
 }
+
 impl Stored {
     fn stored_auth(&self) -> Option<&str> {
         self.cookies.is_none().then_some(self.auth.as_str())
@@ -341,7 +342,7 @@ impl Store {
         // its UPDATE cannot run ahead of a still-uncommitted INSERT.
         let store = self.clone();
         let source = source.to_owned();
-        let mut guard = self
+        let guard = self
             .tasks
             .spawn(async move {
                 let id = Uuid::new_v4();
@@ -356,10 +357,9 @@ impl Store {
                 .await
                 .map_err(failed)?;
                 Ok::<_, Error>(Attempt {
-                    id,
+                    pending: Some(id),
                     _active: store.tasks.token(),
                     store,
-                    done: false,
                 })
             })
             .await
@@ -374,13 +374,15 @@ impl Store {
 struct Attempt {
     _active: tokio_util::task::task_tracker::TaskTrackerToken,
     store: Arc<Store>,
-    id: Uuid,
-    done: bool,
+    pending: Option<Uuid>,
 }
 impl Attempt {
-    fn finish(&mut self, code: Option<&'static str>) -> tokio::task::JoinHandle<Result<()>> {
-        self.done = true;
-        let id = self.id;
+    fn finish(mut self, code: Option<&'static str>) -> tokio::task::JoinHandle<Result<()>> {
+        let id = self.pending.take().expect("attempt is consumed once");
+        self.submit(id, code)
+    }
+
+    fn submit(&self, id: Uuid, code: Option<&'static str>) -> tokio::task::JoinHandle<Result<()>> {
         let db = self.store.db.clone();
         self.store.tasks.spawn(async move {
             let result = sqlx::query(
@@ -400,8 +402,8 @@ impl Attempt {
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
-        if !self.done {
-            drop(self.finish(Some("request_canceled")));
+        if let Some(id) = self.pending.take() {
+            drop(self.submit(id, Some("request_canceled")));
         }
     }
 }

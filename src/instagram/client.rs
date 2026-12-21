@@ -1,6 +1,8 @@
 use super::{
     credentials::Credentials,
-    device, login,
+    device,
+    health::Refresh,
+    login,
     pool::{Account, Lease, Pool},
     response::{self, Failure, login_error},
     store,
@@ -73,10 +75,9 @@ impl Drop for Reading<'_> {
             return;
         };
         let mut live = account.live.lock();
-        if live.row.cooldown >= Some(until) {
+        if !live.row.extend_cooldown(until) {
             return;
         }
-        live.row.cooldown = Some(until);
         store.record(&account.id, None, Some(until));
         let pending = store.clone();
         store.tasks.spawn(async move {
@@ -103,9 +104,7 @@ impl Pool {
             let account = lease.account.clone();
             tried.insert(account.id.clone());
             let (mut auth, mut result) = self.lookup(&account, id).await;
-            if result
-                .as_ref()
-                .is_err_and(|f| f.disable == Some("session_expired"))
+            if result.as_ref().is_err_and(Failure::expired)
                 && account.live.lock().row.backup.is_some()
             {
                 match Box::pin(self.renew(&account, &auth)).await {
@@ -113,7 +112,7 @@ impl Pool {
                     Err(error) => result = Err(Failure::recovery(error)),
                 }
             }
-            let reason = result.as_ref().err().and_then(|f| f.disable);
+            let reason = result.as_ref().err().and_then(Failure::disable_reason);
             let delay = result.as_ref().err().and_then(|f| f.error.cooldown);
             if reason.is_some() || delay.is_some() || account.live.lock().dirty {
                 // A known restriction must survive a disconnected caller.
@@ -129,7 +128,7 @@ impl Pool {
             }
             match result {
                 Ok(value) => return Ok((value, account.id.clone())),
-                Err(f) if !f.retry => return Err(f.error),
+                Err(f) if !f.can_retry() => return Err(f.error),
                 Err(f) => last = Some(f.error),
             }
             if i + 1 < self.cfg.ig_attempts && !self.cfg.ig_retry_delay.is_zero() {
@@ -146,19 +145,11 @@ impl Pool {
             let live = a.live.lock();
             let row = &live.row;
             let auth = row.auth.clone();
-            if row.dead || auth.is_empty() {
+            if auth.is_empty() {
                 return (auth, Err(Failure::recovery(login_error("session_expired"))));
             }
-            if let Some(wait) = row
-                .cooldown
-                .and_then(|until| (until - Utc::now()).to_std().ok())
-            {
-                return (
-                    auth,
-                    Err(Failure::retry(
-                        login_error("upstream_rate_limited").limited(wait),
-                    )),
-                );
+            if let Err(error) = row.availability(Utc::now()).check() {
+                return (auth, Err(Failure::recovery(error)));
             }
             let mut h = device::headers(row.device.as_ref());
             row.state.apply(&url, &mut h);
@@ -209,27 +200,12 @@ impl Pool {
     async fn renew(&self, account: &Arc<Account>, rejected: &str) -> Result<()> {
         let mut gate = account.refresh.clone().lock_owned().await;
         let mut row = account.live.lock().row.clone();
-        if row.dead {
-            return Err(login_error("session_expired"));
-        }
-        if let Some(wait) = row
-            .cooldown
-            .and_then(|until| (until - Utc::now()).to_std().ok())
-        {
-            return Err(login_error("upstream_rate_limited").limited(wait));
-        }
+        let now = Utc::now();
+        row.availability(now).check()?;
         if row.auth != rejected {
             return Ok(());
         }
-        if let Some((after, error)) = gate.as_ref()
-            && *after > Utc::now()
-        {
-            let mut error = error.clone();
-            if error.cooldown.is_some() {
-                error.cooldown = (*after - Utc::now()).to_std().ok();
-            }
-            return Err(error);
-        }
+        gate.check(now)?;
         let backup = row
             .backup
             .as_ref()
@@ -259,14 +235,14 @@ impl Pool {
             }
             Ok(v)
         });
-        let e = result
-            .as_ref()
-            .err()
-            .cloned()
-            .unwrap_or_else(|| login_error("session_expired"));
-        let delay = e.cooldown.unwrap_or_default().max(Duration::from_secs(60));
-        *gate = Some((Utc::now() + chrono::Duration::from_std(delay).unwrap(), e));
-        let verified = result?;
+        let verified = match result {
+            Ok(verified) => verified,
+            Err(error) => {
+                *gate = Refresh::failure(error.clone(), Utc::now());
+                return Err(error);
+            }
+        };
+        *gate = Refresh::RenewedUntil(Utc::now() + chrono::Duration::minutes(1));
         row.auth = verified.auth;
         row.state = verified.state;
         row.device = Some(verified.device);
@@ -277,7 +253,7 @@ impl Pool {
             .tasks
             .spawn(async move {
                 if let Err(e) = store.replace(&row, false).await {
-                    *gate = Some((Utc::now() + chrono::Duration::minutes(1), e.clone()));
+                    *gate = Refresh::failure(e.clone(), Utc::now());
                     return Err(e);
                 }
                 let mut live = a.live.lock();
@@ -305,25 +281,16 @@ impl Pool {
         let snapshot = {
             let mut live = a.live.lock();
             let row = &mut live.row;
-            let mut dead = None;
-            // Expiry belongs to the rejected session. A throttle belongs to
-            // the account and cannot be cleared by refreshing that session.
-            if let Some(reason) = reason
-                && row.auth == auth
-            {
-                row.dead = true;
-                if row.reason.is_empty() || row.reason == "session_expired" {
-                    row.reason = reason.into();
-                }
-                dead = Some(row.reason.as_str());
+            // A stale session cannot disable its replacement. A throttle
+            // belongs to the account and survives any session replacement.
+            let disabled = reason.is_some_and(|reason| row.disable_session(&auth, reason));
+            let until = until.filter(|t| row.extend_cooldown(*t));
+            if disabled {
                 tracing::warn!(account_id = %row.id, reason = %row.reason, "Instagram account disabled");
             }
-            let until = until.filter(|t| Some(*t) > row.cooldown);
-            if until.is_some() {
-                row.cooldown = until;
-            }
-            if dead.is_some() || until.is_some() {
-                self.store.record(&row.id, dead, until);
+            if disabled || until.is_some() {
+                self.store
+                    .record(&row.id, disabled.then_some(row.reason.as_str()), until);
             }
             live.dirty.then(|| live.row.clone())
         };

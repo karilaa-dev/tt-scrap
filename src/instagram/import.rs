@@ -1,6 +1,7 @@
 use super::{
     client::Private,
     credentials::{Credentials, cookie_session},
+    health::Refresh,
     login,
     pool::{Account, Pool},
     response::login_error,
@@ -27,6 +28,32 @@ pub struct ImportResult {
     pub status: &'static str,
     #[serde(skip_serializing_if = "str::is_empty")]
     pub error_code: &'static str,
+}
+
+enum BatchState {
+    Running,
+    RateLimited,
+    VerificationRequired,
+}
+
+impl BatchState {
+    fn after_failure(code: &str) -> Self {
+        match code {
+            "upstream_rate_limited" => Self::RateLimited,
+            "challenge_required" | "feedback_required" | "account_restricted" => {
+                Self::VerificationRequired
+            }
+            _ => Self::Running,
+        }
+    }
+
+    fn skip_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Running => None,
+            Self::RateLimited => Some("batch_rate_limited"),
+            Self::VerificationRequired => Some("batch_verification_required"),
+        }
+    }
 }
 
 struct Batch {
@@ -107,13 +134,13 @@ impl Pool {
             self.add(row)?;
         }
         let mut results = Vec::with_capacity(credentials.len());
-        let mut skipped = "";
+        let mut state = BatchState::Running;
         for (i, c) in credentials.into_iter().enumerate() {
             let mut row = ImportResult {
                 row: i + 1,
                 ..Default::default()
             };
-            if !skipped.is_empty() {
+            if let Some(skipped) = state.skip_code() {
                 row.status = "skipped";
                 row.error_code = skipped;
             } else {
@@ -123,13 +150,7 @@ impl Pool {
                     Err(e) => {
                         row.status = "failed";
                         row.error_code = e.code;
-                        skipped = match e.code {
-                            "upstream_rate_limited" => "batch_rate_limited",
-                            "challenge_required" | "feedback_required" | "account_restricted" => {
-                                "batch_verification_required"
-                            }
-                            _ => "",
-                        };
+                        state = BatchState::after_failure(e.code);
                     }
                 }
             }
@@ -253,9 +274,10 @@ impl Pool {
                 Err(e) => {
                     if let Some(delay) = e.cooldown {
                         let until = Utc::now() + chrono::Duration::from_std(delay).unwrap();
-                        a.live.lock().row.cooldown = Some(until);
-                        self.store.record(&a.id, None, Some(until));
-                        self.store.flush().await?;
+                        if a.live.lock().row.extend_cooldown(until) {
+                            self.store.record(&a.id, None, Some(until));
+                            self.store.flush().await?;
+                        }
                     }
                     return Err(e);
                 }
@@ -271,8 +293,7 @@ impl Pool {
             };
             row.device = Some(verified.device);
             row.state = verified.state;
-            row.dead = false;
-            row.reason.clear();
+            row.revive();
         }
         let store = self.store.clone();
         let gate = batch.gate.clone();
@@ -295,10 +316,40 @@ impl Pool {
                 if session_changed {
                     live.dirty = false;
                 }
-                *refresh = None;
+                *refresh = Refresh::Ready;
                 Ok("updated")
             })
             .await
             .map_err(|_| store::unavailable())?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_account_restrictions_and_throttles_stop_the_batch() {
+        for code in [
+            "challenge_required",
+            "feedback_required",
+            "account_restricted",
+        ] {
+            assert_eq!(
+                BatchState::after_failure(code).skip_code(),
+                Some("batch_verification_required")
+            );
+        }
+        assert_eq!(
+            BatchState::after_failure("upstream_rate_limited").skip_code(),
+            Some("batch_rate_limited")
+        );
+        for code in [
+            "account_mismatch",
+            "session_expired",
+            "upstream_network_error",
+        ] {
+            assert_eq!(BatchState::after_failure(code).skip_code(), None);
+        }
     }
 }
