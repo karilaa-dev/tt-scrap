@@ -40,6 +40,60 @@ async fn out_of_order_ranges_publish_only_the_contiguous_prefix() {
     }
 }
 #[tokio::test]
+async fn exact_and_streaming_readers_can_seek_independently_across_segments() {
+    const PART: usize = COALESCE_LIMIT + 1;
+    const COUNT: usize = 17;
+    let input = Bytes::from(
+        (0..PART * COUNT)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let store = Store::new(&Config::fixture());
+    let writer = store.open(Some(input.len() as u64)).await.unwrap();
+    let first = &writer.buffer;
+    let second = first.clone();
+    assert!(first.try_share());
+    // Interleave adjacent spans and gaps, including a write to an occupied gap.
+    for i in 0..COUNT {
+        let start = (7 * i % COUNT) * PART;
+        writer
+            .write(start as u64, input.slice(start..start + PART))
+            .await
+            .unwrap();
+        if i == 1 {
+            assert!(writer.write((start - 1) as u64, "xx".into()).await.is_err());
+        }
+    }
+    for sealed in [false, true] {
+        if sealed {
+            assert_eq!(writer.seal().unwrap(), input.len() as u64);
+            writer.verify().unwrap();
+        }
+        for i in 0..COUNT {
+            let start = i * PART;
+            let at = ((COUNT - i) * PART) - 3;
+            let end = (start + PART + 9).min(input.len());
+            assert_eq!(
+                first.chunk(start as u64, PART + 9).await.unwrap(),
+                input[start..end]
+            );
+            assert_eq!(
+                second.next_chunk(at as u64, 12).await.unwrap(),
+                input[at..at + 3]
+            );
+            assert_eq!(
+                first.chunk(start as u64, PART).await.unwrap(),
+                input[start..start + PART]
+            );
+            assert_eq!(
+                second.take_chunk(at as u64, 1).await.unwrap(),
+                input[at..at + 1]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn sequential_writes_initialize_only_the_received_prefix() {
     let store = Store::new(&Config::fixture());
     let size = 8 << 20;
@@ -65,6 +119,34 @@ async fn sequential_writes_initialize_only_the_received_prefix() {
     assert_eq!(writer.buffer.chunk(0, CHUNK).await.unwrap(), "startmore");
     drop(writer);
     assert_eq!(store.used(), 0);
+}
+
+#[tokio::test]
+async fn segment_metadata_does_not_reserve_the_payload_twice_or_force_a_spill() {
+    for (parts, spare) in [(32, 8 << 20), (32, 0), (17, 0)] {
+        let size = parts * CHUNK as u64;
+        let metadata = (parts - INCLUDED_SEGMENTS as u64) * SEGMENT_META_BYTES;
+        let mut cfg = Config::fixture();
+        cfg.memory_total = size + metadata + spare;
+        let store = Store::new(&cfg);
+        let writer = store.open(Some(size)).await.unwrap();
+        let bytes = Bytes::from(vec![7; CHUNK]);
+        for index in 0..parts {
+            writer
+                .write(index * CHUNK as u64, bytes.clone())
+                .await
+                .unwrap();
+        }
+        assert!(writer.buffer.in_memory());
+        assert_eq!(store.used(), size + metadata);
+        assert_eq!(writer.seal().unwrap(), size);
+        writer.verify().unwrap();
+        let held = writer.buffer.chunk(0, CHUNK).await.unwrap();
+        drop(writer);
+        assert_eq!(store.used(), size + metadata);
+        drop(held);
+        assert_eq!(store.used(), 0);
+    }
 }
 
 #[tokio::test]

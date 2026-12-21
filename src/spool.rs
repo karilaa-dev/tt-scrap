@@ -26,8 +26,9 @@ use tokio::sync::Notify;
 
 pub const CHUNK: usize = 128 << 10;
 const MAX_MEMORY_SEGMENTS: usize = 4096;
+const INCLUDED_SEGMENTS: usize = 16;
 const SEGMENT_META_BYTES: u64 = 128;
-const MAX_SEGMENT_META: u64 = (MAX_MEMORY_SEGMENTS.saturating_sub(16) as u64) * SEGMENT_META_BYTES;
+const MAX_SEGMENT_META: u64 = (MAX_MEMORY_SEGMENTS - INCLUDED_SEGMENTS) as u64 * SEGMENT_META_BYTES;
 const COALESCE_LIMIT: usize = 8192;
 const COALESCE_TARGET: usize = 32768;
 
@@ -63,7 +64,7 @@ impl Store {
     pub async fn open(&self, size: Option<u64>) -> Result<Writer> {
         let initial = size.unwrap_or(0);
         let backing = if let Some(reservation) = Reservation::try_new(self.clone(), initial) {
-            Backing::Writable(Memory::new(Arc::new(reservation)))
+            Backing::Writable(Memory::new(Arc::new(reservation), initial))
         } else {
             let store = self.clone();
             Backing::Disk(Disk::new(Arc::new(blocking(move || store.temp()).await?)))
@@ -114,30 +115,44 @@ impl Reservation {
         self.reserved.load(Ordering::Relaxed)
     }
 
-    fn grow(&self, end: u64) -> bool {
+    fn grow(&self, end: u64, expected: Option<u64>) -> bool {
         let cur = self.reserved.load(Ordering::Relaxed);
         if end <= cur {
             return true;
         }
         let b = &self.store.0;
-        let next = (cur.saturating_mul(2))
-            .max(64 << 10)
-            .min(b.per_file)
-            .max(end);
-        if next > b.per_file || next > isize::MAX as u64 {
+        let limit = b.per_file.min(isize::MAX as u64);
+        if end > limit {
             return false;
         }
-        let delta = next - cur;
-        if b.used
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                v.checked_add(delta).filter(|n| *n <= b.max)
-            })
-            .is_err()
-        {
-            return false;
+        // Known payloads were fully reserved at open. Grow just their segment
+        // metadata. Doubling the payload here can force a needless disk spill.
+        let preferred = match expected {
+            Some(size) => {
+                let meta = (cur - size).saturating_mul(2).clamp(
+                    INCLUDED_SEGMENTS as u64 * SEGMENT_META_BYTES,
+                    MAX_SEGMENT_META,
+                );
+                size.saturating_add(meta)
+            }
+            None => cur.saturating_mul(2).max(64 << 10),
         }
-        self.reserved.store(next, Ordering::Relaxed);
-        true
+        .clamp(end, limit);
+        let reserve = |next: u64| {
+            let delta = next - cur;
+            if b.used
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    v.checked_add(delta).filter(|n| *n <= b.max)
+                })
+                .is_err()
+            {
+                return false;
+            }
+            self.reserved.store(next, Ordering::Relaxed);
+            true
+        };
+        // If rounding exceeds the shared budget, try just the required bytes.
+        reserve(preferred) || (preferred > end && reserve(end))
     }
 }
 
@@ -239,13 +254,79 @@ struct Memory {
     pending: BTreeMap<u64, Bytes>,
 }
 
+enum MemoryWrite {
+    Extended(u64),
+    Pending,
+    Spill(Bytes),
+}
+
 impl Memory {
-    fn new(reservation: Arc<Reservation>) -> Self {
+    fn new(reservation: Arc<Reservation>, initial: u64) -> Self {
+        let capacity = initial.div_ceil(CHUNK as u64).min(INCLUDED_SEGMENTS as u64);
         Self {
             reservation,
-            ready: Vec::new(),
+            ready: Vec::with_capacity(capacity as usize),
             pending: BTreeMap::new(),
         }
+    }
+
+    /// Store one range or return the untouched bytes for a disk spill.
+    fn write(
+        &mut self,
+        ready: u64,
+        expected: Option<u64>,
+        offset: u64,
+        end: u64,
+        data: Bytes,
+    ) -> MemoryWrite {
+        let coalesce = offset == ready
+            && data.len() <= COALESCE_LIMIT
+            && self.ready.last().is_some_and(|last| {
+                !last.data.is_empty()
+                    && last.end == offset
+                    && last.data.len() + data.len() <= COALESCE_TARGET
+            });
+        let segments = self.ready.len() + self.pending.len() + usize::from(!coalesce);
+        let metadata = segments.saturating_sub(INCLUDED_SEGMENTS) as u64 * SEGMENT_META_BYTES;
+        if segments > MAX_MEMORY_SEGMENTS
+            || (expected.is_none() || metadata > 0)
+                && !self
+                    .reservation
+                    .grow(expected.unwrap_or(end).saturating_add(metadata), expected)
+        {
+            return MemoryWrite::Spill(data);
+        }
+        if offset != ready {
+            self.pending.insert(offset, track(data, &self.reservation));
+            return MemoryWrite::Pending;
+        }
+        if coalesce {
+            let last = self.ready.last_mut().unwrap();
+            let mut combined = BytesMut::with_capacity(last.data.len() + data.len());
+            combined.extend_from_slice(&last.data);
+            combined.extend_from_slice(&data);
+            last.data = track(combined.freeze(), &self.reservation);
+            last.end = end;
+        } else {
+            self.ready.push(Segment {
+                start: offset,
+                end,
+                data: track(data, &self.reservation),
+            });
+        }
+        let mut through = end;
+        while let Some(next) = self.pending.first_entry()
+            && *next.key() == through
+        {
+            let (start, data) = next.remove_entry();
+            through = start + data.len() as u64;
+            self.ready.push(Segment {
+                start,
+                end: through,
+                data,
+            });
+        }
+        MemoryWrite::Extended(through)
     }
 
     // After reclaiming bytes spilling to disk is no longer possible. Bound
@@ -477,23 +558,26 @@ fn read_segments_exact(
     offset: u64,
     n: usize,
     reservation: Option<&Arc<Reservation>>,
+    hint: &mut usize,
 ) -> Bytes {
-    let idx = segments.partition_point(|s| s.end <= offset);
+    let idx = find_segment(segments, offset, *hint);
     let first = &segments[idx];
     let rel = (offset - first.start) as usize;
     if first.data.len() - rel >= n {
+        *hint = idx + usize::from(rel + n == first.data.len());
         return first.data.slice(rel..rel + n);
     }
     let mut out = BytesMut::with_capacity(n);
     let mut remaining = n;
     let mut pos = offset;
-    for seg in &segments[idx..] {
+    for (i, seg) in segments.iter().enumerate().skip(idx) {
         let rel = (pos - seg.start) as usize;
         let take = (seg.data.len() - rel).min(remaining);
         out.extend_from_slice(&seg.data[rel..rel + take]);
         pos += take as u64;
         remaining -= take;
         if remaining == 0 {
+            *hint = i + usize::from(rel + take == seg.data.len());
             break;
         }
     }
@@ -551,6 +635,61 @@ enum DiskWrite {
     Range(Arc<File>),
 }
 
+impl DiskWrite {
+    async fn commit(self, inner: &Inner, offset: u64, end: u64, data: Bytes) -> Result<()> {
+        // Dropping a blocking task's handle does not stop its file writes.
+        // No reader can rely on a buffer with an abandoned range or spill.
+        struct WriteGuard<'a>(Option<&'a Inner>);
+        impl Drop for WriteGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(inner) = self.0 {
+                    inner.abort();
+                }
+            }
+        }
+        let mut guard = WriteGuard(Some(inner));
+        let file = blocking(move || {
+            let file = match self {
+                DiskWrite::Spill(m) => {
+                    let f = m.reservation.store.temp()?;
+                    for seg in &m.ready {
+                        write_file(&f, &seg.data, seg.start)?;
+                    }
+                    for (&seg_start, seg_data) in &m.pending {
+                        write_file(&f, seg_data, seg_start)?;
+                    }
+                    drop(m);
+                    Arc::new(f)
+                }
+                DiskWrite::Range(f) => f,
+            };
+            write_file(&file, &data, offset)?;
+            Ok(file)
+        })
+        .await?;
+        let mut s = inner.state.lock();
+        let finished_spill = match &mut s.backing {
+            Backing::Spilling => {
+                s.backing = Backing::Disk(Disk::new(file));
+                true
+            }
+            Backing::Disk(disk) => {
+                disk.finish(offset);
+                false
+            }
+            _ => return Err(Error::internal()),
+        };
+        s.check(offset, end)?;
+        let published = s.publish(offset, end);
+        guard.0 = None;
+        drop(s);
+        if published || finished_spill {
+            inner.changed.notify_waiters();
+        }
+        Ok(())
+    }
+}
+
 /// Storage location and validation are independent. Sealing makes bytes
 /// seekable for format checks, verification authorizes the withheld tail.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -586,17 +725,27 @@ impl State {
             || from < self.ready
             || self.expected.is_some_and(|size| to > size)
             || self.expected.is_none() && from != self.ready
-            || self
-                .pending
-                .range(..to)
-                .next_back()
-                .is_some_and(|(_, end)| *end > from)
+            || !self.pending.is_empty()
+                && self
+                    .pending
+                    .range(..to)
+                    .next_back()
+                    .is_some_and(|(_, end)| *end > from)
         {
             return Err(Error::network());
         }
         Ok(())
     }
     fn publish(&mut self, mut from: u64, mut to: u64) -> bool {
+        // Only out-of-order writes can have a preceding pending range.
+        if from == self.ready {
+            self.ready = if self.pending.is_empty() {
+                to
+            } else {
+                self.pending.remove(&to).unwrap_or(to)
+            };
+            return true;
+        }
         if let Some((&start, &end)) = self.pending.range(..from).next_back()
             && end == from
         {
@@ -606,13 +755,8 @@ impl State {
         if let Some(end) = self.pending.remove(&to) {
             to = end;
         }
-        if from == self.ready {
-            self.ready = to;
-            true
-        } else {
-            self.pending.insert(from, to);
-            false
-        }
+        self.pending.insert(from, to);
+        false
     }
 }
 
@@ -695,7 +839,7 @@ impl Writer {
             && let Some(expected) = s.expected
             && let Backing::Writable(m) = &mut s.backing
             && m.reservation
-                .grow(expected.saturating_add(MAX_SEGMENT_META))
+                .grow(expected.saturating_add(MAX_SEGMENT_META), Some(expected))
         {
             s.mp4 = Some(Mp4StreamTracker::default());
         }
@@ -709,13 +853,12 @@ impl Writer {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(Error::network)?;
-        let write = loop {
+        let (write, data) = loop {
             let wait = {
                 let mut s = inner.state.lock();
                 s.check(offset, end)?;
                 let expected = s.expected;
-                let fixed = expected.is_some();
-                let ready_before = s.ready;
+                let ready = s.ready;
                 let State {
                     backing,
                     mp4,
@@ -724,137 +867,51 @@ impl Writer {
                 } = &mut *s;
                 match backing {
                     Backing::Writable(m) => {
-                        let has_reclaimed = cursor.readers.reclaimed();
-                        if has_reclaimed && m.ready.len() >= MAX_MEMORY_SEGMENTS {
+                        let reclaimed = cursor.readers.reclaimed();
+                        if reclaimed && m.ready.len() >= MAX_MEMORY_SEGMENTS {
                             m.compact(cursor, mp4.as_ref());
                         }
-                        let coalesce = offset == ready_before
-                            && data.len() <= COALESCE_LIMIT
-                            && m.ready.last().is_some_and(|last| {
-                                !last.data.is_empty()
-                                    && last.end == offset
-                                    && last.data.len() + data.len() <= COALESCE_TARGET
-                            });
-                        let seg_count = m.ready.len() + m.pending.len() + usize::from(!coalesce);
-                        let meta = seg_count.saturating_sub(16) as u64 * SEGMENT_META_BYTES;
-                        let target = end.max(expected.unwrap_or(0)).saturating_add(meta);
-                        let fits_segs = seg_count <= MAX_MEMORY_SEGMENTS;
-                        let fits_budget = (fixed && meta == 0) || m.reservation.grow(target);
-                        if fits_segs && fits_budget {
-                            if offset == ready_before {
-                                if coalesce {
-                                    let last = m.ready.last_mut().unwrap();
-                                    let mut combined =
-                                        BytesMut::with_capacity(last.data.len() + data.len());
-                                    combined.extend_from_slice(&last.data);
-                                    combined.extend_from_slice(&data);
-                                    last.data = track(combined.freeze(), &m.reservation);
-                                    last.end = end;
-                                } else {
-                                    let tracked = track(data, &m.reservation);
-                                    m.ready.push(Segment {
-                                        start: offset,
-                                        end,
-                                        data: tracked,
-                                    });
-                                }
-                                let mut cursor = end;
-                                while let Some(entry) = m.pending.first_entry() {
-                                    if *entry.key() != cursor {
-                                        break;
-                                    }
-                                    let (seg_start, seg_data) = entry.remove_entry();
-                                    let seg_end = seg_start + seg_data.len() as u64;
-                                    m.ready.push(Segment {
-                                        start: seg_start,
-                                        end: seg_end,
-                                        data: seg_data,
-                                    });
-                                    cursor = seg_end;
-                                }
+                        match m.write(ready, expected, offset, end, data) {
+                            MemoryWrite::Extended(through) => {
                                 if let (Some(tracker), Some(total)) = (mp4.as_mut(), expected) {
-                                    tracker.advance(&m.ready, cursor, total);
+                                    tracker.advance(&m.ready, through, total);
                                 }
                                 let published = s.publish(offset, end);
-                                debug_assert!(published && s.ready == cursor);
+                                debug_assert!(published && s.ready == through);
                                 drop(s);
                                 inner.changed.notify_waiters();
-                            } else {
-                                let tracked = track(data, &m.reservation);
-                                m.pending.insert(offset, tracked);
+                                return Ok(());
+                            }
+                            MemoryWrite::Pending => {
                                 let published = s.publish(offset, end);
                                 debug_assert!(!published);
+                                return Ok(());
                             }
-                            return Ok(());
+                            MemoryWrite::Spill(_) if reclaimed => {
+                                // A partial file can no longer be copied to disk.
+                                s.phase = Phase::Failed;
+                                drop(s);
+                                inner.changed.notify_waiters();
+                                return Err(Error::network());
+                            }
+                            MemoryWrite::Spill(bytes) => {
+                                let Backing::Writable(memory) = std::mem::take(backing) else {
+                                    unreachable!()
+                                };
+                                break (DiskWrite::Spill(memory), bytes);
+                            }
                         }
-                        if has_reclaimed {
-                            s.phase = Phase::Failed;
-                            drop(s);
-                            inner.changed.notify_waiters();
-                            return Err(Error::network());
-                        }
-                        let Backing::Writable(memory) = std::mem::take(backing) else {
-                            unreachable!()
-                        };
-                        break DiskWrite::Spill(memory);
                     }
-                    Backing::Disk(disk) => break DiskWrite::Range(disk.reserve(offset, end)?),
+                    Backing::Disk(disk) => {
+                        break (DiskWrite::Range(disk.reserve(offset, end)?), data);
+                    }
                     Backing::Spilling => inner.changed.notified(),
                     _ => return Err(Error::internal()),
                 }
             };
             wait.await;
         };
-        // Dropping a blocking task's handle does not stop its file writes.
-        // No reader can rely on a buffer with an abandoned range or spill.
-        struct WriteGuard<'a>(Option<&'a Inner>);
-        impl Drop for WriteGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(inner) = self.0 {
-                    inner.abort();
-                }
-            }
-        }
-        let mut guard = WriteGuard(Some(inner));
-        let file = blocking(move || {
-            let file = match write {
-                DiskWrite::Spill(m) => {
-                    let f = m.reservation.store.temp()?;
-                    for seg in &m.ready {
-                        write_file(&f, &seg.data, seg.start)?;
-                    }
-                    for (&seg_start, seg_data) in &m.pending {
-                        write_file(&f, seg_data, seg_start)?;
-                    }
-                    drop(m);
-                    Arc::new(f)
-                }
-                DiskWrite::Range(f) => f,
-            };
-            write_file(&file, &data, offset)?;
-            Ok(file)
-        })
-        .await?;
-        let mut s = inner.state.lock();
-        let finished_spill = match &mut s.backing {
-            Backing::Spilling => {
-                s.backing = Backing::Disk(Disk::new(file));
-                true
-            }
-            Backing::Disk(disk) => {
-                disk.finish(offset);
-                false
-            }
-            _ => return Err(Error::internal()),
-        };
-        s.check(offset, end)?;
-        let published = s.publish(offset, end);
-        guard.0 = None;
-        drop(s);
-        if published || finished_spill {
-            inner.changed.notify_waiters();
-        }
-        Ok(())
+        write.commit(inner, offset, end, data).await
     }
 
     pub fn seal(&self) -> Result<u64> {
@@ -1014,9 +1071,13 @@ impl Buffer {
         match backing {
             Backing::Ready(mem) => {
                 let bytes = match effective {
-                    ReadMode::Exact => {
-                        read_segments_exact(&mem.segments, offset, n, mem.reservation.as_ref())
-                    }
+                    ReadMode::Exact => read_segments_exact(
+                        &mem.segments,
+                        offset,
+                        n,
+                        mem.reservation.as_ref(),
+                        &mut cursor.hint,
+                    ),
                     ReadMode::Single => {
                         read_segment_one(&mem.segments, offset, n, &mut cursor.hint)
                     }
@@ -1036,9 +1097,13 @@ impl Buffer {
             }
             Backing::Writable(m) => {
                 let bytes = match effective {
-                    ReadMode::Exact => {
-                        read_segments_exact(&m.ready, offset, n, Some(&m.reservation))
-                    }
+                    ReadMode::Exact => read_segments_exact(
+                        &m.ready,
+                        offset,
+                        n,
+                        Some(&m.reservation),
+                        &mut cursor.hint,
+                    ),
                     ReadMode::Single => read_segment_one(&m.ready, offset, n, &mut cursor.hint),
                     ReadMode::Take => take_segment_one(
                         &mut m.ready,
