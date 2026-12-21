@@ -3,8 +3,10 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock LICENSE.md openapi.json ./
 COPY data/ data/
 COPY src/ src/
+# Buildx may compile both release platforms concurrently on one builder.
+ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+    --mount=type=cache,id=tt-scrap-target-${TARGETARCH},target=/src/target,sharing=locked \
     cargo build --locked --release --bin tt-scrap && \
     install -Dm755 target/release/tt-scrap /out/tt-scrap
 
