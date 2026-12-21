@@ -233,7 +233,7 @@ impl Config {
             legacy_fallback: flag("INSTAGRAM_LEGACY_FALLBACK")?,
             active_accounts: count("INSTAGRAM_ACTIVE_ACCOUNTS", 10, 1, 10000)?,
             account_concurrency: count("INSTAGRAM_ACCOUNT_CONCURRENCY", 1, 1, 64)?,
-            account_downloads: count("INSTAGRAM_ACCOUNT_DOWNLOAD_CONCURRENCY", 1, 1, 64)?,
+            account_downloads: count("INSTAGRAM_ACCOUNT_DOWNLOAD_CONCURRENCY", 2, 1, 64)?,
             ig_timeout: seconds("INSTAGRAM_APP_TIMEOUT_SECONDS", 15., 0.001, 600.)?,
             legacy_concurrency: count("INSTAGRAM_CONCURRENCY", 4, 1, 64)?,
             ig_attempts: count("INSTAGRAM_MAX_ATTEMPTS", 3, 1, 10)?,

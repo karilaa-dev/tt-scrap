@@ -4,6 +4,7 @@ use crate::{
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
+use parking_lot::Mutex;
 use rand::Rng;
 use reqwest::{Body, Url};
 use serde::{
@@ -28,7 +29,8 @@ use tokio_util::sync::CancellationToken;
 
 const HOLD: u64 = 4 << 10;
 const RESPONSE_LIMIT: usize = 8 << 20;
-const POOL_SHARDS: usize = 4;
+const POOL_SHARDS: usize = 8;
+const WARM_SHARDS: usize = 4;
 const WARM_INTERVAL: Duration = Duration::from_secs(30);
 const WARM_IDLE_SECS: u64 = 45;
 
@@ -42,9 +44,22 @@ struct StandardUrls {
 }
 
 struct Shard {
-    http: reqwest::Client,
+    http: Mutex<Option<reqwest::Client>>,
+    per_shard: usize,
     in_flight: AtomicUsize,
     last_used: AtomicU64,
+}
+
+impl Shard {
+    fn client(&self) -> Result<reqwest::Client> {
+        let mut slot = self.http.lock();
+        if let Some(c) = slot.as_ref() {
+            return Ok(c.clone());
+        }
+        let built = net::client("", self.per_shard)?;
+        *slot = Some(built.clone());
+        Ok(built)
+    }
 }
 
 struct ShardGuard<'a> {
@@ -266,9 +281,15 @@ impl Client {
         let shards = cfg.uploads.clamp(1, POOL_SHARDS);
         let per_shard = (cfg.uploads / shards).max(8);
         let mut pool = Vec::with_capacity(shards);
-        for _ in 0..shards {
+        for i in 0..shards {
+            let http = if i < WARM_SHARDS {
+                Some(net::client("", per_shard)?)
+            } else {
+                None
+            };
             pool.push(Shard {
-                http: net::client("", per_shard)?,
+                http: Mutex::new(http),
+                per_shard,
                 in_flight: AtomicUsize::new(0),
                 last_used: AtomicU64::new(0),
             });
@@ -389,9 +410,8 @@ impl Client {
             content_type.push_str("multipart/form-data; boundary=");
             content_type.push_str(&multipart.boundary);
             let shard_guard = self.pick_shard();
-            let request = shard_guard
-                .shard
-                .http
+            let http = shard_guard.shard.client()?;
+            let request = http
                 .post(url)
                 .header("content-type", content_type)
                 .header("content-length", multipart.size)
@@ -406,7 +426,7 @@ impl Client {
                 op.commit().await?;
             }
             op.start_upload();
-            let mut response = shard_guard.shard.http.execute(request).await.map_err(|e| {
+            let mut response = http.execute(request).await.map_err(|e| {
                 if e.is_timeout() {
                     timed_out()
                 } else {
@@ -495,14 +515,18 @@ impl Client {
 
 async fn warm_shards(pool: &[Shard], url: &Url, started: Instant, force: bool) {
     let now = started.elapsed().as_secs().saturating_add(1);
-    let jobs = pool.iter().filter_map(|shard| {
+    let warm_count = pool.len().min(WARM_SHARDS);
+    let jobs = pool[..warm_count].iter().filter_map(|shard| {
         let last = shard.last_used.load(Ordering::Relaxed);
         let idle = force || last == 0 || now.saturating_sub(last) >= WARM_IDLE_SECS;
         idle.then(|| {
-            let http = shard.http.clone();
+            let http = shard.client().ok();
             let url = url.clone();
             let last_used = &shard.last_used;
             async move {
+                let Some(http) = http else {
+                    return;
+                };
                 let res = timeout(Duration::from_secs(5), async {
                     let mut resp = http.get(url).send().await.ok()?;
                     // Drain body so reqwest returns the connection to the keep-alive pool.

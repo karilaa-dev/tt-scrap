@@ -22,9 +22,14 @@ use reqwest::{
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
-    sync::mpsc::UnboundedSender,
-    time::{Instant, sleep, timeout},
+    sync::{
+        Notify,
+        mpsc::{self, UnboundedSender},
+    },
+    time::{Instant, sleep, timeout, timeout_at},
 };
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 const FIRST_PART: u64 = 1 << 20;
 #[cfg(not(test))]
@@ -32,15 +37,67 @@ const WEAK_ETAG_TTL: Duration = Duration::from_secs(600);
 #[cfg(not(test))]
 const WEAK_ETAG_CAP: usize = 128;
 
+#[derive(Default)]
+struct SharedProgress {
+    shared: bool,
+    started: Option<MediaFile>,
+    generation: u64,
+    done: Option<Result<Downloaded>>,
+}
+
+struct SharedDownload {
+    key: (Uuid, u64),
+    progress: Mutex<SharedProgress>,
+    changed: Notify,
+    cancel: CancellationToken,
+}
+
+struct InFlightSlot {
+    shared: Arc<SharedDownload>,
+    subscribers: usize,
+}
+
+/// Keeps a shared download alive in `Downloader::in_flight` while the caller
+/// finishes streaming its Telegram upload. Dropping the final hold removes the
+/// entry and cancels the background download if it is still running.
+pub struct SharedHold {
+    dl: Arc<Downloader>,
+    entry: Option<Arc<SharedDownload>>,
+}
+
+impl Drop for SharedHold {
+    fn drop(&mut self) {
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+        let mut map = self.dl.in_flight.lock();
+        if let Some(slot) = map.get_mut(&entry.key)
+            && Arc::ptr_eq(&slot.shared, &entry)
+        {
+            slot.subscribers = slot.subscribers.saturating_sub(1);
+            if slot.subscribers == 0 {
+                map.remove(&entry.key);
+                entry.cancel.cancel();
+            }
+        }
+    }
+}
+
 pub struct Downloader {
     pub service: Arc<Service>,
     pub store: Store,
     gate: Gate,
     direct: net::Transport,
     weak_etag_hosts: Mutex<HashMap<String, Instant>>,
+    in_flight: Mutex<HashMap<(Uuid, u64), InFlightSlot>>,
 }
 enum Binding {
     TikTok(identity::Lease),
+    TikTokMedia {
+        transport: net::Transport,
+        user_agent: String,
+        referer: String,
+    },
     Instagram(instagram::Lease),
     Direct,
 }
@@ -51,11 +108,18 @@ pub struct Batch<'a> {
     recovery: Mutex<Option<Error>>,
     retried: bool,
 }
+#[derive(Clone)]
 pub struct Downloaded {
     pub file: MediaFile,
     pub width: u32,
     pub height: u32,
     pub sha256: Option<String>,
+}
+
+fn needs_tiktok_lease(urls: &[String]) -> bool {
+    urls.iter().any(|raw| {
+        Url::parse(raw).is_err_and(|_| true) || Url::parse(raw).is_ok_and(|u| app_host(&u))
+    })
 }
 
 fn limit(a: u64, b: u64) -> u64 {
@@ -83,6 +147,7 @@ impl Downloader {
             direct: net::Transport::open_media("", cfg.connections)?,
             gate: Gate::new(cfg.download_concurrency, cfg.max_queue),
             weak_etag_hosts: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
             service,
         }))
     }
@@ -138,13 +203,277 @@ impl Downloader {
         })
     }
 
+    /// Acquire a transfer batch for a known set of sources. When every TikTok
+    /// source points to a non-app CDN host (never needing request signing or
+    /// session cookies), route through the identity's dedicated media transport
+    /// without locking its exclusive API lease (`busy`).
+    pub async fn batch_for_sources(
+        &self,
+        route: Arc<Route>,
+        sources: &[&Source],
+    ) -> Result<Batch<'_>> {
+        let binding = match &*route {
+            Route::TikTok {
+                identity,
+                user_agent,
+                referer,
+            } if !sources.is_empty() && sources.iter().all(|s| !needs_tiktok_lease(&s.urls)) => {
+                let transport = match self.service.tt.media_route(identity)? {
+                    identity::MediaRoute::Proxy(t) => t,
+                    identity::MediaRoute::Direct => self.direct.clone(),
+                };
+                Binding::TikTokMedia {
+                    transport,
+                    user_agent: user_agent.clone(),
+                    referer: referer.clone(),
+                }
+            }
+            Route::TikTok { identity, .. } => {
+                Binding::TikTok(self.service.tt.acquire(Some(identity)).await?)
+            }
+            Route::Instagram(id) => Binding::Instagram(self.service.ig.media(id).await?),
+            Route::Legacy => Binding::Direct,
+        };
+        Ok(Batch {
+            dl: self,
+            route,
+            binding,
+            recovery: Mutex::new(None),
+            retried: false,
+        })
+    }
+
     pub async fn asset(&self, source: &Source, op: &Operation) -> Result<Downloaded> {
-        let mut batch = self.batch(source.route.clone()).await?;
+        let mut batch = self
+            .batch_for_sources(source.route.clone(), &[source])
+            .await?;
         loop {
             let result = batch.transfer(source, op, 0, true, None).await;
             if let Some(done) = batch.complete(result, op) {
                 return done;
             }
+        }
+    }
+
+    /// Coalesce concurrent streamed Telegram downloads of the same asset onto a
+    /// single upstream fetch and shared `spool::Buffer`. If a late caller cannot
+    /// share because sole-consumer MP4 reclamation already discarded chunks, it
+    /// transparently falls back to an independent transfer.
+    pub async fn stream_shared(
+        self: &Arc<Self>,
+        source: Arc<Source>,
+        maximum: u64,
+        op: &Operation,
+        started: &UnboundedSender<MediaFile>,
+    ) -> Result<(Downloaded, SharedHold)> {
+        let effective_max = limit(maximum, self.service.cfg.max_bytes);
+        let key = (source.asset.asset_id, effective_max);
+        enum Join {
+            Joined(Arc<SharedDownload>),
+            Leader(Arc<SharedDownload>),
+            Fallback,
+        }
+        let join = {
+            let mut map = self.in_flight.lock();
+            if let Some(slot) = map.get_mut(&key) {
+                let mut p = slot.shared.progress.lock();
+                if matches!(p.done, Some(Err(_))) {
+                    drop(p);
+                    let entry = Arc::new(SharedDownload {
+                        key,
+                        progress: Mutex::new(SharedProgress::default()),
+                        changed: Notify::new(),
+                        cancel: CancellationToken::new(),
+                    });
+                    *slot = InFlightSlot {
+                        shared: entry.clone(),
+                        subscribers: 1,
+                    };
+                    Join::Leader(entry)
+                } else {
+                    let can_share = match (&p.done, &p.started) {
+                        (Some(Ok(done)), _) => done.file.data.try_share(),
+                        (_, Some(file)) => file.data.try_share(),
+                        _ => true,
+                    };
+                    if can_share {
+                        p.shared = true;
+                        slot.subscribers += 1;
+                        Join::Joined(slot.shared.clone())
+                    } else {
+                        Join::Fallback
+                    }
+                }
+            } else {
+                let entry = Arc::new(SharedDownload {
+                    key,
+                    progress: Mutex::new(SharedProgress::default()),
+                    changed: Notify::new(),
+                    cancel: CancellationToken::new(),
+                });
+                map.insert(
+                    key,
+                    InFlightSlot {
+                        shared: entry.clone(),
+                        subscribers: 1,
+                    },
+                );
+                Join::Leader(entry)
+            }
+        };
+
+        let entry = match join {
+            Join::Joined(e) => e,
+            Join::Leader(e) => {
+                let dl = self.clone();
+                let entry_task = e.clone();
+                let source_task = source.clone();
+                tokio::spawn(async move {
+                    struct TaskCleanup {
+                        dl: Arc<Downloader>,
+                        entry: Arc<SharedDownload>,
+                        finished: bool,
+                    }
+                    impl Drop for TaskCleanup {
+                        fn drop(&mut self) {
+                            if !self.finished {
+                                {
+                                    let mut map = self.dl.in_flight.lock();
+                                    if map
+                                        .get(&self.entry.key)
+                                        .is_some_and(|s| Arc::ptr_eq(&s.shared, &self.entry))
+                                    {
+                                        map.remove(&self.entry.key);
+                                    }
+                                }
+                                let mut p = self.entry.progress.lock();
+                                if p.done.is_none() {
+                                    p.done = Some(Err(Error::network()));
+                                }
+                                drop(p);
+                                self.entry.changed.notify_waiters();
+                            }
+                        }
+                    }
+                    let mut cleanup = TaskCleanup {
+                        dl: dl.clone(),
+                        entry: entry_task.clone(),
+                        finished: false,
+                    };
+                    let (tx, mut rx) = mpsc::unbounded_channel::<MediaFile>();
+                    let entry_fwd = entry_task.clone();
+                    let forward = async move {
+                        while let Some(file) = rx.recv().await {
+                            let mut p = entry_fwd.progress.lock();
+                            if p.shared {
+                                let _ = file.data.try_share();
+                            }
+                            p.generation += 1;
+                            p.started = Some(file);
+                            drop(p);
+                            entry_fwd.changed.notify_waiters();
+                        }
+                    };
+                    let dl_fetch = dl.clone();
+                    let fetch = async move {
+                        let mut batch = dl_fetch
+                            .batch_for_sources(source_task.route.clone(), &[&source_task])
+                            .await?;
+                        let shared_op = Operation::default();
+                        let out = loop {
+                            let result = batch
+                                .transfer(&source_task, &shared_op, maximum, false, Some(&tx))
+                                .await;
+                            if let Some(done) = batch.complete(result, &shared_op) {
+                                break done;
+                            }
+                        };
+                        drop(tx);
+                        out
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = entry_task.cancel.cancelled() => Err(Error::network()),
+                        res = async {
+                            let (res, ()) = tokio::join!(fetch, forward);
+                            res
+                        } => res,
+                    };
+                    // `batch` (identity/account lease and transfer permit) has
+                    // already been dropped above before publishing `done`.
+                    if result.is_err() {
+                        let mut map = dl.in_flight.lock();
+                        if map
+                            .get(&entry_task.key)
+                            .is_some_and(|s| Arc::ptr_eq(&s.shared, &entry_task))
+                        {
+                            map.remove(&entry_task.key);
+                        }
+                    }
+                    {
+                        let mut p = entry_task.progress.lock();
+                        if let Ok(ref d) = result
+                            && p.shared
+                        {
+                            let _ = d.file.data.try_share();
+                        }
+                        p.done = Some(result);
+                    }
+                    cleanup.finished = true;
+                    entry_task.changed.notify_waiters();
+                });
+                e
+            }
+            Join::Fallback => {
+                let mut batch = self
+                    .batch_for_sources(source.route.clone(), &[&source])
+                    .await?;
+                let done = loop {
+                    let result = batch
+                        .transfer(&source, op, maximum, false, Some(started))
+                        .await;
+                    if let Some(done) = batch.complete(result, op) {
+                        break done?;
+                    }
+                };
+                return Ok((
+                    done,
+                    SharedHold {
+                        dl: self.clone(),
+                        entry: None,
+                    },
+                ));
+            }
+        };
+
+        let hold = SharedHold {
+            dl: self.clone(),
+            entry: Some(entry.clone()),
+        };
+        let deadline = Instant::now() + op.stall_limit(self.service.cfg.download_timeout);
+        let mut seen_gen = 0u64;
+        loop {
+            let notified = entry.changed.notified();
+            let (next_file, next_gen, done) = {
+                let p = entry.progress.lock();
+                let f = (p.generation > seen_gen)
+                    .then(|| p.started.clone())
+                    .flatten();
+                (f, p.generation, p.done.clone())
+            };
+            if let Some(file) = next_file {
+                if seen_gen > 0 && !op.retry("media") {
+                    return Err(Error::timeout());
+                }
+                seen_gen = next_gen;
+                let _ = started.send(file);
+            }
+            if let Some(result) = done {
+                return result.map(|d| (d, hold));
+            }
+            timeout_at(deadline, notified)
+                .await
+                .map_err(|_| Error::timeout())?;
         }
     }
 
@@ -380,6 +709,37 @@ impl Transfer<'_> {
                     h.insert("referer", referer.parse().map_err(|_| Error::network())?);
                 }
                 lease.app.media(url, h, &cfg.session_id, wait, idle).await
+            }
+            Binding::TikTokMedia {
+                transport,
+                user_agent,
+                referer,
+            } => {
+                if let Ok(v) = user_agent.parse() {
+                    h.insert("user-agent", v);
+                }
+                if let Ok(v) = referer.parse() {
+                    h.insert("referer", v);
+                }
+                for _ in 0..10 {
+                    if !net::check_media_url(&url, false).await || app_host(&url) {
+                        return Err(invalid("Media URL is invalid"));
+                    }
+                    let res = timeout(
+                        wait,
+                        transport.send(|c| c.get(url.clone()).headers(h.clone())),
+                    )
+                    .await??;
+                    if !matches!(res.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                        return Ok(res.into());
+                    }
+                    let loc = net::header(res.headers(), "location");
+                    if loc.is_empty() {
+                        return Err(Error::network());
+                    }
+                    url = url.join(loc).map_err(|_| Error::network())?;
+                }
+                Err(Error::network())
             }
             Binding::Instagram(lease) => lease.open(url, &h, wait).await,
             Binding::Direct => {

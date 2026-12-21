@@ -209,10 +209,17 @@ impl Store {
             let Json(health) = row
                 .try_get("health")
                 .map_err(|_| "stored proxy health is invalid")?;
-            let http = net::Transport::open_media(&address, cfg.connections)
+            let http = net::Transport::open_media_single(&address, cfg.connections)
+                .map_err(|_| "invalid proxy settings")?;
+            let media = net::Transport::open_media(&address, cfg.connections)
                 .map_err(|_| "invalid proxy settings")?;
             indexes.insert(id, proxies.len());
-            proxies.push(Proxy { id, address, http });
+            proxies.push(Proxy {
+                id,
+                address,
+                http,
+                media,
+            });
             states.push(ProxyState {
                 health,
                 version: 0,
@@ -275,7 +282,11 @@ impl Store {
                 let app = Arc::new(App::new(
                     session,
                     proxies[proxy].http.clone(),
-                    direct.clone(),
+                    Some(
+                        direct
+                            .clone()
+                            .unwrap_or_else(|| proxies[proxy].media.clone()),
+                    ),
                 ));
                 Slot {
                     id,

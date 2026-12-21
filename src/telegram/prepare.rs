@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    download::Batch,
+    download::{Batch, SharedHold},
     media::{MediaFile, Mode},
     model::{Asset, Details, Kind, Post, Route},
     operation::Operation,
@@ -175,6 +175,136 @@ impl Telegram {
         Some(prepared)
     }
 
+    async fn thumbnail_standalone(&self, item: &Item, document: bool) -> Option<MediaFile> {
+        let cfg = &self.dl.service.cfg;
+        let cover = item.cover.as_ref()?;
+        if document || item.source.asset.kind == Kind::Image || cfg.thumbnail_wait.is_zero() {
+            return None;
+        }
+        let target_name = || {
+            let mut s = String::with_capacity(50);
+            let mut buf = [0u8; 36];
+            s.push_str(
+                item.source
+                    .asset
+                    .asset_id
+                    .hyphenated()
+                    .encode_lower(&mut buf),
+            );
+            s.push_str("_thumbnail.jpg");
+            s
+        };
+        if let Some(cached) = self.thumbnails.get(&cover.asset_id) {
+            let mut file = (*cached).clone();
+            file.filename = target_name();
+            return Some(file);
+        }
+        let in_flight = self.in_flight_thumbs.lock().get(&cover.asset_id).cloned();
+        if let Some(mut rx) = in_flight
+            && let Ok(Ok(done)) = timeout(cfg.thumbnail_wait, rx.wait_for(|v| v.is_some())).await
+            && let Some(mut file) = done.as_ref().and_then(|v| v.clone())
+        {
+            file.filename = target_name();
+            return Some(file);
+        }
+        let src = self.dl.service.assets.get_id(cover.asset_id).ok()?;
+        let prepared = timeout(cfg.thumbnail_wait, async {
+            let mut file = self
+                .dl
+                .fetch_cover(&src, COVER_PREFETCH_LIMIT, cfg.thumbnail_wait)
+                .await?;
+            file.filename = target_name();
+            self.images.prepare(file, Mode::Thumbnail).await.ok()
+        })
+        .await
+        .ok()
+        .flatten()?;
+        if let Ok(ttl) = (cover.expires_at - chrono::Utc::now()).to_std() {
+            let until = tokio::time::Instant::now() + ttl.min(cfg.cache_ttl);
+            self.thumbnails
+                .insert_key(cover.asset_id, Arc::new(prepared.clone()), until);
+        }
+        Some(prepared)
+    }
+
+    pub(super) async fn prepare_streamed(
+        &self,
+        item: &Item,
+        document: bool,
+        op: &Operation,
+        stream: &mpsc::UnboundedSender<Prepared>,
+    ) -> Result<(Prepared, SharedHold)> {
+        let kind = item.source.asset.kind;
+        let max = if kind == Kind::Image {
+            0
+        } else {
+            self.dl.service.cfg.upload_max
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel::<MediaFile>();
+        let download = async {
+            let result = self
+                .dl
+                .stream_shared(item.source.clone(), max, op, &tx)
+                .await;
+            drop(tx);
+            result
+        };
+        let announcements = async {
+            let (first, thumb) = {
+                let thumbnail = self.thumbnail_standalone(item, document);
+                tokio::pin!(thumbnail);
+                tokio::select! {
+                    thumb = &mut thumbnail => (rx.recv().await, thumb),
+                    file = rx.recv() => {
+                        let grace = timeout(Duration::from_millis(50), &mut thumbnail).await;
+                        (file, grace.ok().flatten())
+                    }
+                }
+            };
+            let mut next = first;
+            while let Some(file) = next {
+                if !jpeg_document(kind, document, &file) && !file.data.failed() {
+                    let _ = stream.send(Prepared {
+                        kind,
+                        file,
+                        thumbnail: thumb.clone(),
+                        width: 0,
+                        height: 0,
+                    });
+                }
+                next = rx.recv().await;
+            }
+            Ok::<_, Error>(thumb)
+        };
+        let ((downloaded, hold), thumbnail) = tokio::try_join!(download, announcements)?;
+        let mut file = downloaded.file;
+        if kind == Kind::Image && !document {
+            file = self.images.prepare(file, Mode::Photo).await?;
+        } else if jpeg_document(kind, document, &file) {
+            file = self
+                .images
+                .prepare(file, Mode::Document)
+                .await
+                .map_err(|_| {
+                    Error::new(
+                        "image_conversion_failed",
+                        "Unsupported or corrupt Telegram document image",
+                        502,
+                    )
+                })?;
+        }
+        Ok((
+            Prepared {
+                file,
+                kind,
+                thumbnail,
+                width: downloaded.width,
+                height: downloaded.height,
+            },
+            hold,
+        ))
+    }
+
     pub(super) async fn prepare(
         &self,
         batch: &Batch<'_>,
@@ -273,7 +403,9 @@ impl Telegram {
         for (route, indices) in groups {
             // Never hold more than one identity at once. Unordered completion
             // avoids head-of-line stalls, the index restores album order.
-            let mut batch = self.dl.batch(route).await?;
+            let sources: Vec<&crate::model::Source> =
+                indices.iter().map(|&i| &*plan.items[i].source).collect();
+            let mut batch = self.dl.batch_for_sources(route, &sources).await?;
             let group = loop {
                 let lease = &batch;
                 let result = stream::iter(indices.iter().copied())

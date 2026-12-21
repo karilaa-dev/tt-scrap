@@ -7,12 +7,16 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::Semaphore;
 
 pub const METADATA_LIMIT: usize = 16 << 20;
+const MEDIA_SHARDS: usize = 4;
 pub const BROWSER: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 static CRYPTO: LazyLock<Arc<rustls::crypto::CryptoProvider>> = LazyLock::new(|| {
@@ -72,6 +76,36 @@ pub fn client_builder(proxy: &str, connections: usize) -> Result<ClientBuilder> 
     Ok(client_builder_raw(proxy, connections)?.use_preconfigured_tls(tls))
 }
 
+fn client_builder_raw_reqwest(proxy: &str, connections: usize) -> reqwest::Result<ClientBuilder> {
+    let _ = &*CRYPTO;
+    let mut tls = rustls::ClientConfig::builder_with_provider(CRYPTO.clone())
+        .with_safe_default_protocol_versions()
+        .expect("default TLS protocol versions")
+        .with_root_certificates(root_certs())
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let mut builder = Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(300))
+        .pool_max_idle_per_host(connections)
+        .http2_initial_stream_window_size(Some(4 << 20))
+        .http2_initial_connection_window_size(Some(16 << 20))
+        .http2_max_frame_size(Some(64 << 10))
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .use_preconfigured_tls(tls);
+    if !proxy.is_empty() {
+        builder = builder.proxy(Proxy::all(proxy)?);
+    }
+    Ok(builder)
+}
+
 pub fn client(proxy: &str, connections: usize) -> Result<Client> {
     Ok(client_builder(proxy, connections)?.build()?)
 }
@@ -119,12 +153,52 @@ impl OriginKey for BorrowedOrigin<'_> {
     }
 }
 
+struct ClientSpec {
+    proxy: String,
+    connections: usize,
+}
+
+impl ClientSpec {
+    fn build(&self) -> reqwest::Result<Client> {
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut builder = client_builder_raw_reqwest(&self.proxy, self.connections)?;
+        #[cfg(not(test))]
+        if self.proxy.is_empty() {
+            builder = builder.dns_resolver(Arc::new(PublicDns));
+        }
+        builder.build()
+    }
+}
+
+struct TransportShard {
+    client: Mutex<Option<Client>>,
+    in_flight: AtomicUsize,
+}
+
+struct TransportShardGuard {
+    shards: Arc<[TransportShard]>,
+    index: usize,
+}
+
+impl Drop for TransportShardGuard {
+    fn drop(&mut self) {
+        self.shards[self.index]
+            .in_flight
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// The idle connection limit in reqwest does not limit in-flight downloads.
 /// Share per-origin permits across a route's clients and hold them until the
 /// response is consumed or dropped, including through redirects and retries.
+/// Media transports additionally spread concurrent streams across `MEDIA_SHARDS`
+/// lazily-initialized clients (preferring Shard 0 when idle) so multi-MB video
+/// bursts to the same CDN host do not bottleneck on one HTTP/2 TCP tunnel while
+/// idle/reserve accounts and proxies pay zero unused client memory.
 #[derive(Clone)]
 pub struct Transport {
-    client: Client,
+    shards: Arc<[TransportShard]>,
+    spec: Option<Arc<ClientSpec>>,
     limit: usize,
     origins: Arc<Mutex<HashMap<OwnedOrigin, Arc<Semaphore>>>>,
 }
@@ -132,7 +206,11 @@ pub struct Transport {
 impl Transport {
     pub fn new(client: Client, limit: usize) -> Self {
         Self {
-            client,
+            shards: Arc::from([TransportShard {
+                client: Mutex::new(Some(client)),
+                in_flight: AtomicUsize::new(0),
+            }]),
+            spec: None,
             limit,
             origins: Arc::default(),
         }
@@ -142,17 +220,81 @@ impl Transport {
         Ok(Self::new(client(proxy, limit)?, limit))
     }
 
-    /// Open a transport for upstream media fetches. Direct (non-proxied)
-    /// transports enforce public-IP DNS resolution in non-test builds so
-    /// untrusted media URLs or redirects cannot reach internal addresses.
-    pub fn open_media(proxy: &str, limit: usize) -> Result<Self> {
-        #[cfg_attr(test, allow(unused_mut))]
-        let mut builder = client_builder(proxy, limit)?;
-        #[cfg(not(test))]
-        if proxy.is_empty() {
-            builder = builder.dns_resolver(Arc::new(PublicDns));
+    fn open_lazy(proxy: &str, limit: usize, count: usize) -> Result<Self> {
+        // Validate proxy syntax eagerly at startup so invalid configuration
+        // always fails closed before serving traffic.
+        if !proxy.is_empty() {
+            let _ = Proxy::all(proxy).map_err(|_| Error::unavailable("Invalid proxy address"))?;
         }
-        Ok(Self::new(builder.build()?, limit))
+        let count = count.max(1);
+        let per_shard = (limit / count).max(8);
+        let mut shards = Vec::with_capacity(count);
+        for _ in 0..count {
+            shards.push(TransportShard {
+                client: Mutex::new(None),
+                in_flight: AtomicUsize::new(0),
+            });
+        }
+        Ok(Self {
+            shards: shards.into(),
+            spec: Some(Arc::new(ClientSpec {
+                proxy: proxy.to_owned(),
+                connections: per_shard,
+            })),
+            limit,
+            origins: Arc::default(),
+        })
+    }
+
+    /// Open a single-client transport with public-IP DNS enforcement for API
+    /// routes that must keep one warm connection per proxy.
+    pub fn open_media_single(proxy: &str, limit: usize) -> Result<Self> {
+        Self::open_lazy(proxy, limit, 1)
+    }
+
+    /// Open a lazily-sharded transport for upstream media fetches. Direct
+    /// (non-proxied) transports enforce public-IP DNS resolution in non-test
+    /// builds so untrusted media URLs or redirects cannot reach internal
+    /// addresses.
+    pub fn open_media(proxy: &str, limit: usize) -> Result<Self> {
+        Self::open_lazy(proxy, limit, limit.clamp(1, MEDIA_SHARDS))
+    }
+
+    fn client_for(&self, index: usize) -> reqwest::Result<Client> {
+        let mut slot = self.shards[index].client.lock();
+        if let Some(client) = slot.as_ref() {
+            return Ok(client.clone());
+        }
+        let spec = self
+            .spec
+            .as_ref()
+            .expect("uninitialized shard requires a client spec");
+        let built = spec.build()?;
+        *slot = Some(built.clone());
+        Ok(built)
+    }
+
+    fn pick_shard(&self) -> TransportShardGuard {
+        let mut best_idx = 0usize;
+        let mut best_load = usize::MAX;
+        for (i, shard) in self.shards.iter().enumerate() {
+            let load = shard.in_flight.load(Ordering::Acquire);
+            if load == 0 {
+                best_idx = i;
+                break;
+            }
+            if load < best_load {
+                best_load = load;
+                best_idx = i;
+            }
+        }
+        self.shards[best_idx]
+            .in_flight
+            .fetch_add(1, Ordering::AcqRel);
+        TransportShardGuard {
+            shards: self.shards.clone(),
+            index: best_idx,
+        }
     }
 
     fn slots(&self, url: &Url) -> Arc<Semaphore> {
@@ -186,14 +328,16 @@ impl Transport {
         &self,
         build: impl FnOnce(&Client) -> reqwest::RequestBuilder,
     ) -> reqwest::Result<Response> {
-        let request = build(&self.client).build()?;
+        let shard = self.pick_shard();
+        let client = self.client_for(shard.index)?;
+        let request = build(&client).build()?;
         let permit = self
             .slots(request.url())
             .acquire_owned()
             .await
             .expect("transport slots stay open");
-        let mut response = self.client.execute(request).await?;
-        response.extensions_mut().insert(Arc::new(permit));
+        let mut response = client.execute(request).await?;
+        response.extensions_mut().insert(Arc::new((permit, shard)));
         Ok(response)
     }
 }
@@ -669,5 +813,27 @@ mod tests {
             &Url::parse("https://scontent.cdninstagram.com/a.jpg").unwrap(),
             true
         ));
+    }
+
+    #[test]
+    fn media_transport_fans_concurrent_streams_across_shards_and_reuses_shard_zero() {
+        let transport = Transport::open_media("", 16).unwrap();
+        assert_eq!(transport.shards.len(), MEDIA_SHARDS);
+        let g0 = transport.pick_shard();
+        assert_eq!(g0.index, 0);
+        drop(g0);
+        // Idle reuse stays pinned to Shard 0.
+        let g0 = transport.pick_shard();
+        let g1 = transport.pick_shard();
+        let g2 = transport.pick_shard();
+        let g3 = transport.pick_shard();
+        assert_eq!([g0.index, g1.index, g2.index, g3.index], [0, 1, 2, 3]);
+        drop((g0, g1, g2, g3));
+        assert!(
+            transport
+                .shards
+                .iter()
+                .all(|s| s.in_flight.load(Ordering::Acquire) == 0)
+        );
     }
 }

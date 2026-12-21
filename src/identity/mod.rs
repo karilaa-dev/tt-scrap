@@ -63,6 +63,7 @@ struct Proxy {
     id: i64,
     address: String,
     http: Transport,
+    media: Transport,
 }
 struct ProxyState {
     health: Health,
@@ -200,6 +201,15 @@ impl Pool {
                 .set_origins(origin);
         }
     }
+    #[cfg(test)]
+    pub fn first_id(&self) -> Option<String> {
+        self.shared
+            .schedule
+            .lock()
+            .slots
+            .first()
+            .map(|s| s.id.to_string())
+    }
     pub fn clients(&self) -> Vec<Transport> {
         self.shared.proxies.iter().map(|p| p.http.clone()).collect()
     }
@@ -214,7 +224,48 @@ impl Pool {
             return Some(MediaRoute::Direct);
         }
         Some(MediaRoute::Proxy(
-            self.shared.proxies[s.slots[index].proxy].http.clone(),
+            self.shared.proxies[s.slots[index].proxy].media.clone(),
+        ))
+    }
+
+    /// Resolve a TikTok identity's CDN media transport without locking its
+    /// exclusive API lease (`busy`), while still enforcing pool readiness and
+    /// identity/proxy cooldowns.
+    pub fn media_route(&self, id: &str) -> Result<MediaRoute> {
+        if !self.ready() {
+            return Err(Error::unavailable("The identity pool is unavailable."));
+        }
+        let uuid = Uuid::parse_str(id)
+            .map_err(|_| Error::upstream("The requested identity is unavailable."))?;
+        let s = self.shared.schedule.lock();
+        if !s.connected {
+            return Err(Error::unavailable(
+                "The identity pool is reconnecting to its database.",
+            ));
+        }
+        if !s.writable {
+            return Err(Error::unavailable(
+                "The identity pool cannot save its state.",
+            ));
+        }
+        let &index = s
+            .by_id
+            .get(&uuid)
+            .ok_or_else(|| Error::upstream("The requested identity is unavailable."))?;
+        let e = &s.slots[index];
+        let now = Utc::now().timestamp_millis();
+        if e.health.cooldown_until > now || s.proxies[e.proxy].health.cooldown_until > now {
+            return Err(Error::new(
+                "upstream_rate_limited",
+                "All eligible identities are temporarily cooling down.",
+                429,
+            ));
+        }
+        if self.shared.cfg.data_only {
+            return Ok(MediaRoute::Direct);
+        }
+        Ok(MediaRoute::Proxy(
+            self.shared.proxies[e.proxy].media.clone(),
         ))
     }
     pub fn addresses(&self) -> Vec<String> {

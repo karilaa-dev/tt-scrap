@@ -194,10 +194,10 @@ async fn warm_shards_opens_idle_connections_and_skips_recently_used() {
     assert_eq!(HOLD, 4096);
     let get_me = client.urls.as_ref().unwrap().get_me.clone();
     warm_shards(&client.pool, &get_me, client.started, true).await;
-    assert_eq!(hits.load(Ordering::SeqCst), POOL_SHARDS);
+    assert_eq!(hits.load(Ordering::SeqCst), WARM_SHARDS);
     // Recently-warmed shards are skipped on idle sweeps.
     warm_shards(&client.pool, &get_me, client.started, false).await;
-    assert_eq!(hits.load(Ordering::SeqCst), POOL_SHARDS);
+    assert_eq!(hits.load(Ordering::SeqCst), WARM_SHARDS);
 }
 
 #[tokio::test]
@@ -276,18 +276,19 @@ fn pick_shard_pins_sequential_to_shard_zero_and_fans_out_bursts() {
         assert_eq!(g.index, 0);
     }
 
-    // Concurrent picks fan out across idle shards 0, 1, 2, 3.
-    let g0 = client.pick_shard();
-    let g1 = client.pick_shard();
-    let g2 = client.pick_shard();
-    let g3 = client.pick_shard();
-    assert_eq!([g0.index, g1.index, g2.index, g3.index], [0, 1, 2, 3]);
+    // Concurrent picks fan out across all 8 idle shards.
+    let mut guards = Vec::new();
+    for expected in 0..POOL_SHARDS {
+        let g = client.pick_shard();
+        assert_eq!(g.index, expected);
+        guards.push(g);
+    }
 
     // Dropping shard 0 makes the next pick immediately prefer shard 0 again.
-    drop(g0);
+    guards.remove(0);
     let g_next = client.pick_shard();
     assert_eq!(g_next.index, 0);
-    drop((g1, g2, g3, g_next));
+    drop((guards, g_next));
     assert!(
         client
             .pool

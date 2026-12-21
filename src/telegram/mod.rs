@@ -199,21 +199,11 @@ impl Telegram {
     async fn streamed(&self, plan: Plan, op: &Operation, event: &mut Event) -> Result<Response> {
         let item = &plan.items[0];
         let (tx, mut rx) = mpsc::unbounded_channel::<Prepared>();
-        let download = async {
-            let mut batch = self.dl.batch(item.source.route.clone()).await?;
-            loop {
-                let result = self
-                    .prepare(&batch, item, plan.document, op, Some(&tx))
-                    .await;
-                if let Some(done) = batch.complete(result, op) {
-                    break done;
-                }
-            }
-        };
+        let download = self.prepare_streamed(item, plan.document, op, &tx);
         tokio::pin!(download);
         let mut upload = None;
         let mut current: Option<(Buffer, oneshot::Sender<()>)> = None;
-        let prepared = loop {
+        let (prepared, _shared_hold) = loop {
             tokio::select! {
                 biased;
                 Some(start) = rx.recv() => {
@@ -250,8 +240,10 @@ impl Telegram {
                 result = &mut download => break result?,
             }
         };
-        // The batch future has returned. Its identity and transfer permits
-        // are released before a final block can reach Telegram.
+        // The shared download task has already dropped its batch (identity and
+        // transfer permits) before publishing `done`. `_shared_hold` keeps the
+        // already-resident buffer shareable for staggered burst callers until
+        // this upload finishes, then drops it immediately.
         event.stage = "upload";
         event.attempts += 1;
         let call = match (current, upload) {

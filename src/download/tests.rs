@@ -237,3 +237,175 @@ async fn streamed_delivery_skips_range_probe_for_single_continuous_get() {
     test_support::close(&platform).await;
     t.close().await;
 }
+
+#[tokio::test]
+async fn stream_shared_coalesces_concurrent_burst_and_survives_leader_cancel() {
+    let Some(t) = TestDb::new().await else {
+        return;
+    };
+    let data = Bytes::from(mp4::fixture(256 << 10));
+    let expected = data.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (c, g) = (calls.clone(), gate.clone());
+    let server = Server::new(Router::new().fallback(move || {
+        let data = data.clone();
+        let (c, g) = (c.clone(), g.clone());
+        async move {
+            c.fetch_add(1, Ordering::SeqCst);
+            let half = data.len() / 2;
+            let first = data.slice(..half);
+            let second = data.slice(half..);
+            let stream = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(first);
+                g.notified().await;
+                yield Ok::<_, std::io::Error>(second);
+            };
+            (
+                [
+                    ("content-type", "video/mp4"),
+                    ("content-length", data.len().to_string().as_str()),
+                ],
+                Body::from_stream(stream),
+            )
+                .into_response()
+        }
+    }))
+    .await;
+    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    let dl = Downloader::new(platform.clone()).unwrap();
+    let src = fixture(&dl, &server.url, Kind::Video);
+
+    let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
+    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+    let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
+
+    let d1 = dl.clone();
+    let s1 = src.clone();
+    let mut leader = tokio::spawn(async move {
+        let op = Operation::default();
+        d1.stream_shared(s1, 0, &op, &tx1).await
+    });
+    let d2 = dl.clone();
+    let s2 = src.clone();
+    let w2 = tokio::spawn(async move {
+        let op = Operation::default();
+        d2.stream_shared(s2, 0, &op, &tx2).await
+    });
+    let d3 = dl.clone();
+    let s3 = src.clone();
+    let w3 = tokio::spawn(async move {
+        let op = Operation::default();
+        d3.stream_shared(s3, 0, &op, &tx3).await
+    });
+
+    // Wait until all 3 callers receive the live streaming MediaFile.
+    let f1 = timeout(Duration::from_secs(5), rx1.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let f2 = timeout(Duration::from_secs(5), rx2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let f3 = timeout(Duration::from_secs(5), rx3.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f1.data.same(&f2.data) && f2.data.same(&f3.data));
+
+    // Cancel the leader mid-stream; waiters 2 and 3 must finish cleanly.
+    leader.abort();
+    let _ = (&mut leader).await;
+    drop(f1);
+    gate.notify_waiters();
+
+    let (done2, hold2) = timeout(Duration::from_secs(5), w2)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let (done3, hold3) = timeout(Duration::from_secs(5), w3)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Both waiters read identical complete bytes through take_chunk (non-destructive).
+    for file in [&done2.file, &done3.file] {
+        let mut out = Vec::new();
+        let mut off = 0u64;
+        while off < file.size {
+            let chunk = file.data.take_chunk(off, 16384).await.unwrap();
+            out.extend_from_slice(&chunk);
+            off += chunk.len() as u64;
+        }
+        assert_eq!(out.as_slice(), expected.as_ref());
+    }
+    drop((f2, f3, done2, done3, hold2, hold3));
+    assert!(dl.in_flight.lock().is_empty());
+    assert_eq!(dl.store.used(), 0);
+    test_support::close(&platform).await;
+    t.close().await;
+}
+
+#[tokio::test]
+async fn tiktok_non_app_cdn_downloads_run_concurrently_without_exclusive_identity_lease() {
+    let Some(t) = TestDb::new().await else {
+        return;
+    };
+    let data = Bytes::from(mp4::fixture(64 << 10));
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let both_entered = Arc::new(tokio::sync::Barrier::new(2));
+    let (a, p, b) = (active.clone(), peak.clone(), both_entered.clone());
+    let server = Server::new(Router::new().fallback(move || {
+        let data = data.clone();
+        let (a, p, b) = (a.clone(), p.clone(), b.clone());
+        async move {
+            let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+            p.fetch_max(cur, Ordering::SeqCst);
+            b.wait().await;
+            a.fetch_sub(1, Ordering::SeqCst);
+            ([("content-type", "video/mp4")], data).into_response()
+        }
+    }))
+    .await;
+    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    let dl = Downloader::new(platform.clone()).unwrap();
+    let identity_id = platform.tt.first_id().unwrap();
+    let route = Route::TikTok {
+        identity: identity_id,
+        user_agent: "fixture-ua".into(),
+        referer: "https://www.tiktok.com/".into(),
+    };
+    let batch_reg = platform.assets.batch(route);
+    let a1 = batch_reg.register(
+        vec![format!("{}/vid1", server.url)],
+        Kind::Video,
+        "v1.mp4".into(),
+        0,
+        1,
+    );
+    let a2 = batch_reg.register(
+        vec![format!("{}/vid2", server.url)],
+        Kind::Video,
+        "v2.mp4".into(),
+        1,
+        1,
+    );
+    let s1 = platform.assets.get_id(a1.asset_id).unwrap();
+    let s2 = platform.assets.get_id(a2.asset_id).unwrap();
+    let op = Operation::default();
+    let (r1, r2) = timeout(Duration::from_secs(5), async {
+        tokio::join!(dl.asset(&s1, &op), dl.asset(&s2, &op))
+    })
+    .await
+    .unwrap();
+    r1.unwrap();
+    r2.unwrap();
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+    test_support::close(&platform).await;
+    t.close().await;
+}

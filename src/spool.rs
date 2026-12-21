@@ -457,19 +457,28 @@ fn read_segment_one(segments: &[Segment], offset: u64, limit: usize, hint: &mut 
     seg.data.slice(rel..rel + take)
 }
 
+enum Discard<'a> {
+    All,
+    Tracker(Option<&'a Mp4StreamTracker>),
+}
+
 fn take_segment_one(
     segments: &mut [Segment],
     offset: u64,
     limit: usize,
     hint: &mut usize,
     reclaimed: &mut usize,
-    discard_all: bool,
-    tracker: Option<&Mp4StreamTracker>,
+    any_reclaimed: &mut bool,
+    discard: Discard<'_>,
 ) -> Bytes {
     let idx = find_segment(segments, offset, *hint);
+    let discard_all = matches!(discard, Discard::All);
     if discard_all {
         while *reclaimed < idx {
-            segments[*reclaimed].data = Bytes::new();
+            if !segments[*reclaimed].data.is_empty() {
+                segments[*reclaimed].data = Bytes::new();
+                *any_reclaimed = true;
+            }
             *reclaimed += 1;
         }
     }
@@ -478,12 +487,15 @@ fn take_segment_one(
     let take = (seg.data.len() - rel).min(limit);
     let finished_seg = rel + take == seg.data.len();
     *hint = if finished_seg { idx + 1 } else { idx };
-    if finished_seg
-        && (discard_all || tracker.is_some_and(|t| t.is_discardable(seg.start, seg.end)))
-    {
+    let can_discard = match discard {
+        Discard::All => true,
+        Discard::Tracker(t) => t.is_some_and(|t| t.is_discardable(seg.start, seg.end)),
+    };
+    if finished_seg && can_discard {
         if *reclaimed == idx {
             *reclaimed = idx + 1;
         }
+        *any_reclaimed = true;
         let full = std::mem::take(&mut seg.data);
         if rel == 0 {
             full
@@ -547,6 +559,8 @@ struct State {
     mp4: Option<Mp4StreamTracker>,
     read_hint: usize,
     reclaimed: usize,
+    any_reclaimed: bool,
+    shared: bool,
     sealed: bool,
     verified: bool,
     failed: bool,
@@ -653,7 +667,7 @@ impl Writer {
     /// uploaded `mdat` payload segments for sole-consumer Telegram uploads.
     pub(crate) fn enable_mp4_streaming(&self) {
         let mut s = self.buffer.0.state.lock();
-        if s.expected.is_some() && matches!(s.backing, Backing::Writable(_)) {
+        if !s.shared && s.expected.is_some() && matches!(s.backing, Backing::Writable(_)) {
             s.mp4 = Some(Mp4StreamTracker::default());
         }
     }
@@ -677,12 +691,12 @@ impl Writer {
                     backing,
                     mp4,
                     read_hint,
-                    reclaimed,
+                    any_reclaimed,
                     ..
                 } = &mut *s;
                 match backing {
                     Backing::Writable(m) => {
-                        let has_reclaimed = *reclaimed > 0;
+                        let has_reclaimed = *any_reclaimed;
                         if has_reclaimed && m.ready.len() >= MAX_MEMORY_SEGMENTS {
                             let empty_prefix =
                                 m.ready.iter().take_while(|seg| seg.data.is_empty()).count();
@@ -956,6 +970,20 @@ impl Buffer {
         }
     }
 
+    /// Mark this buffer for multi-reader sharing, disabling destructive MP4
+    /// `mdat` chunk reclamation so every concurrent reader receives bytes from
+    /// offset 0 through EOF. Returns `false` if any segment was already
+    /// reclaimed or the transfer failed.
+    pub(crate) fn try_share(&self) -> bool {
+        let mut s = self.0.state.lock();
+        if s.any_reclaimed || s.failed {
+            return false;
+        }
+        s.shared = true;
+        s.mp4 = None;
+        true
+    }
+
     fn try_read_chunk(&self, offset: u64, limit: usize, mode: ReadMode) -> Result<ChunkStep> {
         let mut s = self.0.state.lock();
         if s.failed {
@@ -973,12 +1001,19 @@ impl Buffer {
             mp4,
             read_hint,
             reclaimed,
+            any_reclaimed,
+            shared,
             verified,
             ..
         } = &mut *s;
+        let effective = if *shared && matches!(mode, ReadMode::Take) {
+            ReadMode::Single
+        } else {
+            mode
+        };
         match backing {
             Backing::Ready(mem) => {
-                let bytes = match mode {
+                let bytes = match effective {
                     ReadMode::Exact => {
                         read_segments_exact(&mem.segments, offset, n, mem.reservation.as_ref())
                     }
@@ -995,8 +1030,8 @@ impl Buffer {
                                 n,
                                 read_hint,
                                 reclaimed,
-                                true,
-                                None,
+                                any_reclaimed,
+                                Discard::All,
                             )
                         } else {
                             read_segment_one(&mem.segments, offset, n, read_hint)
@@ -1006,7 +1041,7 @@ impl Buffer {
                 Ok(ChunkStep::Ready(bytes))
             }
             Backing::Writable(m) => {
-                let bytes = match mode {
+                let bytes = match effective {
                     ReadMode::Exact => {
                         read_segments_exact(&m.ready, offset, n, Some(&m.reservation))
                     }
@@ -1017,8 +1052,8 @@ impl Buffer {
                         n,
                         read_hint,
                         reclaimed,
-                        false,
-                        mp4.as_ref(),
+                        any_reclaimed,
+                        Discard::Tracker(mp4.as_ref()),
                     ),
                 };
                 Ok(ChunkStep::Ready(bytes))
@@ -1449,5 +1484,52 @@ mod tests {
             w.buffer.chunk(0, total as usize).await.unwrap().as_ref(),
             expected.as_slice()
         );
+    }
+
+    #[tokio::test]
+    async fn shared_buffer_disables_reclaim_for_concurrent_readers_and_rejects_late_share_after_reclaim()
+     {
+        let data = crate::media::mp4::fixture(64 << 10);
+        let total = data.len() as u64;
+        let store = Store::new(&Config::fixture());
+
+        // Case 1: sharing before any chunk is reclaimed lets two concurrent
+        // take_chunk consumers read every byte cleanly and verify MP4 dimensions.
+        let w = store.open(Some(total)).await.unwrap();
+        w.enable_mp4_streaming();
+        assert!(w.buffer.try_share());
+        w.write(0, Bytes::from(data.clone())).await.unwrap();
+        w.seal().unwrap();
+        assert_eq!(
+            crate::media::mp4::dimensions(&w.buffer).await.unwrap(),
+            (1280, 720)
+        );
+        w.verify().unwrap();
+        for _ in 0..2 {
+            let mut out = Vec::new();
+            let mut off = 0u64;
+            while off < total {
+                let chunk = w.buffer.take_chunk(off, 8192).await.unwrap();
+                out.extend_from_slice(&chunk);
+                off += chunk.len() as u64;
+            }
+            assert_eq!(out, data);
+        }
+        drop(w);
+        assert_eq!(store.used(), 0);
+
+        // Case 2: once sole-consumer take_chunk has reclaimed an mdat segment,
+        // try_share must refuse late joiners instead of handing them missing bytes.
+        let w2 = store.open(Some(total)).await.unwrap();
+        w2.enable_mp4_streaming();
+        w2.write(0, Bytes::from(data.clone())).await.unwrap();
+        let mut off = 0u64;
+        while off < total {
+            let chunk = w2.buffer.take_chunk(off, 8192).await.unwrap();
+            off += chunk.len() as u64;
+        }
+        assert!(!w2.buffer.try_share());
+        drop(w2);
+        assert_eq!(store.used(), 0);
     }
 }
