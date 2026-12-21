@@ -167,12 +167,61 @@ async fn telegram_confirmation_requires_a_single_valid_response_and_never_replay
             .call(&op, name, Fields::new(), vec![upload(42)], None)
             .await
             .unwrap();
-        let reply = Response::collect(vec![res]).unwrap();
+        let reply = Response::collect(vec![res.accept()]).unwrap();
         let t = op.finish(reply.status, reply.outcome, "").unwrap();
         assert_eq!(t.delivery_state, state, "{name}");
         assert_eq!(t.safe_to_retry, safe, "{name}");
         assert_eq!(count.load(Ordering::SeqCst), n + 1, "{name}");
     }
+}
+
+#[tokio::test]
+async fn rejected_reply_for_a_failed_download_cannot_poison_its_replacement() {
+    let mut cfg = Config::fixture();
+    let writer = crate::spool::Store::new(&cfg)
+        .open(Some(HOLD))
+        .await
+        .unwrap();
+    let buffer = writer.buffer.clone();
+    let writer = Arc::new(Mutex::new(Some(writer)));
+    let server = Server::new(Router::new().fallback(move |r: Request| {
+        let writer = writer.clone();
+        async move {
+            if r.uri().path() == "/botfixture/old" {
+                // Fail the source before the early reply. All bytes are still
+                // withheld, so no bytes from the failed spool are required.
+                drop(writer.lock().take());
+                return (StatusCode::BAD_REQUEST, r#"{"ok":false,"error_code":400}"#);
+            }
+            to_bytes(r.into_body(), 65536).await.unwrap();
+            (StatusCode::OK, r#"{"ok":true}"#)
+        }
+    }))
+    .await;
+    cfg.bot_token = "fixture".into();
+    cfg.telegram_url = server.url.clone();
+    let client = Client::new(Arc::new(cfg)).unwrap();
+    let op = budget();
+    let mut first = upload(HOLD);
+    first.file.data = buffer.clone();
+    let (_release, hold) = oneshot::channel();
+    let stale = client
+        .call(&op, "old", Fields::new(), vec![first], Some(hold))
+        .await
+        .unwrap();
+    assert!(buffer.failed());
+    assert_eq!(stale.call.ack, Acknowledgement::Rejected);
+    drop(stale);
+    assert!(op.retry("media"));
+    let replacement = client
+        .call(&op, "new", Fields::new(), vec![upload(HOLD)], None)
+        .await
+        .unwrap();
+    let reply = Response::collect(vec![replacement.accept()]).unwrap();
+    let terminal = op.finish(reply.status, reply.outcome, "").unwrap();
+    assert_eq!(terminal.attempt, 2);
+    assert_eq!(terminal.delivery_state, Delivery::Confirmed);
+    assert!(!terminal.safe_to_retry);
 }
 
 #[tokio::test]
@@ -259,6 +308,7 @@ async fn premature_telegram_success_before_tail_commit_is_rejected_while_early_4
         )
         .await
         .unwrap();
+    let call = call.accept();
     assert_eq!(call.ack, Acknowledgement::Rejected);
     assert_eq!(call.status, 400);
     let reply = Response::collect(vec![call]).unwrap();

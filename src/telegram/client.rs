@@ -102,6 +102,25 @@ impl Call {
     }
 }
 
+/// A streamed request can receive a rejection while its source fails. Only
+/// the owner of the current upload can decide that this reply still applies.
+#[must_use]
+pub(super) struct PendingReply<'op> {
+    op: &'op Operation,
+    call: Call,
+}
+
+impl PendingReply<'_> {
+    pub(super) fn accept(self) -> Call {
+        match self.call.ack {
+            Acknowledgement::Confirmed => self.op.confirm(),
+            Acknowledgement::Rejected => self.op.reject(),
+            Acknowledgement::Uncertain => {}
+        }
+        self.call
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Acknowledgement {
     Confirmed,
@@ -337,14 +356,14 @@ impl Client {
             .map_err(|_| failed("Telegram upload failed before a response"))
     }
 
-    pub async fn call(
+    pub async fn call<'op>(
         &self,
-        op: &Operation,
+        op: &'op Operation,
         method: &'static str,
         fields: Fields,
         uploads: Vec<Upload>,
         hold: Option<oneshot::Receiver<()>>,
-    ) -> Result<Call> {
+    ) -> Result<PendingReply<'op>> {
         if self.cfg.bot_token.is_empty() {
             return Err(Error::unavailable("Telegram delivery is not configured"));
         }
@@ -438,23 +457,21 @@ impl Client {
             };
             let meta = EnvelopeMeta::parse(&body);
             let ack = meta.acknowledgement(status);
-            match ack {
-                Acknowledgement::Confirmed if !tail_committed.load(Ordering::Acquire) => {
-                    return Err(failed(
-                        "Telegram responded before upload verification completed",
-                    ));
-                }
-                Acknowledgement::Confirmed => op.confirm(),
-                Acknowledgement::Rejected => op.reject(),
-                Acknowledgement::Uncertain => {}
+            if ack == Acknowledgement::Confirmed && !tail_committed.load(Ordering::Acquire) {
+                return Err(failed(
+                    "Telegram responded before upload verification completed",
+                ));
             }
-            Ok(Call {
-                method,
-                status,
-                body,
-                mime,
-                error_code: meta.error_code.unwrap_or(0),
-                ack,
+            Ok(PendingReply {
+                op,
+                call: Call {
+                    method,
+                    status,
+                    body,
+                    mime,
+                    error_code: meta.error_code.unwrap_or(0),
+                    ack,
+                },
             })
         })
         .await

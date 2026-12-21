@@ -14,7 +14,7 @@ use crate::{
     validation::{Fields, TelegramRequest},
 };
 pub use client::Response;
-use client::{Call, Client, Upload};
+use client::{Call, Client, PendingReply, Upload};
 use plan::Plan;
 use prepare::Prepared;
 use serde_json::{Value, json};
@@ -102,9 +102,9 @@ struct StreamingUpload<F> {
     request: std::pin::Pin<Box<F>>,
 }
 
-async fn upload_response<F: Future<Output = Result<Call>>>(
+async fn upload_response<'op, F: Future<Output = Result<PendingReply<'op>>>>(
     upload: &mut Option<StreamingUpload<F>>,
-) -> Result<Call> {
+) -> Result<PendingReply<'op>> {
     match upload {
         Some(active) => active.request.as_mut().await,
         None => std::future::pending().await,
@@ -169,21 +169,22 @@ impl Telegram {
                     plan.document,
                     None,
                 )
-                .await?;
+                .await?
+                .accept();
             event.record(&call);
             return Response::collect(vec![call]);
         }
         self.albums(plan, prepared, op, event).await
     }
 
-    async fn single(
+    async fn single<'op>(
         &self,
-        op: &Operation,
+        op: &'op Operation,
         item: Prepared,
         mut fields: Fields,
         document: bool,
         hold: Option<oneshot::Receiver<()>>,
-    ) -> Result<Call> {
+    ) -> Result<PendingReply<'op>> {
         let (field, method) = match (document, item.kind) {
             (true, _) => ("document", "sendDocument"),
             (false, Kind::Video) => ("video", "sendVideo"),
@@ -249,14 +250,8 @@ impl Telegram {
                     }
                     event.stage = Stage::Upload;
                     event.attempts += 1;
-                    let call = result?;
-                    if call.confirmed() {
-                        return Err(Error::new(
-                            "telegram_network_error",
-                            "Telegram responded before upload verification completed",
-                            502,
-                        ));
-                    }
+                    // A confirmed reply requires the tail release below.
+                    let call = result?.accept();
                     event.record(&call);
                     return Response::collect(vec![call]);
                 }
@@ -280,7 +275,8 @@ impl Telegram {
                 self.single(op, prepared, plan.fields, plan.document, None)
                     .await?
             }
-        };
+        }
+        .accept();
         event.record(&call);
         Response::collect(vec![call])
     }
@@ -362,7 +358,8 @@ impl Telegram {
             let call = self
                 .client
                 .call(op, "sendMediaGroup", parameters, uploads, None)
-                .await?;
+                .await?
+                .accept();
             event.record(&call);
             let ok = call.confirmed();
             calls.push(call);
