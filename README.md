@@ -19,6 +19,10 @@ make build
 ./bin/tt-scrap
 ```
 
+For Telegram delivery, use the same `BOT_TOKEN` as tt-bot and tt-stats. Leave it empty to disable delivery. If using a custom Bot API server, set `TELEGRAM_API_BASE_URL` in all three apps. When tt-stats reads the scraper tables, point its `DB_URL` at the same database and match `SCRAP_DB_SCHEMA` (default `public`). Each service can use its own database role.
+
+Existing configurations can keep `TELEGRAM_BOT_TOKEN` and `DB_SCHEMA` as aliases for `BOT_TOKEN` and `SCRAP_DB_SCHEMA`. Process settings override the file even when using an alias. Within each source, the new name wins.
+
 Instagram uses the app backend by default. Mount a private session manifest or directory to seed accounts. The legacy method and optional fallback require `RAPIDAPI_KEY`. See [Instagram setup](docs/instagram-app.md).
 
 ## API
