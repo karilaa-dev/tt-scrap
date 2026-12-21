@@ -204,11 +204,7 @@ impl Pool {
             state: verified.state,
             proxy,
             ip,
-            cookies: if verified.cookies {
-                c.cookies.map(Arc::new)
-            } else {
-                None
-            },
+            cookies: verified.origin.retained_cookies(c.cookies),
             ..Default::default()
         };
         let pool = self.clone();
@@ -286,11 +282,7 @@ impl Pool {
                 return Err(login_error("account_mismatch"));
             }
             row.auth = verified.auth;
-            row.cookies = if verified.cookies {
-                c.cookies.map(Arc::new)
-            } else {
-                None
-            };
+            row.cookies = verified.origin.retained_cookies(c.cookies);
             row.device = Some(verified.device);
             row.state = verified.state;
             row.revive();

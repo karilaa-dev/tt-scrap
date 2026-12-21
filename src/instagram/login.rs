@@ -127,13 +127,28 @@ fn encrypt(password: &str, encoded: &str, id: u8, now: i64) -> Result<String> {
     ))
 }
 
+pub(super) enum SessionOrigin {
+    BrowserCookies,
+    Password,
+}
+
+impl SessionOrigin {
+    /// Browser credentials may only be saved with the session they verified.
+    pub(super) fn retained_cookies(self, input: Option<Value>) -> Option<Arc<Value>> {
+        match self {
+            Self::BrowserCookies => input.map(Arc::new),
+            Self::Password => None,
+        }
+    }
+}
+
 pub struct Verified {
     pub auth: String,
     pub username: String,
     pub user_id: String,
     pub device: Device,
     pub state: State,
-    pub cookies: bool,
+    pub(super) origin: SessionOrigin,
 }
 
 pub async fn authenticate(
@@ -158,7 +173,7 @@ pub async fn authenticate(
                         auth,
                         device.clone(),
                         State::default(),
-                        true,
+                        SessionOrigin::BrowserCookies,
                     )
                     .await
                     {
@@ -184,7 +199,7 @@ pub async fn authenticate(
             auth,
             session.device,
             session.state,
-            false,
+            SessionOrigin::Password,
         )
         .await?;
         if expected.is_some_and(|id| id != verified.user_id) {
@@ -202,7 +217,7 @@ async fn verify(
     auth: String,
     device: Device,
     mut state: State,
-    cookies: bool,
+    origin: SessionOrigin,
 ) -> Result<Verified> {
     let invalid = || login_error("session_check_failed");
     let url = Url::parse(&format!(
@@ -255,8 +270,37 @@ async fn verify(
         user_id,
         device,
         state,
-        cookies,
+        origin,
     })
+}
+
+enum Challenge<'a> {
+    None,
+    TwoStep(String),
+    Totp(&'a str),
+}
+
+impl<'a> Challenge<'a> {
+    fn from_reply(reply: &'a Reply) -> Result<Self> {
+        if !matches!(reply.status, 200 | 400) {
+            return Ok(Self::None);
+        }
+        if let Some(context) = bloks::two_step(&reply.value) {
+            return Ok(Self::TwoStep(context));
+        }
+        if reply.value["two_factor_required"] != true {
+            return Ok(Self::None);
+        }
+        let info = &reply.value["two_factor_info"];
+        if info["totp_two_factor_on"] != true {
+            return Err(login_error("unsupported_two_factor"));
+        }
+        info["two_factor_identifier"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(Self::Totp)
+            .ok_or_else(|| login_error("unsupported_two_factor"))
+    }
 }
 
 struct Login<'a> {
@@ -554,40 +598,37 @@ impl<'a> Login<'a> {
         };
         let (key, id) = self.prepare(&c.username).await?;
         let encrypted = encrypt(&c.password, &key, id, Utc::now().timestamp())?;
-        let mut r = self
+        let reply = self
             .bloks("async_action", PASSWORD, self.login_params(c, encrypted))
             .await?;
-        if matches!(r.status, 200 | 400) {
-            let key = || {
-                totp_secret
-                    .as_ref()
-                    .ok_or_else(|| login_error("unsupported_two_factor"))
-            };
-            if let Some(context) = bloks::two_step(&r.value) {
-                r = self.two_step(context, key()?).await?;
-            } else if r.value["two_factor_required"] == true {
-                let info = &r.value["two_factor_info"];
-                if info["totp_two_factor_on"] != true {
-                    return Err(login_error("unsupported_two_factor"));
-                }
-                let id = info["two_factor_identifier"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| login_error("unsupported_two_factor"))?;
-                let form = signed(
-                    json!({"username":c.username,"verification_method":"3","two_factor_identifier":id,"device_id":self.device.android_id,
-                    "phone_id":self.device.family_device_id,"guid":self.device.device_id,"verification_code":totp(key()?,Utc::now().timestamp()),"trust_this_device":"0"}),
-                );
-                r = self
-                    .post(
-                        false,
-                        "/api/v1/accounts/two_factor_login/",
-                        form,
-                        HeaderMap::new(),
-                    )
-                    .await?;
+        let key = || {
+            totp_secret
+                .as_ref()
+                .ok_or_else(|| login_error("unsupported_two_factor"))
+        };
+        let r = match Challenge::from_reply(&reply)? {
+            Challenge::None => reply,
+            Challenge::TwoStep(context) => self.two_step(context, key()?).await?,
+            Challenge::Totp(id) => {
+                let form = signed(json!({
+                    "username": c.username,
+                    "verification_method": "3",
+                    "two_factor_identifier": id,
+                    "device_id": self.device.android_id,
+                    "phone_id": self.device.family_device_id,
+                    "guid": self.device.device_id,
+                    "verification_code": totp(key()?, Utc::now().timestamp()),
+                    "trust_this_device": "0",
+                }));
+                self.post(
+                    false,
+                    "/api/v1/accounts/two_factor_login/",
+                    form,
+                    HeaderMap::new(),
+                )
+                .await?
             }
-        }
+        };
         let r = r.ok()?;
         let mut auth = header(&r.headers, "ig-set-authorization").trim().to_owned();
         if auth.starts_with("IGT:2:") {
