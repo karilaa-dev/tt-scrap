@@ -2,7 +2,7 @@
 
 ## instagrapi
 
-The Instagram CAA request fields, device registration and two-factor flow were adapted using instagrapi as a reference and verified against the development phone. instagrapi is not a runtime dependency.
+The previous service used instagrapi as a reference for the Instagram CAA request fields, device registration and two-factor flow. The Rust port retains those adaptations. It does not depend on instagrapi at runtime.
 
 Source: https://github.com/subzeroid/instagrapi (commit 1265dff41ec43e08b5ccf3aea31c1b5185302fae).
 
@@ -30,7 +30,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-## uTLS
+## Rust dependencies
+
+The [locked dependency list](Cargo.lock) records the exact crate versions. The HTTP stack uses Tokio, Axum, Hyper, reqwest and rustls. Media processing uses image, heifer, fast_image_resize and jpeg-encoder. This software is based in part on the work of the Independent JPEG Group. The WebP test fixture includes its [license](tests/fixtures/media/static.webp.LICENSE).
+
+## uTLS in the previous Go implementation
+
+The Rust service uses rustls. The earlier transport notice is retained for attribution.
 
 Source: https://github.com/refraction-networking/utls (commit ff1b50fbbe9a).
 

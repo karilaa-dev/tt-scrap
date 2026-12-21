@@ -2,7 +2,7 @@
 
 Use one 15-second monotonic deadline starting before the bot's own queue. Before each call, subtract elapsed time and reserve one second for the final response. Send the remaining whole milliseconds, up to 14000. Stop when only the reserve remains. Enforce the local deadline while transmitting and while the server finishes cleanup.
 
-Send the ordinary authenticated request with these headers on TikTok resolution, extraction, music or Telegram delivery. The [OpenAPI contract](../openapi.json) defines supported paths, limits and response headers.
+Send the ordinary authenticated request with these headers on TikTok resolution, extraction, or Telegram delivery. The [OpenAPI contract](../openapi.json) defines supported paths, limits and response headers.
 
 ```http
 X-TT-Operation-Budget-Ms: 14000

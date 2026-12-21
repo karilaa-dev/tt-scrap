@@ -1,0 +1,595 @@
+[
+  {
+    "name": "tiktok-video",
+    "input": {
+      "author": {
+        "unique_id": " username "
+      },
+      "statistics": {
+        "play_count": 9007199254740993,
+        "digg_count": 0
+      },
+      "music": {
+        "title": "a song",
+        "author": "artist",
+        "duration": 80,
+        "cover_medium": {
+          "url_list": [
+            "https://cdn.example/cover.jpg"
+          ]
+        },
+        "play_url": {
+          "url_list": [
+            "https://cdn.example/song.mp3"
+          ]
+        }
+      },
+      "video": {
+        "duration": 1901,
+        "origin_cover": {
+          "url_list": [
+            "https://cdn.example/origin.jpg"
+          ]
+        },
+        "play_addr": {
+          "width": 720,
+          "height": 1280,
+          "url_list": [
+            "https://cdn.example/vid.mp4"
+          ]
+        }
+      }
+    },
+    "expected": {
+      "extraction_id": "<extraction>",
+      "platform": "tiktok",
+      "source_id": "1234567890123456789",
+      "source_url": "https://www.tiktok.com/@x/video/1234567890123456789",
+      "resolved_url": "https://www.tiktok.com/@x/video/1234567890123456789",
+      "creator_username": "username",
+      "content_type": "video",
+      "cover": {
+        "asset_id": "<asset>",
+        "kind": "cover",
+        "position": 0,
+        "download_url": "/v1/assets/<asset>",
+        "filename": "1234567890123456789_cover.jpg",
+        "content_type": null,
+        "expires_at": "<expiry>"
+      },
+      "width": 720,
+      "height": 1280,
+      "duration_seconds": 1,
+      "likes": 0,
+      "views": 9007199254740993,
+      "media": [
+        {
+          "asset_id": "<asset>",
+          "kind": "video",
+          "position": 0,
+          "download_url": "/v1/assets/<asset>",
+          "filename": "1234567890123456789.mp4",
+          "content_type": "video/mp4",
+          "expires_at": "<expiry>"
+        }
+      ],
+      "music": {
+        "title": "a song",
+        "author": "artist",
+        "duration_seconds": 80,
+        "cover": {
+          "asset_id": "<asset>",
+          "kind": "cover",
+          "position": 0,
+          "download_url": "/v1/assets/<asset>",
+          "filename": "1234567890123456789_music_cover.jpg",
+          "content_type": null,
+          "expires_at": "<expiry>"
+        },
+        "audio": {
+          "asset_id": "<asset>",
+          "kind": "audio",
+          "position": 0,
+          "download_url": "/v1/assets/<asset>",
+          "filename": "1234567890123456789.mp3",
+          "content_type": "audio/mpeg",
+          "expires_at": "<expiry>"
+        }
+      },
+      "expires_at": "<expiry>"
+    }
+  },
+  {
+    "name": "tiktok-slides",
+    "input": {
+      "image_post_info": {
+        "images": [
+          {
+            "display_image": {
+              "url_list": [
+                "https://cdn.example/one.jpg"
+              ]
+            }
+          },
+          {},
+          {
+            "owner_watermark_image": {
+              "url_list": [
+                "https://cdn.example/two.jpg"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "expected": {
+      "extraction_id": "<extraction>",
+      "platform": "tiktok",
+      "source_id": "1234567890123456789",
+      "source_url": "https://www.tiktok.com/@x/video/1234567890123456789",
+      "resolved_url": "https://www.tiktok.com/@x/video/1234567890123456789",
+      "creator_username": null,
+      "content_type": "slideshow",
+      "cover": null,
+      "width": null,
+      "height": null,
+      "duration_seconds": null,
+      "likes": null,
+      "views": null,
+      "media": [
+        {
+          "asset_id": "<asset>",
+          "kind": "image",
+          "position": 0,
+          "download_url": "/v1/assets/<asset>",
+          "filename": "1234567890123456789_1.jpg",
+          "content_type": null,
+          "expires_at": "<expiry>"
+        },
+        {
+          "asset_id": "<asset>",
+          "kind": "image",
+          "position": 2,
+          "download_url": "/v1/assets/<asset>",
+          "filename": "1234567890123456789_3.jpg",
+          "content_type": null,
+          "expires_at": "<expiry>"
+        }
+      ],
+      "music": null,
+      "expires_at": "<expiry>"
+    }
+  },
+  {
+    "name": "instagram-photo",
+    "input": {
+      "media_type": 1,
+      "image_versions2": {
+        "candidates": [
+          {
+            "width": 640,
+            "height": 800,
+            "url": "https://cdn.example/p.jpg"
+          }
+        ]
+      },
+      "user": {
+        "username": "creator"
+      },
+      "clips_metadata": {
+        "original_sound_info": {
+          "original_audio_title": "Original",
+          "ig_artist": {
+            "username": "artist"
+          },
+          "progressive_download_url": "https://cdn.example/audio.mp3"
+        }
+      }
+    },
+    "expected": {
+      "extraction_id": "<extraction>",
+      "platform": "instagram",
+      "method": "app",
+      "source_id": "DYm5N7px50o",
+      "source_url": "https://www.instagram.com/p/DYm5N7px50o/",
+      "resolved_url": "https://www.instagram.com/p/DYm5N7px50o/",
+      "creator_username": "creator",
+      "content_type": "image",
+      "cover": {
+        "asset_id": "<asset>",
+        "kind": "cover",
+        "position": 0,
+        "download_url": "/v1/assets/<asset>",
+        "filename": "DYm5N7px50o_cover.jpg",
+        "content_type": null,
+        "expires_at": "<expiry>"
+      },
+      "width": 640,
+      "height": 800,
+      "duration_seconds": null,
+      "likes": null,
+      "views": null,
+      "comments": null,
+      "music": {
+        "title": "Original",
+        "author": "artist",
+        "duration_seconds": 0,
+        "cover": null,
+        "audio": null
+      },
+      "caption": null,
+      "created_at": null,
+      "third_party_download_eligible": null,
+      "media": [
+        {
+          "position": 0,
+          "media_type": "image",
+          "quality": "640x800",
+          "width": 640,
+          "height": 800,
+          "duration_seconds": null,
+          "asset": {
+            "asset_id": "<asset>",
+            "kind": "image",
+            "position": 0,
+            "download_url": "/v1/assets/<asset>",
+            "filename": "DYm5N7px50o.jpg",
+            "content_type": null,
+            "expires_at": "<expiry>"
+          },
+          "thumbnail": {
+            "asset_id": "<asset>",
+            "kind": "thumbnail",
+            "position": 0,
+            "download_url": "/v1/assets/<asset>",
+            "filename": "DYm5N7px50o_thumbnail.jpg",
+            "content_type": null,
+            "expires_at": "<expiry>"
+          }
+        }
+      ],
+      "expires_at": "<expiry>"
+    }
+  },
+  {
+    "name": "instagram-carousel",
+    "input": {
+      "media_type": 8,
+      "carousel_media": [
+        {
+          "media_type": 1,
+          "image_versions2": {
+            "candidates": [
+              {
+                "width": 640,
+                "height": 800,
+                "url": "https://cdn.example/p.jpg"
+              }
+            ]
+          }
+        },
+        {
+          "media_type": 2,
+          "video_versions": [
+            {
+              "width": 720,
+              "height": 1280,
+              "url": "https://cdn.example/v.mp4"
+            }
+          ],
+          "video_duration": 5.11
+        }
+      ],
+      "carousel_media_count": 2,
+      "caption": {
+        "text": "fixture"
+      },
+      "comment_count": 3,
+      "like_count": "100"
+    },
+    "expected": {
+      "extraction_id": "<extraction>",
+      "platform": "instagram",
+      "method": "app",
+      "source_id": "DYm5N7px50o",
+      "source_url": "https://www.instagram.com/p/DYm5N7px50o/",
+      "resolved_url": "https://www.instagram.com/p/DYm5N7px50o/",
+      "creator_username": null,
+      "content_type": "carousel",
+      "cover": {
+        "asset_id": "<asset>",
+        "kind": "cover",
+        "position": 0,
+        "download_url": "/v1/assets/<asset>",
+        "filename": "DYm5N7px50o_cover.jpg",
+        "content_type": null,
+        "expires_at": "<expiry>"
+      },
+      "width": null,
+      "height": null,
+      "duration_seconds": null,
+      "likes": 100,
+      "views": null,
+      "comments": 3,
+      "music": null,
+      "caption": "fixture",
+      "created_at": null,
+      "third_party_download_eligible": null,
+      "media": [
+        {
+          "position": 0,
+          "media_type": "image",
+          "quality": "640x800",
+          "width": 640,
+          "height": 800,
+          "duration_seconds": null,
+          "asset": {
+            "asset_id": "<asset>",
+            "kind": "image",
+            "position": 0,
+            "download_url": "/v1/assets/<asset>",
+            "filename": "DYm5N7px50o_1.jpg",
+            "content_type": null,
+            "expires_at": "<expiry>"
+          },
+          "thumbnail": {
+            "asset_id": "<asset>",
+            "kind": "thumbnail",
+            "position": 0,
+            "download_url": "/v1/assets/<asset>",
+            "filename": "DYm5N7px50o_1_thumbnail.jpg",
+            "content_type": null,
+            "expires_at": "<expiry>"
+          }
+        },
+        {
+          "position": 1,
+          "media_type": "video",
+          "quality": "720x1280",
+          "width": 720,
+          "height": 1280,
+          "duration_seconds": 6,
+          "asset": {
+            "asset_id": "<asset>",
+            "kind": "video",
+            "position": 1,
+            "download_url": "/v1/assets/<asset>",
+            "filename": "DYm5N7px50o_2.mp4",
+            "content_type": "video/mp4",
+            "expires_at": "<expiry>"
+          },
+          "thumbnail": null
+        }
+      ],
+      "expires_at": "<expiry>"
+    }
+  },
+  {
+    "name": "instagram-reel",
+    "input": {
+      "id": "3902057773219159336_123",
+      "code": "DYm5N7px50o",
+      "media_type": 2,
+      "user": {
+        "username": "creator"
+      },
+      "caption": {
+        "text": "An example Reel"
+      },
+      "taken_at": 1750000000,
+      "like_count": 0,
+      "play_count": 12345678901,
+      "comment_count": 12,
+      "video_duration": 12.3,
+      "is_third_party_downloads_eligible": false,
+      "image_versions2": {
+        "candidates": [
+          {
+            "width": 320,
+            "height": 180,
+            "url": "https://cdn.example/small.jpg"
+          },
+          {
+            "width": 1280,
+            "height": 720,
+            "url": "https://cdn.example/cover.jpg"
+          }
+        ]
+      },
+      "video_versions": [
+        {
+          "width": 640,
+          "height": 360,
+          "bandwidth": 9000000,
+          "type": 102,
+          "url": "https://cdn.example/small.mp4"
+        },
+        {
+          "width": 1280,
+          "height": 720,
+          "bandwidth": 1000000,
+          "type": 101,
+          "url": "https://cdn.example/medium.mp4"
+        },
+        {
+          "width": 1280,
+          "height": 720,
+          "bandwidth": 2000000,
+          "type": 101,
+          "url": "https://cdn.example/high.mp4",
+          "fallback": "https://cdn.example/fallback.mp4"
+        }
+      ],
+      "clips_metadata": {
+        "music_info": {
+          "music_asset_info": {
+            "title": "Track",
+            "display_artist": "Artist",
+            "duration_in_ms": 180000,
+            "progressive_download_url": "https://cdn.example/audio.m4a",
+            "cover_artwork_uri": "https://cdn.example/music.jpg"
+          }
+        }
+      }
+    },
+    "expected": {
+      "extraction_id": "<extraction>",
+      "platform": "instagram",
+      "method": "app",
+      "source_id": "DYm5N7px50o",
+      "source_url": "https://www.instagram.com/p/DYm5N7px50o/",
+      "resolved_url": "https://www.instagram.com/p/DYm5N7px50o/",
+      "creator_username": "creator",
+      "content_type": "video",
+      "cover": {
+        "asset_id": "<asset>",
+        "kind": "cover",
+        "position": 0,
+        "download_url": "/v1/assets/<asset>",
+        "filename": "DYm5N7px50o_cover.jpg",
+        "content_type": null,
+        "expires_at": "<expiry>"
+      },
+      "width": 1280,
+      "height": 720,
+      "duration_seconds": 13,
+      "likes": 0,
+      "views": 12345678901,
+      "comments": 12,
+      "music": {
+        "title": "Track",
+        "author": "Artist",
+        "duration_seconds": 180,
+        "cover": {
+          "asset_id": "<asset>",
+          "kind": "cover",
+          "position": 0,
+          "download_url": "/v1/assets/<asset>",
+          "filename": "DYm5N7px50o_music_cover.jpg",
+          "content_type": null,
+          "expires_at": "<expiry>"
+        },
+        "audio": null
+      },
+      "caption": "An example Reel",
+      "created_at": "2025-06-15T15:06:40Z",
+      "third_party_download_eligible": false,
+      "media": [
+        {
+          "position": 0,
+          "media_type": "video",
+          "quality": "1280x720",
+          "width": 1280,
+          "height": 720,
+          "duration_seconds": 13,
+          "asset": {
+            "asset_id": "<asset>",
+            "kind": "video",
+            "position": 0,
+            "download_url": "/v1/assets/<asset>",
+            "filename": "DYm5N7px50o.mp4",
+            "content_type": "video/mp4",
+            "expires_at": "<expiry>"
+          },
+          "thumbnail": {
+            "asset_id": "<asset>",
+            "kind": "thumbnail",
+            "position": 0,
+            "download_url": "/v1/assets/<asset>",
+            "filename": "DYm5N7px50o_thumbnail.jpg",
+            "content_type": null,
+            "expires_at": "<expiry>"
+          }
+        }
+      ],
+      "expires_at": "<expiry>"
+    }
+  },
+  {
+    "name": "instagram-legacy",
+    "input": {
+      "owner": {
+        "username": "artist"
+      },
+      "media": [
+        {
+          "url": "https://cdn.example/p.jpg"
+        },
+        {
+          "url": "https://cdn.example/v.mp4",
+          "type": "video",
+          "quality": "HD",
+          "thumbnail": "https://cdn.example/thumb.jpg"
+        }
+      ]
+    },
+    "expected": {
+      "extraction_id": "<extraction>",
+      "platform": "instagram",
+      "method": "legacy",
+      "source_id": "DYm5N7px50o",
+      "source_url": "https://www.instagram.com/p/DYm5N7px50o/",
+      "resolved_url": "https://www.instagram.com/p/DYm5N7px50o/",
+      "creator_username": "artist",
+      "content_type": "carousel",
+      "cover": null,
+      "width": null,
+      "height": null,
+      "duration_seconds": null,
+      "likes": null,
+      "views": null,
+      "comments": null,
+      "music": null,
+      "caption": null,
+      "created_at": null,
+      "third_party_download_eligible": null,
+      "media": [
+        {
+          "position": 0,
+          "media_type": "image",
+          "quality": null,
+          "width": null,
+          "height": null,
+          "duration_seconds": null,
+          "asset": {
+            "asset_id": "<asset>",
+            "kind": "image",
+            "position": 0,
+            "download_url": "/v1/assets/<asset>",
+            "filename": "DYm5N7px50o_1.jpg",
+            "content_type": null,
+            "expires_at": "<expiry>"
+          },
+          "thumbnail": null
+        },
+        {
+          "position": 1,
+          "media_type": "video",
+          "quality": "HD",
+          "width": null,
+          "height": null,
+          "duration_seconds": null,
+          "asset": {
+            "asset_id": "<asset>",
+            "kind": "video",
+            "position": 1,
+            "download_url": "/v1/assets/<asset>",
+            "filename": "DYm5N7px50o_2.mp4",
+            "content_type": "video/mp4",
+            "expires_at": "<expiry>"
+          },
+          "thumbnail": {
+            "asset_id": "<asset>",
+            "kind": "thumbnail",
+            "position": 1,
+            "download_url": "/v1/assets/<asset>",
+            "filename": "DYm5N7px50o_2_thumbnail.jpg",
+            "content_type": null,
+            "expires_at": "<expiry>"
+          }
+        }
+      ],
+      "expires_at": "<expiry>"
+    }
+  }
+]

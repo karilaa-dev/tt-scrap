@@ -32,3 +32,5 @@ coverage.out
 /.state/
 /instagram-accounts.json
 /instagram-accounts/
+
+/target/

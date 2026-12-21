@@ -1,0 +1,15 @@
+{
+  "status":"ok","items":[{
+    "id":"3902057773219159336_123","code":"DYm5N7px50o","media_type":2,
+    "user":{"username":"creator"},"caption":{"text":"An example Reel"},
+    "taken_at":1750000000,"like_count":0,"play_count":12345678901,"comment_count":12,
+    "video_duration":12.3,"is_third_party_downloads_eligible":false,
+    "image_versions2":{"candidates":[{"width":320,"height":180,"url":"https://cdn.example/small.jpg"},{"width":1280,"height":720,"url":"https://cdn.example/cover.jpg"}]},
+    "video_versions":[
+      {"width":640,"height":360,"bandwidth":9000000,"type":102,"url":"https://cdn.example/small.mp4"},
+      {"width":1280,"height":720,"bandwidth":1000000,"type":101,"url":"https://cdn.example/medium.mp4"},
+      {"width":1280,"height":720,"bandwidth":2000000,"type":101,"url":"https://cdn.example/high.mp4","fallback":"https://cdn.example/fallback.mp4"}
+    ],
+    "clips_metadata":{"music_info":{"music_asset_info":{"title":"Track","display_artist":"Artist","duration_in_ms":180000,"progressive_download_url":"https://cdn.example/audio.m4a","cover_artwork_uri":"https://cdn.example/music.jpg"}}}
+  }]
+}
