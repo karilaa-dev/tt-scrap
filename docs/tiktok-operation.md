@@ -2,7 +2,7 @@
 
 Use one 15-second monotonic deadline starting before the bot's own queue. Before each call, subtract elapsed time and reserve one second for the final response. Send the remaining whole milliseconds, up to 14000. Stop when only the reserve remains. Enforce the local deadline while transmitting and while the server finishes cleanup.
 
-Send the ordinary authenticated request with these headers on TikTok resolution, extraction, or Telegram delivery. The [OpenAPI contract](../openapi.json) defines supported paths, limits and response headers.
+Use the headers below with an authenticated POST to `/v1/tiktok/resolutions`, `/v1/tiktok/extractions` or `/v1/tiktok/telegram-deliveries`. The auto-detect routes `/v1/extractions` and `/v1/telegram-deliveries` also accept them. Direct download and Instagram-specific routes reject operation budgets. The [OpenAPI contract](../openapi.json) defines the limits and response headers.
 
 ```http
 X-TT-Operation-Budget-Ms: 14000
@@ -18,7 +18,7 @@ Configure reverse proxies to stream promptly. Read one complete JSON line per ev
 
 The wire fixtures illustrate [success](fixtures/operation-success.ndjson), [timeout before commit](fixtures/operation-timeout.ndjson), [uncertain delivery](fixtures/operation-unknown.ndjson), [rejection](fixtures/operation-rejected.ndjson) and [partial album delivery](fixtures/operation-partial.ndjson). A `delivery_commit` event means the send may become irreversible. Multiple album batches may produce multiple commits.
 
-The terminal boolean `safe_to_retry` describes duplicate safety. Success always sets it to false.
+The terminal boolean `safe_to_retry` describes duplicate safety. Success always sets it to false. Confirmation requires a committed send, a 2xx status and an unambiguous Telegram object with `ok` set to true and no error code. If the reply is missing, malformed or contradictory after commitment, treat the result as unknown or partial. See the [send transitions](state-machines.md#operation-and-delivery-safety).
 
 | `delivery_state` | Meaning | `safe_to_retry` on failure |
 | --- | --- | --- |

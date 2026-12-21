@@ -10,7 +10,7 @@ make check
 
 `make check` checks formatting, the manifest, Clippy warnings and tests, then installs the optimized executable in `bin/`. For a quick development loop, run `cargo test --locked --lib` or select one module with a filter such as `cargo test --locked --lib telegram::`. The suite uses local fixtures and loopback servers. No platform accounts, Telegram tokens, PostgreSQL instance or service configuration are needed.
 
-Pull requests run [CI](.github/workflows/ci.yml). The [publish workflow](.github/workflows/publish.yml) calls those same Rust, Docker and Railpack checks for the release commit on main, version tags and manual runs. Only the publish job can write packages, and it runs after verification succeeds. Keep GitHub Actions database-free.
+Pull requests run [CI](.github/workflows/ci.yml). You can also run CI manually to verify a branch without publishing. The workflow runs `deploy/dokploy/swarm-settings-test.sh` separately from `make check`. The [publish workflow](.github/workflows/publish.yml) calls those same Rust, Docker and Railpack checks for the release commit on main, version tags and manual runs. Only the publish job can write packages, and it runs after verification succeeds. Keep GitHub Actions database-free.
 
 ## Test with PostgreSQL
 
@@ -32,6 +32,8 @@ The [extraction fixtures](tests/fixtures/extractions.json) record synthetic resp
 The HTTP, media and delivery tests bind temporary loopback ports. They use the regular schedulers with synthetic identities and an in-memory Instagram attempt journal. The local [CLI integration test](tests/cli.rs) starts the compiled service in an empty directory with ten synthetic, registered identities. It checks readiness, duplicate ownership, redaction, graceful shutdown and restart.
 
 ## Code map
+
+Start with [architecture and state machines](docs/state-machines.md) to locate the owner, permitted transitions, cleanup behavior and focused tests for a change.
 
 | Area | Entry points |
 | --- | --- |

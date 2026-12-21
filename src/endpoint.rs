@@ -168,11 +168,28 @@ mod tests {
         }
         registered.insert(ASSET);
         assert_eq!(registered, paths.keys().map(String::as_str).collect());
+        let reference = &paths["/v1/tiktok/extractions"]["post"];
         for (path, operation) in paths {
             let endpoint = Endpoint::lookup(path);
             let method = endpoint.methods().unwrap().allow().to_ascii_lowercase();
             assert!(operation[&method].is_object(), "{path}");
-            let content = &operation[&method]["responses"]["200"]["content"];
+            let response = &operation[&method]["responses"]["200"];
+            let content = &response["content"];
+            if endpoint.supports_operation() {
+                assert_eq!(
+                    operation[&method]["parameters"], reference["parameters"],
+                    "{path}"
+                );
+                assert_eq!(
+                    response["headers"], reference["responses"]["200"]["headers"],
+                    "{path}"
+                );
+                assert_eq!(
+                    response["headers"]["X-TT-Operation-Attempt"]["schema"]["maximum"],
+                    crate::operation::MAX_ATTEMPTS,
+                    "{path}",
+                );
+            }
             assert_eq!(
                 endpoint.supports_operation(),
                 content[crate::operation::NDJSON].is_object(),
