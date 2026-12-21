@@ -65,12 +65,42 @@ struct Proxy {
     http: Transport,
     media: Transport,
 }
+
+impl Proxy {
+    fn new(
+        id: i64,
+        address: String,
+        connections: usize,
+    ) -> std::result::Result<Self, &'static str> {
+        Ok(Self {
+            id,
+            http: Transport::open_media_single(&address, connections)
+                .map_err(|_| "invalid proxy settings")?,
+            media: Transport::open_media(&address, connections)
+                .map_err(|_| "invalid proxy settings")?,
+            address,
+        })
+    }
+}
+
 struct ProxyState {
     health: Health,
     version: u64,
     saved: u64,
     next_registration: Instant,
 }
+
+impl ProxyState {
+    fn new(health: Health) -> Self {
+        Self {
+            health,
+            version: 0,
+            saved: 0,
+            next_registration: Instant::now(),
+        }
+    }
+}
+
 struct Slot {
     id: Uuid,
     proxy: usize,
@@ -96,7 +126,64 @@ struct Schedule {
     preparation: Preparation,
 }
 
+type SavedSlot = (Uuid, Session, i64, Health);
+
 impl Schedule {
+    fn new(
+        cfg: &Config,
+        proxies: &[Proxy],
+        states: Vec<ProxyState>,
+        slots: Vec<Option<SavedSlot>>,
+    ) -> std::result::Result<Self, &'static str> {
+        let direct = cfg
+            .data_only
+            .then(|| Transport::open_media("", cfg.connections))
+            .transpose()
+            .map_err(|_| "cannot create media client")?;
+        let slots = slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let proxy = i / SLOTS;
+                let (id, session, assignments, health) =
+                    row.unwrap_or_else(|| (Uuid::new_v4(), Session::fresh(), 0, Health::default()));
+                let registered = session.registered();
+                let app = Arc::new(App::new(
+                    session,
+                    proxies[proxy].http.clone(),
+                    Some(
+                        direct
+                            .clone()
+                            .unwrap_or_else(|| proxies[proxy].media.clone()),
+                    ),
+                ));
+                Slot {
+                    id,
+                    proxy,
+                    ordinal: (i % SLOTS) as i16,
+                    app,
+                    assignments,
+                    health,
+                    registered,
+                    selected: 0,
+                    busy: false,
+                    waiting: 0,
+                }
+            })
+            .collect::<Vec<_>>();
+        Ok(Self {
+            by_id: slots.iter().enumerate().map(|(i, e)| (e.id, i)).collect(),
+            slots,
+            proxies: states,
+            queued: 0,
+            sequence: 0,
+            connected: true,
+            writable: true,
+            dirty: HashMap::new(),
+            preparation: Preparation::idle(proxies.len()),
+        })
+    }
+
     fn select(&self, pinned: Option<usize>) -> Result<Option<usize>> {
         if !self.connected {
             return Err(Error::unavailable(
@@ -175,6 +262,22 @@ impl Pool {
         let (db, schedule, proxies) = timeout(Duration::from_secs(15), Store::open(&cfg))
             .await
             .map_err(|_| "identity database connection failed")??;
+        let pool = Self::from_schedule(cfg, schedule, proxies);
+        *pool.writer.lock() = Some(tokio::spawn(db.run(pool.shared.clone())));
+        Ok(pool)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(cfg: Arc<Config>, origin: &str) -> Arc<Self> {
+        let proxies = vec![Proxy::new(1, String::new(), cfg.connections).unwrap()];
+        let states = vec![ProxyState::new(Health::default())];
+        let schedule = Schedule::new(&cfg, &proxies, states, vec![None; SLOTS]).unwrap();
+        let pool = Self::from_schedule(cfg, schedule, proxies);
+        pool.set_origin(origin);
+        pool
+    }
+
+    fn from_schedule(cfg: Arc<Config>, schedule: Schedule, proxies: Vec<Proxy>) -> Arc<Self> {
         let shared = Arc::new(Shared {
             cfg,
             schedule: Mutex::new(schedule),
@@ -186,12 +289,11 @@ impl Pool {
             save_stop: CancellationToken::new(),
             prepared: Notify::new(),
         });
-        let writer = tokio::spawn(db.run(shared.clone()));
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             shared,
-            writer: Mutex::new(Some(writer)),
+            writer: Mutex::new(None),
             preparation: Mutex::new(None),
-        }))
+        })
     }
     #[cfg(test)]
     pub fn set_origin(&self, origin: &str) {

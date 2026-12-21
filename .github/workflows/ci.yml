@@ -1,29 +1,16 @@
 name: CI
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_call:
 permissions:
   contents: read
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:19
-        env:
-          POSTGRES_USER: scrap_test
-          POSTGRES_PASSWORD: scrap_test
-          POSTGRES_DB: scrap_test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U scrap_test -d scrap_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Install the Rust toolchain
@@ -31,9 +18,8 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
           rustup default 1.100.1
       - run: deploy/dokploy/swarm-settings-test.sh
-      - run: make check
-        env:
-          TIKTOK_APP_TEST_DB_URL: postgresql://scrap_test:scrap_test@127.0.0.1:5432/scrap_test
+      - name: Check Rust and run the offline suite
+        run: make check
   docker:
     runs-on: ubuntu-latest
     steps:

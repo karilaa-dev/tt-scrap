@@ -1,7 +1,7 @@
 CARGO ?= cargo
 CARGO_TARGET_DIR ?= target
 
-.PHONY: build run fmt fmt-check tidy-check vet lint test check bench
+.PHONY: build run fmt fmt-check tidy-check vet lint test test-db check bench
 
 build:
 	$(CARGO) build --locked --release --bin tt-scrap
@@ -28,6 +28,11 @@ lint:
 
 test:
 	$(CARGO) test --locked
+
+test-db:
+	@test -z "$$GITHUB_ACTIONS" || { echo "Database tests are local only" >&2; exit 1; }
+	@test -n "$$TIKTOK_APP_TEST_DB_URL" || { echo "Set TIKTOK_APP_TEST_DB_URL to a disposable local database" >&2; exit 1; }
+	$(CARGO) test --locked -- --ignored
 
 check: fmt-check tidy-check lint test build
 

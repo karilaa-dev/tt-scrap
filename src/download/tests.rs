@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     media::mp4,
-    test_support::{self, Server, TestDb},
+    test_support::{self, Server},
 };
 use axum::{
     Router,
@@ -20,9 +20,6 @@ pub fn fixture(dl: &Downloader, url: &str, kind: Kind) -> Arc<Source> {
 
 #[tokio::test]
 async fn pinned_parallel_ranges_and_single_connection_disk_fallback() {
-    let Some(t) = TestDb::new().await else {
-        return;
-    };
     let data = Bytes::from(mp4::fixture(4 << 20));
     let expected = hex::encode(Sha256::digest(&data));
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -64,7 +61,7 @@ async fn pinned_parallel_ranges_and_single_connection_disk_fallback() {
     }))
     .await;
     for (disk, connections) in [(true, 1), (false, 1), (false, 4)] {
-        let mut cfg = t.cfg.clone();
+        let mut cfg = crate::Config::fixture();
         cfg.download_attempts = 1;
         cfg.connections = connections;
         cfg.retry_delay = Duration::ZERO;
@@ -104,14 +101,11 @@ async fn pinned_parallel_ranges_and_single_connection_disk_fallback() {
         }
         test_support::close(&platform).await;
     }
-    t.close().await;
 }
 
 #[tokio::test]
 async fn unknown_lengths_idle_deadline_and_byte_budgets() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut cfg = crate::Config::fixture();
     let server = Server::new(Router::new().fallback(|uri: Uri| async move {
         if uri.path() == "/headers" {
             sleep(Duration::from_secs(1)).await;
@@ -130,11 +124,11 @@ async fn unknown_lengths_idle_deadline_and_byte_budgets() {
         Body::from_stream(stream).into_response()
     }))
     .await;
-    t.cfg.max_bytes = 1024;
-    t.cfg.download_attempts = 1;
-    t.cfg.idle_timeout = Duration::from_millis(100);
-    t.cfg.header_timeout = Duration::from_millis(100);
-    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    cfg.max_bytes = 1024;
+    cfg.download_attempts = 1;
+    cfg.idle_timeout = Duration::from_millis(100);
+    cfg.header_timeout = Duration::from_millis(100);
+    let platform = test_support::service(cfg, &server.url).await;
     let dl = Downloader::new(platform.clone()).unwrap();
     let op = Operation::default();
     for (path, code) in [
@@ -160,22 +154,19 @@ async fn unknown_lengths_idle_deadline_and_byte_budgets() {
     assert_eq!(result.file.size, 10);
     assert!(result.sha256.is_none());
     test_support::close(&platform).await;
-    t.close().await;
 }
 
 #[tokio::test]
 async fn corrupt_media_wakes_early_consumer_without_final_byte() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut cfg = crate::Config::fixture();
     let server = Server::new(Router::new().fallback(|| async {
         let mut bytes = mp4::fixture(1024);
         bytes.pop();
         Bytes::from(bytes)
     }))
     .await;
-    t.cfg.download_attempts = 1;
-    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    cfg.download_attempts = 1;
+    let platform = test_support::service(cfg, &server.url).await;
     let dl = Downloader::new(platform.clone()).unwrap();
     let op = Operation::default();
     let src = fixture(&dl, &server.url, Kind::Video);
@@ -192,14 +183,11 @@ async fn corrupt_media_wakes_early_consumer_without_final_byte() {
     drop(file);
     assert_eq!(dl.store.used(), 0);
     test_support::close(&platform).await;
-    t.close().await;
 }
 
 #[tokio::test]
 async fn streamed_delivery_skips_range_probe_for_single_continuous_get() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut cfg = crate::Config::fixture();
     let data = Bytes::from(mp4::fixture(2 << 20));
     let expected_len = data.len() as u64;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -217,8 +205,8 @@ async fn streamed_delivery_skips_range_probe_for_single_continuous_get() {
         }
     }))
     .await;
-    t.cfg.parts = 4;
-    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    cfg.parts = 4;
+    let platform = test_support::service(cfg, &server.url).await;
     let dl = Downloader::new(platform.clone()).unwrap();
     let op = Operation::default();
     let src = fixture(&dl, &server.url, Kind::Video);
@@ -236,14 +224,10 @@ async fn streamed_delivery_skips_range_probe_for_single_continuous_get() {
     assert_eq!(range_seen.load(Ordering::SeqCst), 0);
     drop(downloaded);
     test_support::close(&platform).await;
-    t.close().await;
 }
 
 #[tokio::test]
 async fn stream_shared_coalesces_concurrent_burst_and_survives_leader_cancel() {
-    let Some(t) = TestDb::new().await else {
-        return;
-    };
     let data = Bytes::from(mp4::fixture(256 << 10));
     let expected = data.clone();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -273,7 +257,7 @@ async fn stream_shared_coalesces_concurrent_burst_and_survives_leader_cancel() {
         }
     }))
     .await;
-    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    let platform = test_support::service(crate::Config::fixture(), &server.url).await;
     let dl = Downloader::new(platform.clone()).unwrap();
     let src = fixture(&dl, &server.url, Kind::Video);
 
@@ -348,14 +332,10 @@ async fn stream_shared_coalesces_concurrent_burst_and_survives_leader_cancel() {
     assert!(dl.in_flight.lock().is_empty());
     assert_eq!(dl.store.used(), 0);
     test_support::close(&platform).await;
-    t.close().await;
 }
 
 #[tokio::test]
 async fn tiktok_non_app_cdn_downloads_run_concurrently_without_exclusive_identity_lease() {
-    let Some(t) = TestDb::new().await else {
-        return;
-    };
     let data = Bytes::from(mp4::fixture(64 << 10));
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -373,7 +353,7 @@ async fn tiktok_non_app_cdn_downloads_run_concurrently_without_exclusive_identit
         }
     }))
     .await;
-    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    let platform = test_support::service(crate::Config::fixture(), &server.url).await;
     let dl = Downloader::new(platform.clone()).unwrap();
     let identity_id = platform.tt.first_id().unwrap();
     let route = Route::TikTok {
@@ -408,7 +388,6 @@ async fn tiktok_non_app_cdn_downloads_run_concurrently_without_exclusive_identit
     r2.unwrap();
     assert_eq!(peak.load(Ordering::SeqCst), 2);
     test_support::close(&platform).await;
-    t.close().await;
 }
 
 fn budgeted_op(budget_ms: u64, attempt: u8) -> Operation {
@@ -426,9 +405,7 @@ fn budgeted_op(budget_ms: u64, attempt: u8) -> Operation {
 
 #[tokio::test]
 async fn stream_shared_allows_continuous_download_beyond_3s_stall_limit_and_enforces_idle_stalls() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut cfg = crate::Config::fixture();
     let data = Bytes::from(mp4::fixture(64 << 10));
     let expected = data.clone();
     let server = Server::new(Router::new().fallback(move |uri: Uri| {
@@ -481,10 +458,10 @@ async fn stream_shared_allows_continuous_download_beyond_3s_stall_limit_and_enfo
         }
     }))
     .await;
-    t.cfg.download_attempts = 1;
-    t.cfg.idle_timeout = Duration::from_secs(10);
-    t.cfg.download_timeout = Duration::from_secs(20);
-    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    cfg.download_attempts = 1;
+    cfg.idle_timeout = Duration::from_secs(10);
+    cfg.download_timeout = Duration::from_secs(20);
+    let platform = test_support::service(cfg, &server.url).await;
     let dl = Downloader::new(platform.clone()).unwrap();
 
     // Continuous 3.6s download MUST succeed under a 10s budgeted operation.
@@ -517,14 +494,11 @@ async fn stream_shared_allows_continuous_download_beyond_3s_stall_limit_and_enfo
     drop((tx2, rx2));
     assert_eq!(dl.store.used(), 0);
     test_support::close(&platform).await;
-    t.close().await;
 }
 
 #[tokio::test]
 async fn stream_shared_enforces_subscriber_retry_ledgers_and_clears_failed_buffers() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut cfg = crate::Config::fixture();
     let good = Bytes::from(mp4::fixture(128 << 10));
     let mut bad = mp4::fixture(128 << 10);
     bad.truncate(bad.len() - 1);
@@ -569,9 +543,9 @@ async fn stream_shared_enforces_subscriber_retry_ledgers_and_clears_failed_buffe
         }
     }))
     .await;
-    t.cfg.download_attempts = 3;
-    t.cfg.retry_delay = Duration::ZERO;
-    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    cfg.download_attempts = 3;
+    cfg.retry_delay = Duration::ZERO;
+    let platform = test_support::service(cfg, &server.url).await;
     let dl = Downloader::new(platform.clone()).unwrap();
 
     // Case 1: Caller already on attempt 3 of 3 MUST NOT trigger any retry upstream.
@@ -631,14 +605,11 @@ async fn stream_shared_enforces_subscriber_retry_ledgers_and_clears_failed_buffe
     drop((done, hold));
     assert_eq!(dl.store.used(), 0);
     test_support::close(&platform).await;
-    t.close().await;
 }
 
 #[tokio::test]
 async fn tiktok_media_rejects_insecure_redirects_app_host_bypass_and_classifies_errors() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut cfg = crate::Config::fixture();
     assert!(needs_tiktok_lease(&[
         "http://api16-normal.tiktokv.com/aweme/v1/play/".into()
     ]));
@@ -670,8 +641,8 @@ async fn tiktok_media_rejects_insecure_redirects_app_host_bypass_and_classifies_
         }
     }))
     .await;
-    t.cfg.download_attempts = 1;
-    let platform = test_support::service(t.cfg.clone(), &server.url).await;
+    cfg.download_attempts = 1;
+    let platform = test_support::service(cfg, &server.url).await;
     let dl = Downloader::new(platform.clone()).unwrap();
     let identity_id = platform.tt.first_id().unwrap();
     let route = Route::TikTok {
@@ -725,14 +696,11 @@ async fn tiktok_media_rejects_insecure_redirects_app_host_bypass_and_classifies_
         .unwrap();
     assert_eq!(err_block.code, "upstream_extraction_error");
     test_support::close(&platform).await;
-    t.close().await;
 }
 
 #[tokio::test]
 async fn weak_etag_host_cache_records_original_and_final_hosts_across_redirects() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut cfg = crate::Config::fixture();
     let data = Bytes::from(mp4::fixture(2 << 20));
     let range_calls = Arc::new(AtomicUsize::new(0));
     let rc = range_calls.clone();
@@ -761,8 +729,8 @@ async fn weak_etag_host_cache_records_original_and_final_hosts_across_redirects(
     }))
     .await;
 
-    t.cfg.parts = 4;
-    let platform = test_support::service(t.cfg.clone(), &final_server.url).await;
+    cfg.parts = 4;
+    let platform = test_support::service(cfg, &final_server.url).await;
     let dl = Downloader::new(platform.clone()).unwrap();
     let op = Operation::default();
     // Use `localhost` as the initial hostname redirecting to `127.0.0.1` so
@@ -787,5 +755,4 @@ async fn weak_etag_host_cache_records_original_and_final_hosts_across_redirects(
     dl.asset(&src3, &op).await.unwrap();
     assert_eq!(range_calls.load(Ordering::SeqCst), 1);
     test_support::close(&platform).await;
-    t.close().await;
 }

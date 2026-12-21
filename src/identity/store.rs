@@ -209,23 +209,9 @@ impl Store {
             let Json(health) = row
                 .try_get("health")
                 .map_err(|_| "stored proxy health is invalid")?;
-            let http = net::Transport::open_media_single(&address, cfg.connections)
-                .map_err(|_| "invalid proxy settings")?;
-            let media = net::Transport::open_media(&address, cfg.connections)
-                .map_err(|_| "invalid proxy settings")?;
             indexes.insert(id, proxies.len());
-            proxies.push(Proxy {
-                id,
-                address,
-                http,
-                media,
-            });
-            states.push(ProxyState {
-                health,
-                version: 0,
-                saved: 0,
-                next_registration: Instant::now(),
-            });
+            proxies.push(Proxy::new(id, address, cfg.connections)?);
+            states.push(ProxyState::new(health));
         }
         let err = "stored identity has an invalid proxy slot";
         let mut slots = std::iter::repeat_with(|| None)
@@ -266,42 +252,7 @@ impl Store {
             ));
         }
         drop(rows);
-        let direct = cfg
-            .data_only
-            .then(|| net::Transport::open_media("", cfg.connections))
-            .transpose()
-            .map_err(|_| "cannot create media client")?;
-        let slots = slots
-            .into_iter()
-            .enumerate()
-            .map(|(i, row)| {
-                let proxy = i / SLOTS;
-                let (id, session, assignments, health) =
-                    row.unwrap_or_else(|| (Uuid::new_v4(), Session::fresh(), 0, Health::default()));
-                let registered = session.registered();
-                let app = Arc::new(App::new(
-                    session,
-                    proxies[proxy].http.clone(),
-                    Some(
-                        direct
-                            .clone()
-                            .unwrap_or_else(|| proxies[proxy].media.clone()),
-                    ),
-                ));
-                Slot {
-                    id,
-                    proxy,
-                    ordinal: (i % SLOTS) as i16,
-                    app,
-                    assignments,
-                    health,
-                    registered,
-                    selected: 0,
-                    busy: false,
-                    waiting: 0,
-                }
-            })
-            .collect::<Vec<_>>();
+        let schedule = Schedule::new(cfg, &proxies, states, slots)?;
         let token = sqlx::query_scalar(
             "INSERT INTO scrap_ownership(singleton,token) VALUES(true,gen_random_uuid())
             ON CONFLICT(singleton) DO UPDATE SET token=EXCLUDED.token RETURNING token",
@@ -312,17 +263,6 @@ impl Store {
         tx.commit()
             .await
             .map_err(|_| "identity database commit failed")?;
-        let schedule = Schedule {
-            by_id: slots.iter().enumerate().map(|(i, e)| (e.id, i)).collect(),
-            slots,
-            proxies: states,
-            queued: 0,
-            sequence: 0,
-            connected: true,
-            writable: true,
-            dirty: HashMap::new(),
-            preparation: Preparation::idle(proxies.len()),
-        };
         Ok((
             Self {
                 db: Some(db),

@@ -839,8 +839,9 @@ fn main() {
         })
     });
 
-    // Full end-to-end video-to-Telegram benchmark when Postgres is provided
-    if std::env::args().any(|a| a == "--bench")
+    // The end-to-end benchmark is local only, even with an inherited test URL.
+    if std::env::var_os("GITHUB_ACTIONS").is_none()
+        && std::env::args().any(|a| a == "--bench")
         && let Ok(db_url) = std::env::var("TIKTOK_APP_TEST_DB_URL")
         && !db_url.is_empty()
     {

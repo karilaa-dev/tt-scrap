@@ -4,7 +4,7 @@ use crate::{
     model::Route,
     operation::Delivery,
     platform::normalize,
-    test_support::{self, Server, TestDb},
+    test_support::{self, Server},
 };
 use axum::{
     Router,
@@ -82,9 +82,7 @@ fn no_album_has_a_single_item_tail() {
 
 #[tokio::test]
 async fn streaming_upload_overlaps_download_and_observes_early_response() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut cfg = crate::Config::fixture();
     let started = Arc::new(Notify::new());
     let bytes = Bytes::from(mp4::fixture(250_000));
     let expected = bytes.clone();
@@ -140,9 +138,9 @@ async fn streaming_upload_overlaps_download_and_observes_early_response() {
         }
     }))
     .await;
-    t.cfg.telegram_url = mock.url.clone();
-    t.cfg.bot_token = "fixture".into();
-    let s = test_support::service(t.cfg.clone(), &mock.url).await;
+    cfg.telegram_url = mock.url.clone();
+    cfg.bot_token = "fixture".into();
+    let s = test_support::service(cfg, &mock.url).await;
     let dl = Downloader::new(s.clone()).unwrap();
     let tg = Telegram::new(dl.clone()).unwrap();
     let plan = plan(
@@ -171,15 +169,12 @@ async fn streaming_upload_overlaps_download_and_observes_early_response() {
     assert_eq!(dl.store.used(), 0);
     assert!(expected.len() > 250000);
     test_support::close(&s).await;
-    t.close().await;
 }
 
 #[tokio::test]
 async fn documents_preflight_every_item_convert_webp_and_report_partial_delivery() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
-    t.cfg.download_attempts = 1;
+    let mut cfg = crate::Config::fixture();
+    cfg.download_attempts = 1;
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
     let server = Server::new(Router::new().fallback(move |req: Request| {
@@ -214,9 +209,9 @@ async fn documents_preflight_every_item_convert_webp_and_report_partial_delivery
         }
     }))
     .await;
-    t.cfg.telegram_url = server.url.clone();
-    t.cfg.bot_token = "fixture".into();
-    let s = test_support::service(t.cfg.clone(), &server.url).await;
+    cfg.telegram_url = server.url.clone();
+    cfg.bot_token = "fixture".into();
+    let s = test_support::service(cfg, &server.url).await;
     let dl = Downloader::new(s.clone()).unwrap();
     let tg = Telegram::new(dl.clone()).unwrap();
     let mut items = vec![json!({"url":format!("{}/image",server.url)}); 11];
@@ -246,15 +241,12 @@ async fn documents_preflight_every_item_convert_webp_and_report_partial_delivery
     assert!(!terminal.safe_to_retry);
     assert_eq!(dl.store.used(), 0);
     test_support::close(&s).await;
-    t.close().await;
 }
 
 #[tokio::test]
 async fn single_permit_upload_does_not_deadlock_after_failed_streamed_attempt_and_unknown_length_retry()
  {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut cfg = crate::Config::fixture();
     let good_bytes = Bytes::from(mp4::fixture(64 << 10));
     let mut bad_bytes = mp4::fixture(64 << 10);
     bad_bytes.truncate(bad_bytes.len() - 1);
@@ -326,12 +318,12 @@ async fn single_permit_upload_does_not_deadlock_after_failed_streamed_attempt_an
         }
     }))
     .await;
-    t.cfg.telegram_url = server.url.clone();
-    t.cfg.bot_token = "fixture".into();
-    t.cfg.uploads = 1;
-    t.cfg.download_attempts = 2;
-    t.cfg.retry_delay = Duration::ZERO;
-    let s = test_support::service(t.cfg.clone(), &server.url).await;
+    cfg.telegram_url = server.url.clone();
+    cfg.bot_token = "fixture".into();
+    cfg.uploads = 1;
+    cfg.download_attempts = 2;
+    cfg.retry_delay = Duration::ZERO;
+    let s = test_support::service(cfg, &server.url).await;
     let dl = Downloader::new(s.clone()).unwrap();
     let tg = Telegram::new(dl.clone()).unwrap();
     let plan = plan(
@@ -351,14 +343,11 @@ async fn single_permit_upload_does_not_deadlock_after_failed_streamed_attempt_an
     assert_eq!(tg_calls.load(Ordering::SeqCst), 2);
     assert_eq!(dl.store.used(), 0);
     test_support::close(&s).await;
-    t.close().await;
 }
 
 #[tokio::test]
 async fn standalone_thumbnails_coalesce_concurrent_misses_and_account_spool_memory() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut cfg = crate::Config::fixture();
     let cover_bytes =
         Bytes::from_static(include_bytes!("../../tests/fixtures/media/animated.webp"));
     let cover_calls = Arc::new(AtomicUsize::new(0));
@@ -399,10 +388,10 @@ async fn standalone_thumbnails_coalesce_concurrent_misses_and_account_spool_memo
         }
     }))
     .await;
-    t.cfg.telegram_url = server.url.clone();
-    t.cfg.bot_token = "fixture".into();
-    t.cfg.thumbnail_wait = Duration::from_secs(3);
-    let s = test_support::service(t.cfg.clone(), &server.url).await;
+    cfg.telegram_url = server.url.clone();
+    cfg.bot_token = "fixture".into();
+    cfg.thumbnail_wait = Duration::from_secs(3);
+    let s = test_support::service(cfg, &server.url).await;
     let dl = Downloader::new(s.clone()).unwrap();
     let tg = Arc::new(Telegram::new(dl.clone()).unwrap());
     let b = s.assets.batch(Route::Legacy);
@@ -455,5 +444,4 @@ async fn standalone_thumbnails_coalesce_concurrent_misses_and_account_spool_memo
     assert_eq!(cover_calls.load(Ordering::SeqCst), 1);
     assert_eq!(dl.store.used(), 0);
     test_support::close(&s).await;
-    t.close().await;
 }

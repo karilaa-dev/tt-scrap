@@ -43,7 +43,7 @@ Set `MEDIA_MEMORY_BUDGET_MB` for buffered transfers and `IMAGE_MEMORY_BUDGET_MB`
 
 ## Verify
 
-Run `make check`. Set `TIKTOK_APP_TEST_DB_URL` to include PostgreSQL integration tests. See [Contributing](CONTRIBUTING.md) for local test database setup and benchmarks.
+Run `make check` for the same database-free checks as GitHub Actions. Run `make test-db` separately against a disposable local PostgreSQL database to test persistence, ownership and restart. See [Contributing](CONTRIBUTING.md) for setup and benchmarks.
 
 ## Docker and deployment
 

@@ -27,14 +27,12 @@ fn fixture(id: &str) -> Stored {
 
 #[tokio::test]
 async fn independent_slots_priority_and_cancel_safe_update() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
-    t.cfg.active_accounts = 1;
-    t.cfg.account_concurrency = 1;
-    t.cfg.account_downloads = 1;
-    t.cfg.max_queue = 1;
-    let p = Pool::open(Arc::new(t.cfg.clone()), vec![]).await.unwrap();
+    let mut cfg = crate::Config::fixture();
+    cfg.active_accounts = 1;
+    cfg.account_concurrency = 1;
+    cfg.account_downloads = 1;
+    cfg.max_queue = 1;
+    let p = Pool::fixture(Arc::new(cfg), "http://127.0.0.1:1").await;
     for id in ["1", "2"] {
         p.add(fixture(id)).unwrap();
     }
@@ -74,14 +72,12 @@ async fn independent_slots_priority_and_cancel_safe_update() {
     drop(media);
     assert!(p.media("1").await.is_ok());
     p.close().await.unwrap();
-    t.close().await;
 }
 
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn metadata_uses_private_context_and_persists_restrictions() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut t = TestDb::new().await;
     t.cfg.ig_retry_delay = Duration::ZERO;
     let server = Server::new(Router::new().fallback(|uri: Uri, h: HeaderMap| async move {
         assert!(h.contains_key("authorization"));
@@ -144,10 +140,9 @@ fn cookies(id: &str, session: &str) -> Credentials {
 }
 
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn import_verifies_once_preserves_backup_and_stops_on_throttle() {
-    let Some(t) = TestDb::new().await else {
-        return;
-    };
+    let t = TestDb::new().await;
     let count = Arc::new(AtomicUsize::new(0));
     let requests = count.clone();
     let server = Server::new(Router::new().fallback(move |uri: Uri, h: HeaderMap| {
@@ -226,12 +221,11 @@ async fn import_verifies_once_preserves_backup_and_stops_on_throttle() {
 }
 
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn interrupted_metadata_retains_only_explicit_throttles_after_restart() {
     use axum::body::{Body, Bytes};
     use tokio::time::timeout;
-    let Some(t) = TestDb::new().await else {
-        return;
-    };
+    let t = TestDb::new().await;
     let server = Server::new(Router::new().fallback(|uri: Uri| async move {
         let status = if uri.path().contains("/11/") {
             StatusCode::OK

@@ -63,8 +63,33 @@ pub struct Store {
     pub tasks: TaskTracker,
     pending: Mutex<HashMap<String, Health>>,
     flush_lock: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    pub(crate) fixture_attempts: Option<Mutex<Vec<(bool, bool)>>>,
 }
 impl Store {
+    #[cfg(test)]
+    pub(crate) async fn fixture() -> Arc<Self> {
+        // No sockets, even if a test unexpectedly takes a persistence path.
+        // Only the attempt journal is needed for loopback extraction tests.
+        let db = PgPool::connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        db.close().await;
+        Arc::new(Self {
+            fixture_attempts: Some(Mutex::default()),
+            ..Self::new(db)
+        })
+    }
+
+    fn new(db: PgPool) -> Self {
+        Self {
+            db,
+            tasks: TaskTracker::new(),
+            pending: Mutex::default(),
+            flush_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            fixture_attempts: None,
+        }
+    }
+
     pub async fn open(cfg: &Config, seeds: &[Seed]) -> Result<Arc<Self>> {
         let db = PgPoolOptions::new()
             .max_connections(4)
@@ -96,12 +121,7 @@ impl Store {
             query.build().execute(&mut *tx).await.map_err(failed)?;
         }
         tx.commit().await.map_err(failed)?;
-        Ok(Arc::new(Self {
-            db,
-            tasks: TaskTracker::new(),
-            pending: Mutex::default(),
-            flush_lock: tokio::sync::Mutex::new(()),
-        }))
+        Ok(Arc::new(Self::new(db)))
     }
     pub async fn close(&self) -> Result<()> {
         self.tasks.close();
@@ -310,6 +330,12 @@ impl Store {
         legacy: bool,
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        #[cfg(test)]
+        if let Some(attempts) = &self.fixture_attempts {
+            let result = work.await;
+            attempts.lock().push((legacy, result.is_ok()));
+            return result;
+        }
         // Dropping a SQLx query does not guarantee PostgreSQL canceled it.
         // Finish the INSERT before creating the cancellation guard so that
         // its UPDATE cannot run ahead of a still-uncommitted INSERT.

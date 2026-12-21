@@ -2,10 +2,9 @@ use super::*;
 use crate::test_support::TestDb;
 
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn exclusive_ownership_and_pending_state_survive_restart() {
-    let Some(test) = TestDb::new().await else {
-        return;
-    };
+    let test = TestDb::new().await;
     let cfg = Arc::new(test.cfg.clone());
     let p = Pool::open(cfg.clone()).await.unwrap();
     assert_eq!(p.status().target, 10);
@@ -41,11 +40,9 @@ async fn exclusive_ownership_and_pending_state_survive_restart() {
 
 #[tokio::test]
 async fn pinned_waiter_and_cancel_release_queue() {
-    let Some(mut test) = TestDb::new().await else {
-        return;
-    };
-    test.cfg.max_queue = 1;
-    let p = Pool::open(Arc::new(test.cfg.clone())).await.unwrap();
+    let mut cfg = Config::fixture();
+    cfg.max_queue = 1;
+    let p = Pool::fixture(Arc::new(cfg), "http://127.0.0.1:1");
     let mut active = Vec::new();
     for _ in 0..SLOTS {
         active.push(p.acquire(None).await.unwrap());
@@ -62,14 +59,12 @@ async fn pinned_waiter_and_cancel_release_queue() {
     assert_eq!(p.acquire(None).await.unwrap().id.to_string(), id);
     drop(active);
     assert!(p.close().await);
-    test.close().await;
 }
 
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn pool_keeps_newer_checkpoint_while_old_write_waits() {
-    let Some(test) = TestDb::new().await else {
-        return;
-    };
+    let test = TestDb::new().await;
     let p = Pool::open(Arc::new(test.cfg.clone())).await.unwrap();
     let mut tx = test.db.begin().await.unwrap();
     sqlx::query(&format!(
@@ -100,10 +95,9 @@ async fn pool_keeps_newer_checkpoint_while_old_write_waits() {
 }
 
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn owner_token_prevents_writes_after_intervening_process() {
-    let Some(test) = TestDb::new().await else {
-        return;
-    };
+    let test = TestDb::new().await;
     let cfg = Arc::new(test.cfg.clone());
     let p = Pool::open(cfg.clone()).await.unwrap();
     let sql="SELECT pg_terminate_backend(a.pid) FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid
@@ -133,10 +127,9 @@ async fn owner_token_prevents_writes_after_intervening_process() {
 }
 
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn proxy_batches_keep_slot_ownership_and_restore_independent_health() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut t = TestDb::new().await;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("synthetic-routes");
     std::fs::write(&file, "127.0.0.1:2101\n127.0.0.1:2102\n127.0.0.1:2101\n").unwrap();

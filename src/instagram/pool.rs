@@ -83,7 +83,43 @@ impl Pool {
     ) -> Result<Arc<Self>> {
         let seeds = accounts::load(&cfg).map_err(Error::unavailable)?;
         let store = Store::open(&cfg, &seeds).await?;
-        let pool = Arc::new(Self {
+        let pool = Self::new(cfg, routes, endpoints, store);
+        for row in pool.store.load().await? {
+            pool.add(row)?;
+        }
+        Ok(pool)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fixture(cfg: Arc<Config>, origin: &str) -> Arc<Self> {
+        let seeds = accounts::load(&cfg).unwrap();
+        let pool = Self::new(
+            cfg,
+            vec![String::new()],
+            Endpoints::fixture(origin),
+            Store::fixture().await,
+        );
+        for seed in seeds {
+            pool.add(Stored {
+                id: seed.id,
+                auth: seed.authorization,
+                proxy: seed.proxy_url.unwrap_or_default(),
+                device: seed.device,
+                state: seed.session_state.unwrap_or_default(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        pool
+    }
+
+    fn new(
+        cfg: Arc<Config>,
+        routes: Vec<String>,
+        endpoints: Endpoints,
+        store: Arc<Store>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
             waiting: Semaphore::new(cfg.max_queue),
             cfg,
             store,
@@ -92,11 +128,7 @@ impl Pool {
             importing: Arc::default(),
             registry: Mutex::default(),
             changed: Notify::new(),
-        });
-        for row in pool.store.load().await? {
-            pool.add(row)?;
-        }
-        Ok(pool)
+        })
     }
     pub(super) fn add(&self, row: Stored) -> Result<Arc<Account>> {
         if let Some(a) = self.find(&row.id) {

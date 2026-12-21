@@ -1,5 +1,7 @@
 //! Exercise the actual executable from an empty directory. A complete
 //! synthetic pool ensures startup has no reason to contact a real upstream.
+#[cfg(unix)]
+mod support;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
     process::Command,
@@ -36,13 +38,9 @@ async fn missing_secrets_and_bad_healthcheck_port_fail_closed() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn restart_retains_prepared_pool_and_releases_ownership() {
-    let Ok(db_url) = std::env::var("TIKTOK_APP_TEST_DB_URL") else {
-        return;
-    };
-    if db_url.is_empty() {
-        return;
-    }
+    let db_url = support::test_db_url();
     let db = sqlx::PgPool::connect(&db_url).await.unwrap();
     let schema = format!("scrap_cli_{}", Uuid::new_v4().simple());
     let mut tx = db.begin().await.unwrap();
