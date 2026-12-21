@@ -7,6 +7,7 @@ pub use error::{Error, Result};
 pub mod cache;
 mod cookies;
 mod database;
+mod endpoint;
 pub mod identity;
 pub mod model;
 pub mod net;

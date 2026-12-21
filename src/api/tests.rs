@@ -78,7 +78,7 @@ fn authentication_correlation_and_path_redaction() {
         let log = RequestLog::new(
             "id",
             &Method::GET,
-            path,
+            Endpoint::lookup(path),
             Instant::now(),
             CancellationToken::new(),
         );

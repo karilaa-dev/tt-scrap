@@ -112,18 +112,15 @@ impl Active {
 }
 
 pub fn supported(path: &str) -> bool {
-    matches!(
-        path,
-        "/v1/tiktok/resolutions"
-            | "/v1/tiktok/extractions"
-            | "/v1/extractions"
-            | "/v1/tiktok/telegram-deliveries"
-            | "/v1/telegram-deliveries"
-    )
+    crate::endpoint::Endpoint::lookup(path).supports_operation()
 }
 
 impl Operation {
     pub fn parse(headers: &HeaderMap, path: &str, start: Instant) -> Result<Self> {
+        Self::parse_for(headers, supported(path), start)
+    }
+
+    pub(crate) fn parse_for(headers: &HeaderMap, supported: bool, start: Instant) -> Result<Self> {
         let field = |key| {
             headers
                 .get(key)
@@ -134,8 +131,7 @@ impl Operation {
         let budget = field("x-tt-operation-budget-ms")?;
         let attempt = field(ATTEMPT)?;
         let Some(ms) = budget else {
-            if attempt.is_some()
-                || supported(path) && headers.get("accept").is_some_and(|v| v == NDJSON)
+            if attempt.is_some() || supported && headers.get("accept").is_some_and(|v| v == NDJSON)
             {
                 return Err(Error::invalid());
             }
@@ -146,7 +142,7 @@ impl Operation {
             .unwrap_or("1")
             .parse::<u8>()
             .map_err(|_| Error::invalid())?;
-        if !supported(path) || !(1..=15000).contains(&ms) || !(1..=MAX_ATTEMPTS).contains(&n) {
+        if !supported || !(1..=15000).contains(&ms) || !(1..=MAX_ATTEMPTS).contains(&n) {
             return Err(Error::invalid());
         }
         Ok(Self {

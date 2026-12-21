@@ -2,6 +2,7 @@ use super::{Api, bounded};
 use crate::{
     Error, Result,
     download::Downloaded,
+    endpoint::{Action, Endpoint},
     operation::{self, Operation, Progress, Terminal},
     spool::{Buffer, CHUNK},
     validation::Fields,
@@ -40,14 +41,14 @@ impl RequestLog {
     pub fn new(
         id: &str,
         method: &Method,
-        path: &str,
+        endpoint: Endpoint<'_>,
         start: Instant,
         stop: CancellationToken,
     ) -> Self {
         Self {
             id: id.into(),
             method: method.clone(),
-            path: super::route_label(path),
+            path: endpoint.label(),
             start,
             stop,
             phase: ResponsePhase::Pending,
@@ -352,7 +353,7 @@ use bytes::BufMut as _;
 
 pub(super) fn stream(
     api: Arc<Api>,
-    path: String,
+    action: Action,
     fields: Fields,
     op: Operation,
     mut log: RequestLog,
@@ -361,7 +362,7 @@ pub(super) fn stream(
     let request_id = log.id.clone();
     log.phase = ResponsePhase::Ndjson;
     let body = Body::from_stream(async_stream::stream! {
-        let work = bounded(&op, || api.execute(&path, fields, &op));
+        let work = bounded(&op, || api.execute(action, fields, &op));
         tokio::pin!(work);
         let reply = loop {
             tokio::select! {
