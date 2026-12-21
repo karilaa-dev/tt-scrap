@@ -345,3 +345,32 @@ fn streaming_tiktok_parser_bounds_aweme_details_and_play_addr_keys() {
     assert!(aweme.video.play_addrs.len() <= 32);
     assert!(!aweme.video.play_addrs.is_empty());
 }
+
+#[test]
+fn detail_shapes_preserve_numeric_ids_and_validate_after_a_match() {
+    use crate::tiktok::detail;
+    let number = "123456789012345678901234567890";
+    for missing in [
+        "null", "true", "false", "0", "-1", "1.25", number, r#""x""#, "[]", "{}",
+    ] {
+        let json =
+            format!(r#"{{"aweme_id":{number},"image_post_info":{missing},"music":{missing}}}"#);
+        let parsed = detail::parse_aweme(json.as_bytes()).unwrap();
+        assert_eq!(parsed.aweme_id.as_deref(), Some(number));
+        assert!(parsed.music.is_none(), "music = {missing}");
+        assert!(parsed.image_post_info.is_none(), "images = {missing}");
+    }
+    let raw = br#"{"aweme_details":[{"aweme_id":"42","music":{"title":"track"}}, null],"message":"after"}"#;
+    let parsed = detail::parse_envelope_for(raw, "42").unwrap();
+    assert_eq!(parsed.message(), "after");
+    assert_eq!(
+        parsed.into_aweme("42").unwrap().music.unwrap().title,
+        "track"
+    );
+    for broken in [
+        br#"{"aweme_details":[{"aweme_id":"42"}, invalid]}"#.as_slice(),
+        br#"{"aweme_details":[{"aweme_id":"42"}]} {}"#,
+    ] {
+        assert!(detail::parse_envelope_for(broken, "42").is_none());
+    }
+}

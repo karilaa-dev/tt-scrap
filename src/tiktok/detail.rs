@@ -23,6 +23,34 @@ const MAX_BIT_RATES: usize = 64;
 const MAX_SLIDES: usize = 128;
 const MAX_AWEME_DETAILS: usize = 64;
 
+// Optional object and list fields ignore unexpected JSON scalars. Keep the
+// visitors that coerce strings or numbers explicit, with their own rules.
+macro_rules! ignore_scalars {
+    ($fallback:expr) => {
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok($fallback)
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok($fallback)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok($fallback)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok($fallback)
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok($fallback)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok($fallback)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok($fallback)
+        }
+    };
+}
+
 /// Zero-copy JSON object key when unescaped, falling back to an owned `String`
 /// only for keys containing escape sequences.
 struct Key<'de>(Cow<'de, str>);
@@ -51,6 +79,35 @@ impl<'de> Deserialize<'de> for Key<'de> {
         }
         deserializer.deserialize_str(KeyVisitor)
     }
+}
+
+#[derive(PartialEq, Eq)]
+enum ObjectShape {
+    Empty,
+    Fields,
+    Number,
+}
+
+// With arbitrary_precision serde_json presents large numbers as a map with
+// one synthetic key. Only the first key can signal this. Empty music and
+// image-post objects are absent, while empty address objects are retained.
+#[inline]
+fn object_fields<'de, A: MapAccess<'de>>(
+    mut map: A,
+    mut field: impl FnMut(Key<'de>, &mut A) -> Result<(), A::Error>,
+) -> Result<ObjectShape, A::Error> {
+    let Some(first) = map.next_key::<Key<'de>>()? else {
+        return Ok(ObjectShape::Empty);
+    };
+    if first.0 == NUMBER_TOKEN {
+        map.next_value::<IgnoredAny>()?;
+        return Ok(ObjectShape::Number);
+    }
+    field(first, &mut map)?;
+    while let Some(key) = map.next_key::<Key<'de>>()? {
+        field(key, &mut map)?;
+    }
+    Ok(ObjectShape::Fields)
 }
 
 #[inline]
@@ -451,15 +508,9 @@ impl<'de> Deserialize<'de> for OptPlayAddr {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a play_addr object")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
                 let mut addr = PlayAddr::default();
-                let mut first = true;
-                while let Some(key) = map.next_key::<Key<'de>>()? {
-                    if first && key.0.as_ref() == NUMBER_TOKEN {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                        return Ok(OptPlayAddr(None));
-                    }
-                    first = false;
+                let shape = object_fields(map, |key, map| {
                     match key.0.as_ref() {
                         "url_key" => addr.url_key = map.next_value::<OptString>()?.0,
                         "width" => addr.width = map.next_value::<FlexInt>()?.0,
@@ -471,34 +522,15 @@ impl<'de> Deserialize<'de> for OptPlayAddr {
                             let _ = map.next_value::<IgnoredAny>()?;
                         }
                     }
-                }
-                Ok(OptPlayAddr(Some(addr)))
+                    Ok(())
+                })?;
+                Ok(OptPlayAddr((shape != ObjectShape::Number).then_some(addr)))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(OptPlayAddr(None))
             }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptPlayAddr(None))
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptPlayAddr(None))
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptPlayAddr(None))
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptPlayAddr(None))
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(OptPlayAddr(None))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptPlayAddr(None))
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptPlayAddr(None))
-            }
+            ignore_scalars!(OptPlayAddr(None));
         }
         deserializer.deserialize_any(V)
     }
@@ -535,15 +567,9 @@ impl<'de> Deserialize<'de> for OptBitRateEntry {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a bit_rate object")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
                 let mut entry = BitRateEntry::default();
-                let mut first = true;
-                while let Some(key) = map.next_key::<Key<'de>>()? {
-                    if first && key.0.as_ref() == NUMBER_TOKEN {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                        return Ok(OptBitRateEntry(None));
-                    }
-                    first = false;
+                let shape = object_fields(map, |key, map| {
                     match key.0.as_ref() {
                         "is_bytevc1" => entry.is_bytevc1 = map.next_value::<FlexInt>()?.0,
                         "bit_rate" => entry.bit_rate = map.next_value::<FlexInt>()?.0,
@@ -558,37 +584,20 @@ impl<'de> Deserialize<'de> for OptBitRateEntry {
                             let _ = map.next_value::<IgnoredAny>()?;
                         }
                     }
-                }
+                    Ok(())
+                })?;
                 if entry.play_addrs.len() > 1 {
                     entry.play_addrs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 }
-                Ok(OptBitRateEntry(Some(entry)))
+                Ok(OptBitRateEntry(
+                    (shape != ObjectShape::Number).then_some(entry),
+                ))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(OptBitRateEntry(None))
             }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptBitRateEntry(None))
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptBitRateEntry(None))
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptBitRateEntry(None))
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptBitRateEntry(None))
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(OptBitRateEntry(None))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptBitRateEntry(None))
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptBitRateEntry(None))
-            }
+            ignore_scalars!(OptBitRateEntry(None));
         }
         deserializer.deserialize_any(V)
     }
@@ -636,14 +645,13 @@ impl<'de> Deserialize<'de> for BitRateField {
                 Ok(BitRateField::Rate(fast_i64_str(v).unwrap_or(0)))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut first = true;
-                while let Some(key) = map.next_key::<Key<'de>>()? {
-                    if first && key.0.as_ref() == NUMBER_TOKEN {
+                if let Some(first) = map.next_key::<Key<'de>>()? {
+                    if first.0 == NUMBER_TOKEN {
                         let s = map.next_value::<Key<'de>>()?;
                         return Ok(BitRateField::Rate(parse_raw_int(s.0.as_ref())));
                     }
-                    first = false;
-                    let _ = map.next_value::<IgnoredAny>()?;
+                    map.next_value::<IgnoredAny>()?;
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
                 }
                 Ok(BitRateField::Empty)
             }
@@ -724,27 +732,7 @@ impl<'de> Deserialize<'de> for RawVideo {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(RawVideo::default())
             }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(RawVideo::default())
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(RawVideo::default())
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(RawVideo::default())
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(RawVideo::default())
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(RawVideo::default())
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(RawVideo::default())
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(RawVideo::default())
-            }
+            ignore_scalars!(RawVideo::default());
         }
         deserializer.deserialize_any(V)
     }
@@ -791,27 +779,7 @@ impl<'de> Deserialize<'de> for SlideItem {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(SlideItem::default())
             }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(SlideItem::default())
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(SlideItem::default())
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(SlideItem::default())
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(SlideItem::default())
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(SlideItem::default())
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(SlideItem::default())
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(SlideItem::default())
-            }
+            ignore_scalars!(SlideItem::default());
         }
         deserializer.deserialize_any(V)
     }
@@ -842,27 +810,7 @@ impl<'de> Deserialize<'de> for SlideVec {
                 while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
                 Ok(SlideVec(Vec::new()))
             }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(SlideVec(Vec::new()))
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(SlideVec(Vec::new()))
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(SlideVec(Vec::new()))
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(SlideVec(Vec::new()))
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(SlideVec(Vec::new()))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(SlideVec(Vec::new()))
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(SlideVec(Vec::new()))
-            }
+            ignore_scalars!(SlideVec(Vec::new()));
         }
         deserializer.deserialize_any(V)
     }
@@ -883,50 +831,25 @@ impl<'de> Deserialize<'de> for OptImagePostInfo {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("image_post_info object")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut populated = false;
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
                 let mut images = Vec::new();
-                while let Some(key) = map.next_key::<Key<'de>>()? {
-                    if !populated && key.0.as_ref() == NUMBER_TOKEN {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                        return Ok(OptImagePostInfo(None));
-                    }
-                    populated = true;
+                let shape = object_fields(map, |key, map| {
                     if key.0.as_ref() == "images" {
                         images = map.next_value::<SlideVec>()?.0;
                     } else {
                         let _ = map.next_value::<IgnoredAny>()?;
                     }
-                }
+                    Ok(())
+                })?;
                 Ok(OptImagePostInfo(
-                    populated.then_some(ImagePostInfo { images }),
+                    (shape == ObjectShape::Fields).then_some(ImagePostInfo { images }),
                 ))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(OptImagePostInfo(None))
             }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptImagePostInfo(None))
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptImagePostInfo(None))
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptImagePostInfo(None))
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptImagePostInfo(None))
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(OptImagePostInfo(None))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptImagePostInfo(None))
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptImagePostInfo(None))
-            }
+            ignore_scalars!(OptImagePostInfo(None));
         }
         deserializer.deserialize_any(V)
     }
@@ -953,15 +876,9 @@ impl<'de> Deserialize<'de> for OptRawMusic {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a music object")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut populated = false;
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
                 let mut m = RawMusic::default();
-                while let Some(key) = map.next_key::<Key<'de>>()? {
-                    if !populated && key.0.as_ref() == NUMBER_TOKEN {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                        return Ok(OptRawMusic(None));
-                    }
-                    populated = true;
+                let shape = object_fields(map, |key, map| {
                     match key.0.as_ref() {
                         "title" => m.title = map.next_value::<FlexText>()?.0,
                         "author" => m.author = map.next_value::<FlexText>()?.0,
@@ -974,34 +891,15 @@ impl<'de> Deserialize<'de> for OptRawMusic {
                             let _ = map.next_value::<IgnoredAny>()?;
                         }
                     }
-                }
-                Ok(OptRawMusic(populated.then_some(m)))
+                    Ok(())
+                })?;
+                Ok(OptRawMusic((shape == ObjectShape::Fields).then_some(m)))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(OptRawMusic(None))
             }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptRawMusic(None))
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptRawMusic(None))
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptRawMusic(None))
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptRawMusic(None))
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(OptRawMusic(None))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptRawMusic(None))
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptRawMusic(None))
-            }
+            ignore_scalars!(OptRawMusic(None));
         }
         deserializer.deserialize_any(V)
     }
@@ -1035,27 +933,7 @@ impl<'de> Deserialize<'de> for RawAuthor {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(RawAuthor::default())
             }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(RawAuthor::default())
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(RawAuthor::default())
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(RawAuthor::default())
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(RawAuthor::default())
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(RawAuthor::default())
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(RawAuthor::default())
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(RawAuthor::default())
-            }
+            ignore_scalars!(RawAuthor::default());
         }
         deserializer.deserialize_any(V)
     }
@@ -1092,27 +970,7 @@ impl<'de> Deserialize<'de> for RawStats {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(RawStats::default())
             }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(RawStats::default())
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(RawStats::default())
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(RawStats::default())
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(RawStats::default())
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(RawStats::default())
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(RawStats::default())
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(RawStats::default())
-            }
+            ignore_scalars!(RawStats::default());
         }
         deserializer.deserialize_any(V)
     }
@@ -1158,46 +1016,21 @@ impl<'de> Deserialize<'de> for OptAweme {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("an aweme object")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
                 let mut aweme = Aweme::default();
-                let mut first = true;
-                while let Some(key) = map.next_key::<Key<'de>>()? {
-                    if first && key.0.as_ref() == NUMBER_TOKEN {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                        return Ok(OptAweme(None));
-                    }
-                    first = false;
-                    if !aweme.assign_field(key.0.as_ref(), &mut map)? {
+                let shape = object_fields(map, |key, map| {
+                    if !aweme.assign_field(key.0.as_ref(), map)? {
                         let _ = map.next_value::<IgnoredAny>()?;
                     }
-                }
-                Ok(OptAweme(Some(aweme)))
+                    Ok(())
+                })?;
+                Ok(OptAweme((shape != ObjectShape::Number).then_some(aweme)))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(OptAweme(None))
             }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptAweme(None))
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptAweme(None))
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptAweme(None))
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptAweme(None))
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(OptAweme(None))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptAweme(None))
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptAweme(None))
-            }
+            ignore_scalars!(OptAweme(None));
         }
         deserializer.deserialize_any(V)
     }
@@ -1221,56 +1054,30 @@ impl<'de> DeserializeSeed<'de> for AwemeVecSeed<'_> {
                     seq.size_hint().unwrap_or(0).min(8)
                 };
                 let mut out = Vec::with_capacity(cap);
-                let mut seen = 0usize;
-                while let Some(item) = seq.next_element::<OptAweme>()? {
-                    seen += 1;
+                for _ in 0..MAX_AWEME_DETAILS {
+                    let Some(item) = seq.next_element::<OptAweme>()? else {
+                        return Ok(out);
+                    };
                     if let Some(aweme) = item.0 {
-                        if let Some(target) = self.0 {
-                            if aweme.aweme_id.as_deref() == Some(target) {
+                        match self.0 {
+                            None => out.push(aweme),
+                            Some(id) if aweme.aweme_id.as_deref() == Some(id) => {
                                 out.push(aweme);
-                                while seq.next_element::<IgnoredAny>()?.is_some() {}
                                 break;
                             }
-                        } else {
-                            out.push(aweme);
-                            if out.len() >= MAX_AWEME_DETAILS {
-                                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                                break;
-                            }
+                            Some(_) => {}
                         }
                     }
-                    if seen >= MAX_AWEME_DETAILS {
-                        while seq.next_element::<IgnoredAny>()?.is_some() {}
-                        break;
-                    }
                 }
+                // Finish parsing the array even after a match or the scan limit.
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(out)
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
                 Ok(Vec::new())
             }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(Vec::new())
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(Vec::new())
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(Vec::new())
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(Vec::new())
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(Vec::new())
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(Vec::new())
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(Vec::new())
-            }
+            ignore_scalars!(Vec::new());
         }
         deserializer.deserialize_any(V(self.0))
     }
@@ -1355,18 +1162,19 @@ impl<'de> DeserializeSeed<'de> for EnvelopeSeed<'_> {
 /// Parses a raw TikTok `/aweme/v1/aweme/detail/` JSON body into a typed
 /// `DetailEnvelope` without building an intermediate `serde_json::Value` DOM.
 pub fn parse_envelope(bytes: &[u8]) -> Option<DetailEnvelope> {
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    let env = EnvelopeSeed(None).deserialize(&mut de).ok()?;
-    de.end().ok()?;
-    Some(env)
+    parse(bytes, None)
 }
 
 /// Parses a raw TikTok `/aweme/v1/aweme/detail/` JSON body, retaining only
 /// the matching `target_id` record from `aweme_details` to avoid materializing
 /// unrelated records.
 pub fn parse_envelope_for(bytes: &[u8], target_id: &str) -> Option<DetailEnvelope> {
+    parse(bytes, Some(target_id))
+}
+
+fn parse(bytes: &[u8], target_id: Option<&str>) -> Option<DetailEnvelope> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    let env = EnvelopeSeed(Some(target_id)).deserialize(&mut de).ok()?;
+    let env = EnvelopeSeed(target_id).deserialize(&mut de).ok()?;
     de.end().ok()?;
     Some(env)
 }
