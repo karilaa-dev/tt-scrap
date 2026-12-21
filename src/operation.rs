@@ -1,10 +1,17 @@
+//! One deadline and retry ledger across extraction, downloads and Telegram.
+//! The first terminal snapshot closes the observer and freezes the result.
+mod delivery;
+mod shared;
+use delivery::SendPhase;
+pub(crate) use shared::SharedGroup;
+
 use crate::{Error, Result};
 use axum::http::HeaderMap;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    sync::{Notify, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     time::Instant,
 };
 
@@ -12,128 +19,17 @@ pub const NDJSON: &str = "application/x-ndjson";
 pub const ATTEMPT: &str = "x-tt-operation-attempt";
 pub const MAX_ATTEMPTS: u8 = 3;
 
-struct SharedSubscriber {
-    id: u64,
-    op: Operation,
-    evicted: Option<Error>,
-}
-
-struct SharedGroupState {
-    next_id: u64,
-    subs: Vec<SharedSubscriber>,
-}
-
-/// Coordinates retry budgets and stall policies across multiple subscribers
-/// sharing one live `Downloader::stream_shared` transfer.
-pub(crate) struct SharedGroup {
-    state: Mutex<SharedGroupState>,
-    changed: Arc<Notify>,
-    on_retry: Arc<dyn Fn() + Send + Sync>,
-}
-
-impl SharedGroup {
-    pub(crate) fn new(
-        changed: Arc<Notify>,
-        on_retry: impl Fn() + Send + Sync + 'static,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(SharedGroupState {
-                next_id: 1,
-                subs: Vec::new(),
-            }),
-            changed,
-            on_retry: Arc::new(on_retry),
-        })
-    }
-
-    pub(crate) fn join(&self, op: Operation) -> u64 {
-        let mut s = self.state.lock();
-        let id = s.next_id;
-        s.next_id += 1;
-        s.subs.push(SharedSubscriber {
-            id,
-            op,
-            evicted: None,
-        });
-        id
-    }
-
-    pub(crate) fn leave(&self, id: u64) {
-        let mut s = self.state.lock();
-        if let Some(pos) = s.subs.iter().position(|sub| sub.id == id) {
-            s.subs.swap_remove(pos);
-        }
-    }
-
-    pub(crate) fn evicted_error(&self, id: u64) -> Option<Error> {
-        self.state
-            .lock()
-            .subs
-            .iter()
-            .find(|sub| sub.id == id)
-            .and_then(|sub| sub.evicted.clone())
-    }
-
-    fn has_budgeted(&self) -> bool {
-        self.state
-            .lock()
-            .subs
-            .iter()
-            .any(|sub| sub.evicted.is_none() && sub.op.is_budgeted())
-    }
-
-    fn may_retry(&self, err: Option<&Error>) -> bool {
-        let mut any = false;
-        let mut evicted_any = false;
-        {
-            let mut s = self.state.lock();
-            for sub in &mut s.subs {
-                if sub.evicted.is_some() {
-                    continue;
-                }
-                if sub.op.may_retry() {
-                    any = true;
-                } else if let Some(e) = err {
-                    sub.evicted = Some(e.clone());
-                    evicted_any = true;
-                }
-            }
-        }
-        if evicted_any {
-            self.changed.notify_waiters();
-        }
-        any
-    }
-
-    fn retry(&self, stage: &'static str, err: Option<&Error>) -> bool {
-        let mut any = false;
-        let mut evicted_any = false;
-        {
-            let mut s = self.state.lock();
-            for sub in &mut s.subs {
-                if sub.evicted.is_some() {
-                    continue;
-                }
-                if sub.op.retry(stage) {
-                    any = true;
-                } else {
-                    sub.evicted = Some(err.cloned().unwrap_or_else(Error::timeout));
-                    evicted_any = true;
-                }
-            }
-        }
-        (self.on_retry)();
-        if evicted_any || any {
-            self.changed.notify_waiters();
-        }
-        any
-    }
+#[derive(Clone, Default)]
+enum Scope {
+    #[default]
+    Untracked,
+    Request(Arc<Mutex<State>>),
+    Shared(Arc<SharedGroup>),
 }
 
 #[derive(Clone, Default)]
 pub struct Operation {
-    inner: Option<Arc<Mutex<State>>>,
-    shared: Option<Arc<SharedGroup>>,
+    scope: Scope,
     pub deadline: Option<Instant>,
     optional: bool,
 }
@@ -174,7 +70,7 @@ pub struct Progress {
     pub(crate) flushed: Option<oneshot::Sender<()>>,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Terminal {
     #[serde(rename = "type")]
     pub kind: &'static str,
@@ -187,14 +83,18 @@ pub struct Terminal {
     pub safe_to_retry: bool,
 }
 
-struct State {
+enum State {
+    Active(Active),
+    Finished(Terminal),
+}
+
+struct Active {
     attempt: u8,
-    delivery: Delivery,
-    finished: bool,
+    delivery: SendPhase,
     observer: Option<mpsc::UnboundedSender<Progress>>,
 }
 
-impl State {
+impl Active {
     fn emit(&self, kind: &'static str, stage: &'static str) {
         if let Some(tx) = &self.observer {
             let _ = tx.send(Progress {
@@ -207,9 +107,7 @@ impl State {
         }
     }
     fn can_retry(&self) -> bool {
-        !self.finished
-            && self.attempt < MAX_ATTEMPTS
-            && matches!(self.delivery, Delivery::NotStarted | Delivery::Uncommitted)
+        self.attempt < MAX_ATTEMPTS && self.delivery.can_retry()
     }
 }
 
@@ -253,37 +151,39 @@ impl Operation {
         }
         Ok(Self {
             deadline: Some(start + Duration::from_millis(ms)),
-            inner: Some(Arc::new(Mutex::new(State {
+            scope: Scope::Request(Arc::new(Mutex::new(State::Active(Active {
                 attempt: n,
-                delivery: Delivery::NotStarted,
-                finished: false,
+                delivery: SendPhase::Preparing,
                 observer: None,
-            }))),
-            shared: None,
+            })))),
             optional: false,
         })
     }
 
     pub(crate) fn shared(group: Arc<SharedGroup>) -> Self {
         Self {
-            inner: None,
-            shared: Some(group),
-            deadline: None,
-            optional: false,
+            scope: Scope::Shared(group),
+            ..Self::default()
         }
     }
 
     pub fn is_budgeted(&self) -> bool {
-        self.inner.is_some() || self.shared.as_ref().is_some_and(|g| g.has_budgeted())
+        match &self.scope {
+            Scope::Request(_) => true,
+            Scope::Shared(group) => group.has_budgeted(),
+            Scope::Untracked => false,
+        }
     }
 
     pub fn observe(&self) -> mpsc::UnboundedReceiver<Progress> {
         // At most three attempts plus one commit per (bounded) album batch.
         let (tx, rx) = mpsc::unbounded_channel();
-        if let Some(state) = &self.inner {
-            let mut state = state.lock();
-            state.observer = Some(tx);
-            state.emit("attempt", "admission");
+        if let Scope::Request(state) = &self.scope
+            && let State::Active(active) = &mut *state.lock()
+            && active.observer.is_none()
+        {
+            active.observer = Some(tx);
+            active.emit("attempt", "admission");
         }
         rx
     }
@@ -307,58 +207,67 @@ impl Operation {
         self.deadline.is_some_and(|d| Instant::now() >= d)
     }
     pub fn may_retry(&self) -> bool {
-        if let Some(group) = &self.shared {
-            return !self.optional && group.may_retry(None);
-        }
-        self.inner
-            .as_ref()
-            .is_none_or(|s| !self.optional && !self.expired() && s.lock().can_retry())
+        self.retry_allowed(None)
     }
     pub(crate) fn check_may_retry(&self, err: &Error) -> bool {
-        if let Some(group) = &self.shared {
-            return !self.optional && group.may_retry(Some(err));
+        self.retry_allowed(Some(err))
+    }
+    fn retry_allowed(&self, err: Option<&Error>) -> bool {
+        match &self.scope {
+            Scope::Untracked => true,
+            Scope::Shared(group) => !self.optional && group.may_retry(err),
+            Scope::Request(state) => {
+                !self.optional
+                    && !self.expired()
+                    && matches!(&*state.lock(), State::Active(active) if active.can_retry())
+            }
         }
-        self.may_retry()
     }
     pub fn retry(&self, stage: &'static str) -> bool {
         self.retry_with_error(stage, None)
     }
     pub(crate) fn retry_with_error(&self, stage: &'static str, err: Option<&Error>) -> bool {
-        if let Some(group) = &self.shared {
-            return !self.optional && group.retry(stage, err);
-        }
-        let Some(s) = &self.inner else {
-            return true;
+        let state = match &self.scope {
+            Scope::Untracked => return true,
+            Scope::Shared(group) => return !self.optional && group.retry(stage, err),
+            Scope::Request(state) => state,
         };
-        let mut state = s.lock();
-        if self.optional || self.expired() || !state.can_retry() {
+        let mut state = state.lock();
+        let State::Active(active) = &mut *state else {
+            return false;
+        };
+        if self.optional || self.expired() || !active.can_retry() {
             return false;
         }
-        state.attempt += 1;
-        state.emit("attempt", stage);
+        active.attempt += 1;
+        active.emit("attempt", stage);
         true
     }
-    pub fn start_upload(&self) {
-        if let Some(s) = &self.inner {
-            let mut state = s.lock();
-            if state.delivery == Delivery::NotStarted {
-                state.delivery = Delivery::Uncommitted;
-            }
+
+    fn transition(&self, update: fn(&mut SendPhase)) {
+        if let Scope::Request(state) = &self.scope
+            && let State::Active(active) = &mut *state.lock()
+        {
+            update(&mut active.delivery);
         }
+    }
+
+    pub fn start_upload(&self) {
+        self.transition(SendPhase::start_upload);
     }
     /// An NDJSON caller must receive the commit notice before an upload can
     /// finish. Wait for the response stream to advance past that frame.
     pub async fn commit(&self) -> Result<()> {
-        let Some(s) = &self.inner else {
+        let Scope::Request(s) = &self.scope else {
             return Ok(());
         };
         let ack = {
-            let mut state = s.lock();
-            if self.expired() || state.finished {
+            let mut guard = s.lock();
+            let State::Active(state) = &mut *guard else {
                 return Err(Error::timeout());
-            }
-            if state.delivery != Delivery::Confirmed {
-                state.delivery = Delivery::Unknown;
+            };
+            if self.expired() || !state.delivery.commit() {
+                return Err(Error::timeout());
             }
             if let Some(observer) = &state.observer {
                 let (tx, rx) = oneshot::channel();
@@ -377,62 +286,47 @@ impl Operation {
             }
         };
         if let Some(rx) = ack {
-            rx.await.map_err(|_| Error::timeout())?;
-            if self.expired() || s.lock().finished {
+            match self.deadline {
+                Some(until) => tokio::time::timeout_at(until, rx).await?,
+                None => rx.await,
+            }
+            .map_err(|_| Error::timeout())?;
+            if self.expired()
+                || !matches!(&*s.lock(), State::Active(active)
+                if matches!(active.delivery, SendPhase::AwaitingAck | SendPhase::AwaitingNextAck))
+            {
                 return Err(Error::timeout());
             }
         }
         Ok(())
     }
     pub fn confirm(&self) {
-        if let Some(s) = &self.inner {
-            s.lock().delivery = Delivery::Confirmed;
-        }
+        self.transition(SendPhase::confirm);
     }
     pub fn reject(&self) {
-        if let Some(s) = &self.inner {
-            let mut state = s.lock();
-            if state.delivery != Delivery::Confirmed {
-                state.delivery = Delivery::Rejected;
-            }
-        }
+        self.transition(SendPhase::reject);
     }
+
     pub fn finish(
         &self,
         status: u16,
         outcome: &'static str,
         code: &'static str,
     ) -> Option<Terminal> {
-        let mut state = self.inner.as_ref()?.lock();
-        state.finished = true;
-        state.observer.take();
-        let delivery = if outcome == "partial"
-            || state.delivery == Delivery::Confirmed && outcome != "succeeded"
-        {
-            Delivery::Partial
-        } else {
-            state.delivery
+        let Scope::Request(state) = &self.scope else {
+            return None;
         };
-        let outcome = match (delivery, outcome) {
-            (Delivery::Partial, _) => "partial",
-            (Delivery::Rejected, "rejected") => "rejected",
-            (_, "rejected") => "failed",
-            _ => outcome,
-        };
-        Some(Terminal {
-            kind: "terminal",
-            attempt: state.attempt,
-            max_attempts: MAX_ATTEMPTS,
-            status,
-            outcome,
-            error_code: code,
-            delivery_state: delivery,
-            safe_to_retry: outcome != "succeeded"
-                && matches!(
-                    delivery,
-                    Delivery::NotStarted | Delivery::Uncommitted | Delivery::Rejected
-                ),
-        })
+        let mut state = state.lock();
+        match &*state {
+            State::Finished(terminal) => Some(*terminal),
+            State::Active(active) => {
+                let terminal = active
+                    .delivery
+                    .terminal(active.attempt, status, outcome, code);
+                *state = State::Finished(terminal);
+                Some(terminal)
+            }
+        }
     }
 }
 
@@ -443,6 +337,72 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("x-tt-operation-budget-ms", "14000".parse().unwrap());
         Operation::parse(&h, "/v1/tiktok/telegram-deliveries", Instant::now()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn terminal_is_immutable_across_clones_and_late_events() {
+        let op = operation();
+        let late = op.clone();
+        let first = op.finish(499, "canceled", "request_canceled").unwrap();
+        late.start_upload();
+        late.confirm();
+        late.reject();
+        assert!(!late.retry("media"));
+        assert!(late.commit().await.is_err());
+        assert_eq!(late.finish(200, "succeeded", ""), Some(first));
+        assert_eq!(first.delivery_state, Delivery::NotStarted);
+        assert!(first.safe_to_retry);
+        assert!(late.observe().recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_acknowledged_batches_allow_another_commit() {
+        for confirmed in 0..=3 {
+            let op = operation();
+            for _ in 0..confirmed {
+                op.commit().await.unwrap();
+                assert!(op.commit().await.is_err());
+                op.confirm();
+            }
+            op.commit().await.unwrap();
+            assert!(!op.may_retry());
+            assert!(op.commit().await.is_err());
+            let t = op.finish(504, "failed", "upstream_timeout").unwrap();
+            assert_eq!(
+                t.delivery_state,
+                if confirmed == 0 {
+                    Delivery::Unknown
+                } else {
+                    Delivery::Partial
+                }
+            );
+            assert!(!t.safe_to_retry);
+        }
+        let op = operation();
+        op.start_upload();
+        op.reject();
+        op.confirm();
+        assert!(op.commit().await.is_err());
+        assert_eq!(
+            op.finish(400, "rejected", "").unwrap().delivery_state,
+            Delivery::Rejected
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_observer_cannot_extend_the_deadline() {
+        let op = operation();
+        let mut observer = op.observe();
+        let _ = observer.recv().await;
+        assert!(op.commit().await.is_err());
+        assert!(op.expired());
+        let notice = observer.recv().await.unwrap();
+        assert!(notice.flushed.unwrap().send(()).is_err());
+        assert!(
+            !op.finish(504, "failed", "upstream_timeout")
+                .unwrap()
+                .safe_to_retry
+        );
     }
     #[tokio::test]
     async fn shared_ledger_and_commit() {

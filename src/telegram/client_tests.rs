@@ -127,6 +127,10 @@ async fn telegram_confirmation_requires_a_single_valid_response_and_never_replay
                 "/botfixture/soft" => (200, r#"{"ok":false,"error_code":429}"#),
                 "/botfixture/trailing" => (200, r#"{"ok":true} {"ok":false}"#),
                 "/botfixture/bad" => (200, "not JSON"),
+                "/botfixture/array" => (200, "[true,null]"),
+                "/botfixture/duplicate" => (200, r#"{"ok":true,"ok":false,"error_code":400}"#),
+                "/botfixture/conflict" => (200, r#"{"ok":true,"error_code":400}"#),
+                "/botfixture/wrong_type" => (400, r#"{"ok":false,"error_code":"400"}"#),
                 "/botfixture/server" => (500, r#"{"ok":false,"error_code":500}"#),
                 "/botfixture/redirect" => {
                     return (
@@ -151,6 +155,10 @@ async fn telegram_confirmation_requires_a_single_valid_response_and_never_replay
         ("soft", Delivery::Rejected, true),
         ("trailing", Delivery::Unknown, false),
         ("bad", Delivery::Unknown, false),
+        ("array", Delivery::Unknown, false),
+        ("duplicate", Delivery::Unknown, false),
+        ("conflict", Delivery::Unknown, false),
+        ("wrong_type", Delivery::Unknown, false),
         ("server", Delivery::Unknown, false),
         ("redirect", Delivery::Unknown, false),
     ]
@@ -254,7 +262,7 @@ async fn premature_telegram_success_before_tail_commit_is_rejected_while_early_4
         )
         .await
         .unwrap();
-    assert!(!call.ok);
+    assert_eq!(call.ack, Acknowledgement::Rejected);
     assert_eq!(call.status, 400);
     let reply = Response::collect(vec![call]).unwrap();
     let t = op.finish(reply.status, reply.outcome, "").unwrap();
