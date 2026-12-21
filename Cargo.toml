@@ -13,7 +13,7 @@ async-stream = "0.3"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 base64 = "0.22"
 bytes = "1"
-cbc = { version = "0.1", features = ["alloc"] }
+cbc = { version = "0.2", features = ["alloc"] }
 chrono = { version = "0.4", features = ["serde"] }
 cookie = "0.18"
 crc32fast = "1"
