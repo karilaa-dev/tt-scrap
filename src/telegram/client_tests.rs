@@ -8,10 +8,7 @@ use axum::{
     response::IntoResponse,
 };
 use futures_util::StreamExt;
-use std::{
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::time::Instant;
 
 fn budget() -> Operation {
@@ -93,7 +90,7 @@ async fn canceled_preparation_and_full_upload_queue_never_commit() {
         vec![upload(200)],
         Some(hold),
     );
-    assert!(timeout(Duration::from_millis(20), call).await.is_err());
+    assert!(futures_util::poll!(std::pin::pin!(call)).is_pending());
     let t = op.finish(504, "failed", "upstream_timeout").unwrap();
     assert_eq!(t.delivery_state, Delivery::NotStarted);
     assert!(t.safe_to_retry);

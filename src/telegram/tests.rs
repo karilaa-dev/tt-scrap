@@ -422,25 +422,25 @@ async fn standalone_thumbnails_coalesce_concurrent_misses_and_account_spool_memo
     )
     .unwrap();
 
-    let (tg1, tg2) = (tg.clone(), tg.clone());
+    let tg1 = tg.clone();
     let t1 = tokio::spawn(async move {
         let op = Operation::default();
         let mut ev = Event::default();
         tg1.send(p1, &op, &mut ev).await
     });
-    // Wait deterministically until t1 has registered in_flight_thumbs and entered /cover.
+    // The publisher must own the cover key before the second delivery starts.
     timeout(Duration::from_secs(2), cover_entered.notified())
         .await
         .unwrap();
-    let t2 = tokio::spawn(async move {
-        let op = Operation::default();
-        let mut ev = Event::default();
-        tg2.send(p2, &op, &mut ev).await
-    });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let op = Operation::default();
+    let mut event = Event::default();
+    let second = tg.send(p2, &op, &mut event);
+    tokio::pin!(second);
+    assert!(futures_util::poll!(&mut second).is_pending());
     gate.notify_waiters();
-    t1.await.unwrap().unwrap();
-    t2.await.unwrap().unwrap();
+    let (first, second) = tokio::join!(t1, second);
+    first.unwrap().unwrap();
+    second.unwrap();
     assert_eq!(cover_calls.load(Ordering::SeqCst), 1);
     assert_eq!(dl.store.used(), 0);
     test_support::close(&s).await;

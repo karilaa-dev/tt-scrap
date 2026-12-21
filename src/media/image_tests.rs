@@ -163,12 +163,12 @@ async fn corrupt_images_and_cancelled_waiters_release_permits() {
             .is_err()
     );
     let busy = processor.memory.acquire().await.unwrap();
-    let task = processor.prepare(file(png(50, 20)), Mode::Thumbnail);
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), task)
-            .await
-            .is_err()
-    );
+    {
+        let task = processor.prepare(file(png(50, 20)), Mode::Thumbnail);
+        tokio::pin!(task);
+        assert!(futures_util::poll!(&mut task).is_pending());
+        assert_eq!(processor.slots.available_permits(), 0);
+    }
     drop(busy);
     assert_eq!(processor.slots.available_permits(), 1);
     assert_eq!(processor.memory.available_permits(), 1);

@@ -105,12 +105,9 @@ async fn pinned_parallel_ranges_and_single_connection_disk_fallback() {
 }
 
 #[tokio::test]
-async fn unknown_lengths_idle_deadline_and_byte_budgets() {
+async fn unknown_lengths_content_validation_and_byte_budgets() {
     let mut cfg = crate::Config::fixture();
     let server = Server::new(Router::new().fallback(|uri: Uri| async move {
-        if uri.path() == "/headers" {
-            sleep(Duration::from_secs(1)).await;
-        }
         if uri.path() == "/large" {
             return Bytes::from(vec![2; 2048]).into_response();
         }
@@ -119,7 +116,6 @@ async fn unknown_lengths_idle_deadline_and_byte_budgets() {
         }
         let stream = async_stream::stream! {
             yield Ok::<_,std::io::Error>(Bytes::from_static(b"ID3fixture"));
-            if uri.path()=="/idle"{sleep(Duration::from_secs(1)).await;}
             if uri.path()=="/growing"{yield Ok(Bytes::from(vec![0;2048]));}
         };
         Body::from_stream(stream).into_response()
@@ -127,14 +123,10 @@ async fn unknown_lengths_idle_deadline_and_byte_budgets() {
     .await;
     cfg.max_bytes = 1024;
     cfg.download_attempts = 1;
-    cfg.idle_timeout = Duration::from_millis(100);
-    cfg.header_timeout = Duration::from_millis(100);
     let platform = test_support::service(cfg, &server.url).await;
     let dl = Downloader::new(platform.clone()).unwrap();
     let op = Operation::default();
     for (path, code) in [
-        ("headers", "upstream_timeout"),
-        ("idle", "upstream_timeout"),
         ("large", "asset_too_large"),
         ("growing", "asset_too_large"),
         ("html", "upstream_network_error"),
@@ -154,6 +146,65 @@ async fn unknown_lengths_idle_deadline_and_byte_budgets() {
         .unwrap();
     assert_eq!(result.file.size, 10);
     assert!(result.sha256.is_none());
+    test_support::close(&platform).await;
+}
+
+#[tokio::test]
+async fn stalled_headers_and_body_expire_at_their_own_deadlines() {
+    let request_seen = Arc::new(tokio::sync::Notify::new());
+    let seen = request_seen.clone();
+    let server = Server::new(Router::new().fallback(move |uri: Uri| {
+        let seen = seen.clone();
+        async move {
+            if uri.path() == "/headers" {
+                seen.notify_one();
+                std::future::pending::<()>().await;
+            }
+            let stream = async_stream::stream! {
+                let mut audio = vec![0; 512];
+                audio[..3].copy_from_slice(b"ID3");
+                yield Ok::<_, std::io::Error>(Bytes::from(audio));
+                std::future::pending::<()>().await;
+            };
+            ([("content-length", "1024")], Body::from_stream(stream)).into_response()
+        }
+    }))
+    .await;
+    let mut cfg = crate::Config::fixture();
+    cfg.download_attempts = 1;
+    cfg.download_timeout = Duration::from_secs(90);
+    cfg.header_timeout = Duration::from_secs(20);
+    cfg.idle_timeout = Duration::from_secs(10);
+    let deadlines = [("headers", cfg.header_timeout), ("body", cfg.idle_timeout)];
+    let platform = test_support::service(cfg, &server.url).await;
+    let dl = Downloader::new(platform.clone()).unwrap();
+    let op = Operation::default();
+    for (path, deadline) in deadlines {
+        let src = fixture(&dl, &format!("{}/{path}", server.url), Kind::Audio);
+        let batch = dl.batch(src.route.clone()).await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let transfer = batch.transfer(&src, &op, 0, false, Some(&tx));
+        tokio::pin!(transfer);
+        // Keep real time until the loopback connection reaches the exact
+        // stall. Then advance only the timer, independent of scheduler load.
+        tokio::select! {
+            _ = &mut transfer => panic!("transfer ended before {path} stall"),
+            _ = request_seen.notified(), if path == "headers" => {}
+            _ = async {
+                let file = rx.recv().await.unwrap();
+                assert_eq!(file.data.chunk(0, 3).await.unwrap(), "ID3");
+            }, if path == "body" => {}
+        }
+        tokio::time::pause();
+        let result = timeout(deadline + Duration::from_secs(1), &mut transfer).await;
+        tokio::time::resume();
+        assert_eq!(
+            result.unwrap().err().unwrap().code,
+            "upstream_timeout",
+            "{path}"
+        );
+        assert_eq!(dl.store.used(), 0);
+    }
     test_support::close(&platform).await;
 }
 

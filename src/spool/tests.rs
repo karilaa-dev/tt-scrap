@@ -19,11 +19,7 @@ async fn out_of_order_ranges_publish_only_the_contiguous_prefix() {
         left.unwrap();
         right.unwrap();
         assert!(writer.seal().is_err());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(5), b.chunk(0, CHUNK))
-                .await
-                .is_err()
-        );
+        assert!(futures_util::poll!(std::pin::pin!(b.chunk(0, CHUNK))).is_pending());
         writer.write(0, "ab".into()).await.unwrap();
         assert_eq!(b.chunk(0, CHUNK).await.unwrap(), "ab");
         assert!(writer.write(0, "overlap".into()).await.is_err());
