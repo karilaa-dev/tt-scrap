@@ -66,7 +66,7 @@ impl Store {
             Backing::Writable(Memory::new(Arc::new(reservation)))
         } else {
             let store = self.clone();
-            Backing::Disk(Arc::new(blocking(move || store.temp()).await?))
+            Backing::Disk(Disk::new(Arc::new(blocking(move || store.temp()).await?)))
         };
         Ok(Writer {
             buffer: Buffer(Arc::new(Inner {
@@ -510,7 +510,45 @@ enum Backing {
     Spilling,
     Writable(Memory),
     Ready(Arc<ReadyMemory>),
-    Disk(Arc<File>),
+    Disk(Disk),
+}
+
+struct Disk {
+    file: Arc<File>,
+    // These spans are being written by blocking workers. They must never
+    // overlap each other or count as published bytes until the worker returns.
+    writing: Vec<std::ops::Range<u64>>,
+}
+
+impl Disk {
+    fn new(file: Arc<File>) -> Self {
+        Self {
+            file,
+            writing: Vec::new(),
+        }
+    }
+
+    fn reserve(&mut self, from: u64, to: u64) -> Result<Arc<File>> {
+        if self.writing.iter().any(|r| from < r.end && r.start < to) {
+            return Err(Error::network());
+        }
+        self.writing.push(from..to);
+        Ok(self.file.clone())
+    }
+
+    fn finish(&mut self, from: u64) {
+        let index = self
+            .writing
+            .iter()
+            .position(|r| r.start == from)
+            .expect("reserved disk write");
+        self.writing.swap_remove(index);
+    }
+}
+
+enum DiskWrite {
+    Spill(Memory),
+    Range(Arc<File>),
 }
 
 /// Storage location and validation are independent. Sealing makes bytes
@@ -671,7 +709,7 @@ impl Writer {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(Error::network)?;
-        let backing = loop {
+        let write = loop {
             let wait = {
                 let mut s = inner.state.lock();
                 s.check(offset, end)?;
@@ -755,27 +793,32 @@ impl Writer {
                             inner.changed.notify_waiters();
                             return Err(Error::network());
                         }
-                        break std::mem::take(backing);
+                        let Backing::Writable(memory) = std::mem::take(backing) else {
+                            unreachable!()
+                        };
+                        break DiskWrite::Spill(memory);
                     }
-                    Backing::Disk(file) => break Backing::Disk(file.clone()),
+                    Backing::Disk(disk) => break DiskWrite::Range(disk.reserve(offset, end)?),
                     Backing::Spilling => inner.changed.notified(),
                     _ => return Err(Error::internal()),
                 }
             };
             wait.await;
         };
-        struct SpillGuard<'a>(Option<&'a Inner>);
-        impl Drop for SpillGuard<'_> {
+        // Dropping a blocking task's handle does not stop its file writes.
+        // No reader can rely on a buffer with an abandoned range or spill.
+        struct WriteGuard<'a>(Option<&'a Inner>);
+        impl Drop for WriteGuard<'_> {
             fn drop(&mut self) {
                 if let Some(inner) = self.0 {
                     inner.abort();
                 }
             }
         }
-        let mut guard = SpillGuard(matches!(backing, Backing::Writable(_)).then_some(inner));
+        let mut guard = WriteGuard(Some(inner));
         let file = blocking(move || {
-            let file = match backing {
-                Backing::Writable(m) => {
+            let file = match write {
+                DiskWrite::Spill(m) => {
                     let f = m.reservation.store.temp()?;
                     for seg in &m.ready {
                         write_file(&f, &seg.data, seg.start)?;
@@ -786,30 +829,27 @@ impl Writer {
                     drop(m);
                     Arc::new(f)
                 }
-                Backing::Disk(f) => f,
-                _ => unreachable!(),
+                DiskWrite::Range(f) => f,
             };
             write_file(&file, &data, offset)?;
             Ok(file)
         })
         .await?;
         let mut s = inner.state.lock();
-        let finished_spill = if matches!(s.backing, Backing::Spilling) {
-            s.backing = Backing::Disk(file);
-            guard.0 = None;
-            true
-        } else {
-            false
-        };
-        let checked = s.check(offset, end);
-        if checked.is_err() {
-            drop(s);
-            if finished_spill {
-                inner.changed.notify_waiters();
+        let finished_spill = match &mut s.backing {
+            Backing::Spilling => {
+                s.backing = Backing::Disk(Disk::new(file));
+                true
             }
-            return checked;
-        }
+            Backing::Disk(disk) => {
+                disk.finish(offset);
+                false
+            }
+            _ => return Err(Error::internal()),
+        };
+        s.check(offset, end)?;
         let published = s.publish(offset, end);
+        guard.0 = None;
         drop(s);
         if published || finished_spill {
             inner.changed.notify_waiters();
@@ -823,6 +863,7 @@ impl Writer {
             || !s.pending.is_empty()
             || s.expected.is_some_and(|n| n != s.ready)
             || matches!(s.backing, Backing::Spilling)
+            || matches!(&s.backing, Backing::Disk(disk) if !disk.writing.is_empty())
         {
             return Err(Error::network());
         }
@@ -1009,7 +1050,7 @@ impl Buffer {
                 };
                 Ok(ChunkStep::Ready(bytes))
             }
-            Backing::Disk(file) => Ok(ChunkStep::Disk(file.clone(), n)),
+            Backing::Disk(disk) => Ok(ChunkStep::Disk(disk.file.clone(), n)),
             Backing::Spilling => Ok(ChunkStep::Wait),
         }
     }
@@ -1058,7 +1099,7 @@ impl Buffer {
         }
         let source = match &s.backing {
             Backing::Ready(mem) => Contents::Memory(mem.clone()),
-            Backing::Disk(f) => Contents::Disk(f.clone()),
+            Backing::Disk(disk) => Contents::Disk(disk.file.clone()),
             _ => return Err(Error::internal()),
         };
         Ok(Reader {

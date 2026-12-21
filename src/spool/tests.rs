@@ -559,7 +559,7 @@ async fn reclaimed_bytes_are_unavailable_to_stale_readers() {
 }
 
 #[test]
-fn canceling_a_spill_releases_waiters_without_waiting_for_disk() {
+fn interrupted_disk_ranges_and_spills_fail_before_the_worker_returns() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -571,11 +571,28 @@ fn canceling_a_spill_releases_waiters_without_waiting_for_disk() {
         let store = Store::new(&cfg);
         let w = store.open(None).await.unwrap();
         w.write(0, "data".into()).await.unwrap();
-        // Keep the only blocking worker occupied until we drop the spill.
+        let disk = store.open(Some(8)).await.unwrap();
+        assert!(!disk.buffer.in_memory());
+        // Keep the only blocking worker occupied until both futures drop.
         let (release, hold) = std::sync::mpsc::channel::<()>();
         let worker = tokio::task::spawn_blocking(move || {
             let _ = hold.recv();
         });
+        let mut first = Box::pin(disk.write(0, "abcd".into()));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let mut overlap = Box::pin(disk.write(2, "ef".into()));
+        assert!(matches!(
+            futures_util::poll!(&mut overlap),
+            std::task::Poll::Ready(Err(_))
+        ));
+        let mut other = Box::pin(disk.write(4, "efgh".into()));
+        assert!(futures_util::poll!(&mut other).is_pending());
+        assert!(disk.seal().is_err());
+        drop(first);
+        assert!(disk.buffer.failed());
+        assert!(disk.buffer.verified().await.is_err());
+        assert!(disk.write(0, "late".into()).await.is_err());
+
         let mut spill = Box::pin(w.write(4, "x".into()));
         assert!(futures_util::poll!(&mut spill).is_pending());
         assert!(matches!(w.buffer.0.state.lock().backing, Backing::Spilling));
@@ -588,6 +605,7 @@ fn canceling_a_spill_releases_waiters_without_waiting_for_disk() {
         assert!(w.seal().is_err());
         drop(release);
         worker.await.unwrap();
+        assert!(other.await.is_err());
         tokio::task::spawn_blocking(|| {}).await.unwrap();
         assert_eq!(store.used(), 0);
     });
