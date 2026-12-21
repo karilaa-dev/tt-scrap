@@ -177,18 +177,13 @@ pub(crate) struct Segment {
 struct Mp4StreamTracker {
     next_box: u64,
     boxes_seen: usize,
-    discardable: Vec<(u64, u64)>,
     dims: Option<(u32, u32)>,
     invalid: bool,
 }
 
 impl Mp4StreamTracker {
-    fn is_discardable(&self, start: u64, end: u64) -> bool {
-        (!self.invalid && self.dims.is_some() && end <= self.next_box)
-            || self
-                .discardable
-                .iter()
-                .any(|&(d_start, d_end)| start >= d_start && end <= d_end)
+    fn is_discardable(&self, end: u64) -> bool {
+        !self.invalid && end <= self.next_box
     }
 
     fn advance(&mut self, segments: &[Segment], ready: u64, total: u64) {
@@ -238,10 +233,6 @@ impl Mp4StreamTracker {
             }
             let box_end = self.next_box + size;
             if &kind == b"mdat" {
-                let payload_start = self.next_box + header;
-                if payload_start < box_end {
-                    self.discardable.push((payload_start, box_end));
-                }
                 self.next_box = box_end;
                 self.boxes_seen += 1;
             } else if &kind == b"moov" {
@@ -463,40 +454,49 @@ enum Discard<'a> {
     Tracker(Option<&'a Mp4StreamTracker>),
 }
 
+#[derive(Default)]
+struct ReclaimCursor {
+    hint: usize,
+    reclaimed: usize,
+    taken_until: u64,
+    any_reclaimed: bool,
+}
+
 fn take_segment_one(
     segments: &mut [Segment],
     offset: u64,
     limit: usize,
-    hint: &mut usize,
-    reclaimed: &mut usize,
-    any_reclaimed: &mut bool,
+    cursor: &mut ReclaimCursor,
     discard: Discard<'_>,
 ) -> Bytes {
-    let idx = find_segment(segments, offset, *hint);
+    let idx = find_segment(segments, offset, cursor.hint);
     let discard_all = matches!(discard, Discard::All);
     if discard_all {
-        while *reclaimed < idx {
-            if !segments[*reclaimed].data.is_empty() {
-                segments[*reclaimed].data = Bytes::new();
-                *any_reclaimed = true;
+        while cursor.reclaimed < idx {
+            if !segments[cursor.reclaimed].data.is_empty() {
+                segments[cursor.reclaimed].data = Bytes::new();
+                cursor.any_reclaimed = true;
             }
-            *reclaimed += 1;
+            cursor.reclaimed += 1;
         }
     }
     let seg = &mut segments[idx];
     let rel = (offset - seg.start) as usize;
     let take = (seg.data.len() - rel).min(limit);
     let finished_seg = rel + take == seg.data.len();
-    *hint = if finished_seg { idx + 1 } else { idx };
+    if offset == cursor.taken_until {
+        cursor.taken_until = offset + take as u64;
+    }
+    cursor.hint = if finished_seg { idx + 1 } else { idx };
     let can_discard = match discard {
         Discard::All => true,
-        Discard::Tracker(t) => t.is_some_and(|t| t.is_discardable(seg.start, seg.end)),
+        Discard::Tracker(t) => t.is_some_and(|t| t.is_discardable(seg.end)),
     };
     if finished_seg && can_discard {
-        if *reclaimed == idx {
-            *reclaimed = idx + 1;
+        if cursor.reclaimed == idx {
+            cursor.reclaimed = idx + 1;
         }
-        *any_reclaimed = true;
+        cursor.any_reclaimed = true;
         let full = std::mem::take(&mut seg.data);
         if rel == 0 {
             full
@@ -558,9 +558,7 @@ struct State {
     // the same part extend an existing span instead of growing the map.
     pending: BTreeMap<u64, u64>,
     mp4: Option<Mp4StreamTracker>,
-    read_hint: usize,
-    reclaimed: usize,
-    any_reclaimed: bool,
+    cursor: ReclaimCursor,
     shared: bool,
     sealed: bool,
     verified: bool,
@@ -699,15 +697,26 @@ impl Writer {
                 let State {
                     backing,
                     mp4,
-                    read_hint,
-                    reclaimed,
-                    any_reclaimed,
+                    cursor,
                     ..
                 } = &mut *s;
                 match backing {
                     Backing::Writable(m) => {
-                        let has_reclaimed = *any_reclaimed;
+                        let has_reclaimed = cursor.any_reclaimed;
                         if has_reclaimed && m.ready.len() >= MAX_MEMORY_SEGMENTS {
+                            if let Some(tracker) = mp4.as_ref()
+                                && !tracker.invalid
+                            {
+                                let clear_until = cursor.taken_until.min(tracker.next_box);
+                                for seg in &mut m.ready {
+                                    if seg.end > clear_until {
+                                        break;
+                                    }
+                                    if !seg.data.is_empty() {
+                                        seg.data = Bytes::new();
+                                    }
+                                }
+                            }
                             let mut write_idx = 0usize;
                             for read_idx in 0..m.ready.len() {
                                 if write_idx > 0
@@ -724,8 +733,8 @@ impl Writer {
                             }
                             if write_idx < m.ready.len() {
                                 m.ready.truncate(write_idx);
-                                *read_hint = 0;
-                                *reclaimed = 0;
+                                cursor.hint = 0;
+                                cursor.reclaimed = 0;
                             }
                             if m.ready.len() >= MAX_MEMORY_SEGMENTS {
                                 // If the reader stalled after reclaiming a segment
@@ -761,8 +770,8 @@ impl Writer {
                                     }
                                 }
                                 m.ready = merged;
-                                *read_hint = 0;
-                                *reclaimed = 0;
+                                cursor.hint = 0;
+                                cursor.reclaimed = 0;
                             }
                         }
                         let coalesce = offset == ready_before
@@ -1035,7 +1044,7 @@ impl Buffer {
     /// reclaimed or the transfer failed.
     pub(crate) fn try_share(&self) -> bool {
         let mut s = self.0.state.lock();
-        if s.any_reclaimed || s.failed {
+        if s.cursor.any_reclaimed || s.failed {
             return false;
         }
         s.shared = true;
@@ -1058,9 +1067,7 @@ impl Buffer {
         let State {
             backing,
             mp4,
-            read_hint,
-            reclaimed,
-            any_reclaimed,
+            cursor,
             shared,
             verified,
             ..
@@ -1076,24 +1083,18 @@ impl Buffer {
                     ReadMode::Exact => {
                         read_segments_exact(&mem.segments, offset, n, mem.reservation.as_ref())
                     }
-                    ReadMode::Single => read_segment_one(&mem.segments, offset, n, read_hint),
+                    ReadMode::Single => {
+                        read_segment_one(&mem.segments, offset, n, &mut cursor.hint)
+                    }
                     ReadMode::Take => {
                         if (*verified || mem.streamed_mp4.is_some())
                             && let Some(owned) = Arc::get_mut(mem)
                         {
                             // MP4 validation already completed and no Reader
                             // holds a clone; reclaim every uploaded chunk.
-                            take_segment_one(
-                                &mut owned.segments,
-                                offset,
-                                n,
-                                read_hint,
-                                reclaimed,
-                                any_reclaimed,
-                                Discard::All,
-                            )
+                            take_segment_one(&mut owned.segments, offset, n, cursor, Discard::All)
                         } else {
-                            read_segment_one(&mem.segments, offset, n, read_hint)
+                            read_segment_one(&mem.segments, offset, n, &mut cursor.hint)
                         }
                     }
                 };
@@ -1104,14 +1105,12 @@ impl Buffer {
                     ReadMode::Exact => {
                         read_segments_exact(&m.ready, offset, n, Some(&m.reservation))
                     }
-                    ReadMode::Single => read_segment_one(&m.ready, offset, n, read_hint),
+                    ReadMode::Single => read_segment_one(&m.ready, offset, n, &mut cursor.hint),
                     ReadMode::Take => take_segment_one(
                         &mut m.ready,
                         offset,
                         n,
-                        read_hint,
-                        reclaimed,
-                        any_reclaimed,
+                        cursor,
                         Discard::Tracker(mp4.as_ref()),
                     ),
                 };
@@ -1668,7 +1667,7 @@ mod tests {
                 read_off += chunk.len() as u64;
             }
         }
-        assert!(w.buffer.0.state.lock().any_reclaimed);
+        assert!(w.buffer.0.state.lock().cursor.any_reclaimed);
 
         // Now stall the reader completely while writing > MAX_MEMORY_SEGMENTS chunks.
         while off < data.len() {
@@ -1690,6 +1689,77 @@ mod tests {
             read_off += chunk.len() as u64;
         }
         assert_eq!(collected, data);
+        drop(w);
+        assert_eq!(store.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn mp4_reclamation_handles_many_mdat_boxes_split_into_header_and_payload_chunks() {
+        // Construct a valid MP4 with 2,100 mdat boxes (> MAX_MEMORY_SEGMENTS / 2),
+        // writing each box as a separate header chunk + payload chunk while streaming
+        // through take_chunk, followed by the moov box at the end.
+        let base = crate::media::mp4::fixture(64);
+        // Extract ftyp (first box) and moov (last box) from the standard fixture.
+        let ftyp_len = u32::from_be_bytes(base[0..4].try_into().unwrap()) as usize;
+        let ftyp = &base[..ftyp_len];
+        let mut pos = ftyp_len;
+        let mut moov = Vec::new();
+        while pos + 8 <= base.len() {
+            let sz = u32::from_be_bytes(base[pos..pos + 4].try_into().unwrap()) as usize;
+            if &base[pos + 4..pos + 8] == b"moov" {
+                moov.extend_from_slice(&base[pos..pos + sz]);
+            }
+            pos += sz;
+        }
+        assert!(!moov.is_empty());
+
+        let mdat_count = MAX_MEMORY_SEGMENTS / 2 + 64;
+        let payload_len = COALESCE_LIMIT + 1;
+        let box_size = (8 + payload_len) as u32;
+        let mut mdat_hdr = [0u8; 8];
+        mdat_hdr[..4].copy_from_slice(&box_size.to_be_bytes());
+        mdat_hdr[4..8].copy_from_slice(b"mdat");
+        let payload = vec![0xABu8; payload_len];
+
+        let total = ftyp.len() as u64 + (mdat_count as u64) * (box_size as u64) + moov.len() as u64;
+        let mut cfg = Config::fixture();
+        cfg.memory_file = total + MAX_SEGMENT_META + (1 << 20);
+        cfg.memory_total = cfg.memory_file;
+        let store = Store::new(&cfg);
+        let w = store.open(Some(total)).await.unwrap();
+        w.enable_mp4_streaming();
+
+        let mut off = 0u64;
+        let mut read_off = 0u64;
+        w.write(off, Bytes::copy_from_slice(ftyp)).await.unwrap();
+        off += ftyp.len() as u64;
+        for _ in 0..mdat_count {
+            w.write(off, Bytes::copy_from_slice(&mdat_hdr))
+                .await
+                .unwrap();
+            off += 8;
+            w.write(off, Bytes::copy_from_slice(&payload))
+                .await
+                .unwrap();
+            off += payload_len as u64;
+            while read_off < off {
+                let chunk = w.buffer.take_chunk(read_off, 64 << 10).await.unwrap();
+                read_off += chunk.len() as u64;
+            }
+        }
+        w.write(off, Bytes::copy_from_slice(&moov)).await.unwrap();
+        off += moov.len() as u64;
+        assert_eq!(off, total);
+        while read_off < total {
+            let chunk = w.buffer.take_chunk(read_off, 64 << 10).await.unwrap();
+            read_off += chunk.len() as u64;
+        }
+        assert_eq!(w.seal().unwrap(), total);
+        assert_eq!(
+            crate::media::mp4::dimensions(&w.buffer).await.unwrap(),
+            (1280, 720)
+        );
+        w.verify().unwrap();
         drop(w);
         assert_eq!(store.used(), 0);
     }

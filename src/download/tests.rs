@@ -530,25 +530,34 @@ async fn stream_shared_enforces_subscriber_retry_ledgers_and_clears_failed_buffe
     bad.truncate(bad.len() - 1);
     let bad = Bytes::from(bad);
     let calls = Arc::new(AtomicUsize::new(0));
-    let c = calls.clone();
+    let first_attempt_gate = Arc::new(tokio::sync::Notify::new());
+    let (c, fg) = (calls.clone(), first_attempt_gate.clone());
     let server = Server::new(Router::new().fallback(move |uri: Uri| {
         let good = good.clone();
         let bad = bad.clone();
-        let c = c.clone();
+        let (c, fg) = (c.clone(), fg.clone());
         async move {
             let n = c.fetch_add(1, Ordering::SeqCst);
             if uri.path() == "/always-fail" {
                 return (StatusCode::BAD_GATEWAY, "upstream down").into_response();
             }
             if n == 0 {
-                // Known-length truncated attempt (allocates buffer generation 1 then fails).
+                // Known-length truncated attempt streamed so generation 1 is
+                // allocated and observed by the subscriber before failing EOF.
                 let declared = (bad.len() + 1).to_string();
+                let first = bad.slice(..16384);
+                let rest = bad.slice(16384..);
+                let stream = async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(first);
+                    fg.notified().await;
+                    yield Ok::<_, std::io::Error>(rest);
+                };
                 return (
                     [
                         ("content-type", "video/mp4"),
                         ("content-length", declared.as_str()),
                     ],
-                    bad,
+                    Body::from_stream(stream),
                 )
                     .into_response();
             }
@@ -578,20 +587,36 @@ async fn stream_shared_enforces_subscriber_retry_ledgers_and_clears_failed_buffe
     assert_eq!(err.code, "upstream_network_error");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // Case 2: Attempt 1 fails pre-verification (known length), attempt 2 succeeds
-    // with unknown length. NDJSON observer sees attempt 2, and `started` is cleared
-    // so only the winning buffer stays resident while `hold` is alive.
+    // Case 2: Attempt 1 announces generation 1 (known length), fails verification
+    // on truncation, and attempt 2 succeeds with unknown length. NDJSON observer
+    // sees attempt 2, and `started` is cleared so only the winning buffer stays
+    // resident while `hold` is alive.
     calls.store(0, Ordering::SeqCst);
     let op1 = budgeted_op(10_000, 1);
     let mut events = op1.observe();
     let src_retry = fixture(&dl, &format!("{}/flaky", server.url), Kind::Video);
     let (tx2, mut rx2) = mpsc::unbounded_channel();
-    let (done, hold) = dl.stream_shared(src_retry, 0, &op1, &tx2).await.unwrap();
+    let dl_task = dl.clone();
+    let op_task = op1.clone();
+    let shared_task =
+        tokio::spawn(async move { dl_task.stream_shared(src_retry, 0, &op_task, &tx2).await });
+
+    // Confirm first-generation buffer is announced and reserved, then let attempt 1 fail.
+    let stale = timeout(Duration::from_secs(5), rx2.recv())
+        .await
+        .unwrap()
+        .expect("expected first-generation buffer announcement");
+    assert!(dl.store.used() >= stale.size);
+    first_attempt_gate.notify_one();
+
+    let (done, hold) = timeout(Duration::from_secs(5), shared_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    // Drop the stale first-generation MediaFile received on rx2; SharedProgress.started
-    // must already be cleared so only `done`'s buffer remains in dl.store (not both).
-    drop(rx2.try_recv());
-    drop((tx2, rx2));
+    assert!(stale.data.failed());
+    drop((stale, rx2));
     let used_with_hold = dl.store.used();
     assert!(
         used_with_hold < done.file.size * 2,
@@ -751,9 +776,15 @@ async fn weak_etag_host_cache_records_original_and_final_hosts_across_redirects(
     assert_eq!(range_calls.load(Ordering::SeqCst), 1);
 
     // Second fetch against the original `localhost` URL skips the Range probe
-    // because both original (`localhost`) and final (`127.0.0.1`) hosts were cached.
+    // because the original host was cached.
     let src2 = fixture(&dl, &start_url, Kind::Video);
     dl.asset(&src2, &op).await.unwrap();
+    assert_eq!(range_calls.load(Ordering::SeqCst), 1);
+
+    // Direct fetch against the final `127.0.0.1` redirect host also skips the
+    // Range probe because both hosts were cached.
+    let src3 = fixture(&dl, &format!("{}/final.mp4", final_server.url), Kind::Video);
+    dl.asset(&src3, &op).await.unwrap();
     assert_eq!(range_calls.load(Ordering::SeqCst), 1);
     test_support::close(&platform).await;
     t.close().await;

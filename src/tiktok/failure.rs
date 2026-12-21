@@ -29,7 +29,9 @@ pub fn recoverable(e: &Error) -> bool {
     matches!(e.code, "identity_rejected" | "signature_rejected")
 }
 pub fn public(mut e: Error) -> Error {
-    if matches!(
+    if e.code == "invalid_media_url" {
+        e.code = "upstream_network_error";
+    } else if matches!(
         e.code,
         "upstream_unavailable"
             | "upstream_blocked"

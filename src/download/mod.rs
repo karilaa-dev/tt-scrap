@@ -20,14 +20,7 @@ use reqwest::{
     header::{HeaderMap, HeaderValue},
 };
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     sync::{
         Notify,
@@ -138,7 +131,6 @@ pub struct Batch<'a> {
     route: Arc<Route>,
     binding: Binding,
     recovery: Mutex<Option<Error>>,
-    local_rejection: AtomicBool,
     retried: bool,
 }
 #[derive(Clone)]
@@ -235,7 +227,6 @@ impl Downloader {
             route,
             binding,
             recovery: Mutex::new(None),
-            local_rejection: AtomicBool::new(false),
             retried: false,
         })
     }
@@ -279,7 +270,6 @@ impl Downloader {
             route,
             binding,
             recovery: Mutex::new(None),
-            local_rejection: AtomicBool::new(false),
             retried: false,
         })
     }
@@ -686,7 +676,7 @@ impl Batch<'_> {
                 identity,
                 proxy_version,
                 ..
-            } if !self.local_rejection.load(Ordering::Relaxed) => {
+            } => {
                 self.dl.service.tt.report_media_outcome(
                     identity,
                     *proxy_version,
@@ -830,8 +820,7 @@ impl Transfer<'_> {
                 for hop in 0..10 {
                     let https_only = hop > 0;
                     if !net::check_media_url(&url, https_only).await || is_app_host_name(&url) {
-                        self.batch.local_rejection.store(true, Ordering::Relaxed);
-                        return Err(invalid("Media URL is invalid"));
+                        return Err(Error::new("invalid_media_url", "Media URL is invalid", 502));
                     }
                     let res = timeout(
                         wait,
@@ -881,7 +870,6 @@ impl Transfer<'_> {
     }
 
     async fn once(&self, source: &str) -> Result<Downloaded> {
-        self.batch.local_rejection.store(false, Ordering::Relaxed);
         let cfg = &self.batch.dl.service.cfg;
         // Streamed Telegram uploads consume bytes sequentially from byte 0;
         // skipping Range probing avoids weak/missing-ETag double fetches and

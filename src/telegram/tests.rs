@@ -362,15 +362,17 @@ async fn standalone_thumbnails_coalesce_concurrent_misses_and_account_spool_memo
     let cover_bytes =
         Bytes::from_static(include_bytes!("../../tests/fixtures/media/animated.webp"));
     let cover_calls = Arc::new(AtomicUsize::new(0));
+    let cover_entered = Arc::new(Notify::new());
     let gate = Arc::new(Notify::new());
-    let (cc, g) = (cover_calls.clone(), gate.clone());
+    let (cc, ce, g) = (cover_calls.clone(), cover_entered.clone(), gate.clone());
     let server = Server::new(Router::new().fallback(move |req: Request| {
         let cover = cover_bytes.clone();
-        let (cc, g) = (cc.clone(), g.clone());
+        let (cc, ce, g) = (cc.clone(), ce.clone(), g.clone());
         async move {
             match req.uri().path() {
                 "/cover" => {
                     cc.fetch_add(1, Ordering::SeqCst);
+                    ce.notify_one();
                     g.notified().await;
                     ([("content-type", "image/webp")], cover).into_response()
                 }
@@ -437,13 +439,16 @@ async fn standalone_thumbnails_coalesce_concurrent_misses_and_account_spool_memo
         let mut ev = Event::default();
         tg1.send(p1, &op, &mut ev).await
     });
+    // Wait deterministically until t1 has registered in_flight_thumbs and entered /cover.
+    timeout(Duration::from_secs(2), cover_entered.notified())
+        .await
+        .unwrap();
     let t2 = tokio::spawn(async move {
         let op = Operation::default();
         let mut ev = Event::default();
         tg2.send(p2, &op, &mut ev).await
     });
-    // Wait until cover fetch starts, then release it.
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     gate.notify_waiters();
     t1.await.unwrap().unwrap();
     t2.await.unwrap().unwrap();
