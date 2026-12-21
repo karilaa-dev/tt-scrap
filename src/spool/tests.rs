@@ -192,6 +192,27 @@ async fn interrupted_writer_releases_all_waiters_even_after_seal() {
 }
 
 #[tokio::test]
+async fn shared_upload_can_measure_a_split_movie_before_the_video_finishes() {
+    let bytes = crate::media::mp4::video_fixture(250_000, 720, 1280, true);
+    let store = Store::new(&Config::fixture());
+    let writer = store.open(Some(bytes.len() as u64)).await.unwrap();
+    writer.enable_mp4_streaming();
+    assert!(writer.buffer.try_share());
+    writer
+        .write(0, Bytes::copy_from_slice(&bytes[..48]))
+        .await
+        .unwrap();
+    let mut preview = std::pin::pin!(writer.buffer.preview_dimensions());
+    assert!(futures_util::poll!(&mut preview).is_pending());
+    writer
+        .write(48, Bytes::copy_from_slice(&bytes[48..1024]))
+        .await
+        .unwrap();
+    assert_eq!(preview.await, Some((720, 1280)));
+    assert!(writer.buffer.try_share());
+}
+
+#[tokio::test]
 async fn mp4_streaming_reclaims_mdat_and_still_rejects_invalid_mp4() {
     fn atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         [

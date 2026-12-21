@@ -4,7 +4,7 @@ use super::{Telegram, plan::Item};
 use crate::{
     cache::{Cache, UuidBuildHasher},
     download::Batch,
-    media::{MediaFile, Mode},
+    media::{Mode, PreparedImage},
     model::{Asset, Details, Kind, Post},
     operation::Operation,
 };
@@ -21,18 +21,18 @@ const COVER_PREFETCH_LIMIT: usize = 10 << 20;
 
 enum Progress {
     Loading,
-    Ready(Arc<MediaFile>),
+    Ready(Arc<PreparedImage>),
     Missing,
 }
 
 enum Claim {
-    Cached(Arc<MediaFile>),
+    Cached(Arc<PreparedImage>),
     Wait(watch::Receiver<Progress>),
     Fetch(Publisher),
 }
 
 pub(super) struct Thumbnails {
-    cache: Cache<MediaFile, Uuid, UuidBuildHasher>,
+    cache: Cache<PreparedImage, Uuid, UuidBuildHasher>,
     pending: Mutex<HashMap<Uuid, watch::Receiver<Progress>, UuidBuildHasher>>,
     slots: Arc<Semaphore>,
 }
@@ -68,7 +68,7 @@ impl Thumbnails {
         })
     }
 
-    fn cache(&self, cover: &Asset, file: Arc<MediaFile>, ttl: Duration) {
+    fn cache(&self, cover: &Asset, file: Arc<PreparedImage>, ttl: Duration) {
         if let Ok(remaining) = (cover.expires_at - chrono::Utc::now()).to_std() {
             self.cache
                 .insert_key(cover.asset_id, file, Instant::now() + remaining.min(ttl));
@@ -86,7 +86,7 @@ struct Publisher {
 }
 
 impl Publisher {
-    fn publish(mut self, cover: &Asset, file: MediaFile, ttl: Duration) -> Arc<MediaFile> {
+    fn publish(mut self, cover: &Asset, file: PreparedImage, ttl: Duration) -> Arc<PreparedImage> {
         let file = Arc::new(file);
         self.owner.cache(cover, file.clone(), ttl);
         self.result = Progress::Ready(file.clone());
@@ -103,7 +103,7 @@ impl Drop for Publisher {
     }
 }
 
-async fn wait_for_cover(mut rx: watch::Receiver<Progress>) -> Option<Arc<MediaFile>> {
+async fn wait_for_cover(mut rx: watch::Receiver<Progress>) -> Option<Arc<PreparedImage>> {
     let result = rx
         .wait_for(|state| !matches!(state, Progress::Loading))
         .await
@@ -152,14 +152,22 @@ impl Telegram {
         });
     }
 
-    async fn fetch_thumbnail(&self, cover: &Asset, publisher: Publisher) -> Option<Arc<MediaFile>> {
+    async fn fetch_thumbnail(
+        &self,
+        cover: &Asset,
+        publisher: Publisher,
+    ) -> Option<Arc<PreparedImage>> {
         let cfg = &self.dl.service.cfg;
         let src = self.dl.service.assets.get_id(cover.asset_id).ok()?;
         let file = self
             .dl
             .fetch_cover(&src, COVER_PREFETCH_LIMIT, cfg.thumbnail_wait)
             .await?;
-        let prepared = self.images.prepare(file, Mode::Thumbnail).await.ok()?;
+        let prepared = self
+            .images
+            .prepare_image(file, Mode::Thumbnail)
+            .await
+            .ok()?;
         Some(publisher.publish(cover, prepared, cfg.cache_ttl))
     }
 
@@ -168,7 +176,7 @@ impl Telegram {
         item: &Item,
         document: bool,
         batch: Option<(&Batch<'_>, &Operation)>,
-    ) -> Option<MediaFile> {
+    ) -> Option<PreparedImage> {
         let cfg = &self.dl.service.cfg;
         let cover = item.cover.as_ref()?;
         if document || item.source.asset.kind == Kind::Image || cfg.thumbnail_wait.is_zero() {
@@ -214,22 +222,21 @@ impl Telegram {
         cover: &Asset,
         batch: &Batch<'_>,
         op: &Operation,
-    ) -> Option<MediaFile> {
+    ) -> Option<PreparedImage> {
         let src = self.dl.service.assets.get_id(cover.asset_id).ok()?;
         let file = batch
             .transfer(&src, &op.optional(), 0, false, None)
             .await
             .ok()?
             .file;
-        self.images.prepare(file, Mode::Thumbnail).await.ok()
+        self.images.prepare_image(file, Mode::Thumbnail).await.ok()
     }
 }
 
-fn named(file: &MediaFile, item: &Item) -> MediaFile {
-    MediaFile {
-        filename: format!("{}_thumbnail.jpg", item.source.asset.asset_id),
-        ..file.clone()
-    }
+fn named(image: &PreparedImage, item: &Item) -> PreparedImage {
+    let mut image = image.clone();
+    image.file.filename = format!("{}_thumbnail.jpg", item.source.asset.asset_id);
+    image
 }
 
 #[cfg(test)]

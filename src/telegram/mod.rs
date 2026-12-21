@@ -198,13 +198,12 @@ impl Telegram {
             file: item.file,
         }];
         if field == "video"
-            && item.width > 0
-            && item.height > 0
+            && let Some((width, height)) = item.dimensions
             && !fields.contains_key("width")
             && !fields.contains_key("height")
         {
-            fields.insert("width".into(), json!(item.width));
-            fields.insert("height".into(), json!(item.height));
+            fields.insert("width".into(), json!(width));
+            fields.insert("height".into(), json!(height));
         }
         if let Some(thumb) = item.thumbnail {
             fields.insert("thumbnail".into(), json!("attach://thumbnail_file"));
@@ -335,6 +334,10 @@ impl Telegram {
                     if item.kind == Kind::Video {
                         value.insert("supports_streaming".into(), Value::Bool(true));
                         value.extend(video.clone());
+                        if let Some((width, height)) = item.dimensions {
+                            value.insert("width".into(), json!(width));
+                            value.insert("height".into(), json!(height));
+                        }
                     }
                 }
                 uploads.push(Upload {

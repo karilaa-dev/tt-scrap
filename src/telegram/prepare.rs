@@ -5,7 +5,7 @@ use super::{
 use crate::{
     Error, Result,
     download::{Batch, Downloaded, SharedHold},
-    media::{MediaFile, Mode},
+    media::{MediaFile, Mode, PreparedImage},
     model::{Kind, Route},
     operation::Operation,
 };
@@ -18,8 +18,35 @@ pub(super) struct Prepared {
     pub kind: Kind,
     pub file: MediaFile,
     pub thumbnail: Option<MediaFile>,
-    pub width: u32,
-    pub height: u32,
+    pub dimensions: Option<(u32, u32)>,
+}
+
+impl Prepared {
+    fn new(
+        kind: Kind,
+        file: MediaFile,
+        thumbnail: Option<PreparedImage>,
+        dimensions: Option<(u32, u32)>,
+    ) -> Self {
+        // A platform cover can be a square crop of a portrait video. Compare
+        // the actual JPEG after resizing, tolerating a single rounding pixel.
+        let thumbnail = thumbnail
+            .filter(|image| {
+                kind != Kind::Video
+                    || dimensions.is_some_and(|(w, h)| {
+                        let (tw, th) = image.dimensions;
+                        (u64::from(w) * u64::from(th)).abs_diff(u64::from(h) * u64::from(tw))
+                            <= u64::from(w.max(h))
+                    })
+            })
+            .map(|image| image.file);
+        Self {
+            kind,
+            file,
+            thumbnail,
+            dimensions,
+        }
+    }
 }
 
 fn jpeg_document(kind: Kind, document: bool, file: &MediaFile) -> bool {
@@ -60,13 +87,17 @@ impl Telegram {
             let mut next = first;
             while let Some(file) = next {
                 if !jpeg_document(kind, document, &file) && !file.data.failed() {
-                    let _ = stream.send(Prepared {
-                        kind,
-                        file,
-                        thumbnail: thumb.clone(),
-                        width: 0,
-                        height: 0,
-                    });
+                    // Inspect this attempt's own buffer. A retry may serve a
+                    // different rendition. Never wait for the full download.
+                    let dimensions = if kind == Kind::Video && !document {
+                        timeout(Duration::from_millis(150), file.data.preview_dimensions())
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    let _ = stream.send(Prepared::new(kind, file, thumb.clone(), dimensions));
                 }
                 next = rx.recv().await;
             }
@@ -107,7 +138,7 @@ impl Telegram {
     async fn finish_item(
         &self,
         downloaded: Downloaded,
-        thumbnail: Option<MediaFile>,
+        thumbnail: Option<PreparedImage>,
         kind: Kind,
         document: bool,
     ) -> Result<Prepared> {
@@ -127,13 +158,10 @@ impl Telegram {
                     )
                 })?;
         }
-        Ok(Prepared {
-            file,
-            kind,
-            thumbnail,
-            width: downloaded.width,
-            height: downloaded.height,
-        })
+        let dimensions =
+            (kind == Kind::Video && !document && downloaded.width > 0 && downloaded.height > 0)
+                .then_some((downloaded.width, downloaded.height));
+        Ok(Prepared::new(kind, file, thumbnail, dimensions))
     }
 
     pub(super) async fn prepare_all(&self, plan: &Plan, op: &Operation) -> Result<Vec<Prepared>> {

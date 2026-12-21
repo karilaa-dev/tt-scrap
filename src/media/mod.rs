@@ -55,4 +55,5 @@ pub struct MediaFile {
 }
 
 mod images;
+pub(crate) use images::PreparedImage;
 pub use images::{Mode, Processor};

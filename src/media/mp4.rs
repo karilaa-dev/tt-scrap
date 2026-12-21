@@ -1,5 +1,5 @@
-//! Seek over media data and read at most 8 MiB of movie metadata. The video
-//! sample entry describes the encoded dimensions, even for rotated tracks.
+//! Seek over media data and read at most 8 MiB of movie metadata. A valid
+//! video can have an ambiguous display size. Never guess a preview for it.
 use crate::{
     Error, Result,
     spool::{Buffer, Movie, ReadyMemory},
@@ -9,6 +9,9 @@ use std::io::{Read, Seek, SeekFrom};
 pub(crate) const MOOV_LIMIT: u64 = 8 << 20;
 pub(crate) const MAX_BOXES: usize = 10000;
 type Dimensions = (u32, u32);
+// Downloaded uses a zero pair for absent dimensions. Invalid media is still
+// rejected separately, before the upload can commit.
+const UNKNOWN: Dimensions = (0, 0);
 
 fn invalid() -> Error {
     Error::new(
@@ -158,7 +161,76 @@ fn boxes(mut data: &[u8]) -> Option<BoxIter<'_>> {
     Some(BoxIter { data: orig })
 }
 
+// Track headers store an unrotated 16.16 display size and a transform.
+// Accept orthogonal rotations/reflections. Omit ambiguous scaling, cropping
+// and non-square pixels instead of treating encoded pixels as display units.
+fn display_size(track: &[u8], encoded: Dimensions) -> Option<Dimensions> {
+    let mut headers = boxes(track)?.filter(|v| v.kind == b"tkhd");
+    let Some(header) = headers.next() else {
+        return Some(encoded);
+    };
+    if headers.next().is_some() {
+        return None;
+    }
+    let start = match header.body.first()? {
+        0 => 40,
+        1 => 52,
+        _ => return None,
+    };
+    let values: &[[u8; 4]; 11] = header
+        .body
+        .get(start..start + 44)?
+        .as_chunks()
+        .0
+        .try_into()
+        .ok()?;
+    let [a, b, u, c, d, v, _, _, scale, w, h] = values.map(i32::from_be_bytes);
+    if (u, v, scale) != (0, 0, 1 << 30)
+        || (w as u32, h as u32) != (encoded.0 << 16, encoded.1 << 16)
+    {
+        return None;
+    }
+    match (
+        a.unsigned_abs(),
+        b.unsigned_abs(),
+        c.unsigned_abs(),
+        d.unsigned_abs(),
+    ) {
+        (65536, 0, 0, 65536) => Some(encoded),
+        (0, 65536, 65536, 0) => Some((encoded.1, encoded.0)),
+        _ => None,
+    }
+}
+
+fn sample_size(entry: Atom<'_>) -> Option<Dimensions> {
+    let [a, b, c, d] = *entry.body.get(24..28)? else {
+        return None;
+    };
+    let w = u16::from_be_bytes([a, b]);
+    let h = u16::from_be_bytes([c, d]);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if let Some(extra) = entry.body.get(78..) {
+        for ext in boxes(extra)? {
+            match ext.kind {
+                b"clap" => return None,
+                b"pasp"
+                    if ext.body.len() != 8
+                        || ext.body[..4] != ext.body[4..]
+                        || ext.body[..4] == [0; 4] =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+    }
+    Some((w.into(), h.into()))
+}
+
 fn samples(data: &[u8]) -> Option<Option<Dimensions>> {
+    let mut found = None;
     for table in boxes(data)?.filter(|v| v.kind == b"stbl") {
         for description in boxes(table.body)?.filter(|v| v.kind == b"stsd") {
             let Some(entries) = description.body.get(8..) else {
@@ -181,17 +253,18 @@ fn samples(data: &[u8]) -> Option<Option<Dimensions>> {
                 ) {
                     continue;
                 }
-                if let Some(&[a, b, c, d]) = entry.body.get(24..28) {
-                    let w = u16::from_be_bytes([a, b]);
-                    let h = u16::from_be_bytes([c, d]);
-                    if w > 0 && h > 0 {
-                        return Some(Some((w.into(), h.into())));
-                    }
+                if entry.body.len() < 28 {
+                    continue;
                 }
+                let size = sample_size(entry).unwrap_or(UNKNOWN);
+                if found.is_some_and(|previous| previous != size) {
+                    return Some(Some(UNKNOWN));
+                }
+                found = Some(size);
             }
         }
     }
-    Some(None)
+    Some(found)
 }
 
 pub(crate) fn parse_movie_dimensions(data: &[u8]) -> Option<Dimensions> {
@@ -199,6 +272,7 @@ pub(crate) fn parse_movie_dimensions(data: &[u8]) -> Option<Dimensions> {
 }
 
 fn movie_dimensions(data: &[u8]) -> Option<Dimensions> {
+    let mut found = None;
     for track in boxes(data)?.filter(|v| v.kind == b"trak") {
         for media in boxes(track.body)?.filter(|v| v.kind == b"mdia") {
             let children = boxes(media.body)?;
@@ -210,27 +284,37 @@ fn movie_dimensions(data: &[u8]) -> Option<Dimensions> {
             }
             for info in children.filter(|v| v.kind == b"minf") {
                 if let Some(dimensions) = samples(info.body)? {
-                    return Some(dimensions);
+                    if found.is_some() {
+                        return Some(UNKNOWN);
+                    }
+                    found = Some(display_size(track.body, dimensions).unwrap_or(UNKNOWN));
                 }
             }
         }
     }
-    None
+    found
+}
+
+#[cfg(test)]
+fn atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    [
+        &((body.len() + 8) as u32).to_be_bytes(),
+        kind.as_slice(),
+        body,
+    ]
+    .concat()
 }
 
 #[cfg(test)]
 pub fn fixture(extra: usize) -> Vec<u8> {
-    fn atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        [
-            &((body.len() + 8) as u32).to_be_bytes(),
-            kind.as_slice(),
-            body,
-        ]
-        .concat()
-    }
+    video_fixture(extra, 1280, 720, false)
+}
+
+#[cfg(test)]
+pub fn video_fixture(extra: usize, width: u16, height: u16, faststart: bool) -> Vec<u8> {
     let mut sample = vec![0; 24];
-    sample.extend(1280u16.to_be_bytes());
-    sample.extend(720u16.to_be_bytes());
+    sample.extend(width.to_be_bytes());
+    sample.extend(height.to_be_bytes());
     let description = atom(b"stsd", &[vec![0; 8], atom(b"avc1", &sample)].concat());
     let info = atom(b"minf", &atom(b"stbl", &description));
     let handler = atom(b"hdlr", b"\0\0\0\0\0\0\0\0vide");
@@ -238,18 +322,68 @@ pub fn fixture(extra: usize) -> Vec<u8> {
         b"moov",
         &atom(b"trak", &atom(b"mdia", &[handler, info].concat())),
     );
-    [
+    let mut atoms = [
         atom(b"ftyp", b"isom"),
         atom(b"mdat", &vec![17; extra]),
         movie,
-    ]
-    .concat()
+    ];
+    if faststart {
+        atoms.swap(1, 2);
+    }
+    atoms.concat()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[test]
+    fn track_rotation_and_ambiguous_display_sizes() {
+        let movie = video_fixture(0, 1280, 720, false);
+        let start = movie.windows(4).position(|tag| tag == b"trak").unwrap() + 4;
+        let track = &movie[start..];
+        let with_header = |version: u8, matrix: [i32; 4], w: i32| {
+            let [a, b, c, d] = matrix;
+            let mut header = vec![0; if version == 1 { 52 } else { 40 }];
+            header[0] = version;
+            for value in [a, b, 0, c, d, 0, 0, 0, 1 << 30, w << 16, 720 << 16] {
+                header.extend(value.to_be_bytes());
+            }
+            let data = [atom(b"tkhd", &header), track.to_vec()].concat();
+            movie_dimensions(&atom(b"trak", &data))
+        };
+        let one = 1 << 16;
+        assert_eq!(with_header(0, [one, 0, 0, one], 1280), Some((1280, 720)));
+        assert_eq!(with_header(1, [0, one, -one, 0], 1280), Some((720, 1280)));
+        assert_eq!(with_header(0, [0, -one, one, 0], 1280), Some((720, 1280)));
+        assert_eq!(with_header(0, [one, 0, 0, one], 720), Some(UNKNOWN));
+        assert_eq!(with_header(0, [one, one, 0, one], 1280), Some(UNKNOWN));
+        let multi = [atom(b"trak", track), atom(b"trak", track)].concat();
+        assert_eq!(movie_dimensions(&multi), Some(UNKNOWN));
+    }
+
+    #[test]
+    fn non_square_pixels_do_not_supply_a_preview_size() {
+        let mut sample = vec![0; 78];
+        sample[24..28].copy_from_slice(&[5, 0, 2, 208]);
+        sample.extend(atom(b"pasp", &[0, 0, 0, 4, 0, 0, 0, 3]));
+        assert_eq!(
+            sample_size(Atom {
+                kind: b"avc1",
+                body: &sample
+            }),
+            None
+        );
+        *sample.last_mut().unwrap() = 4;
+        assert_eq!(
+            sample_size(Atom {
+                kind: b"avc1",
+                body: &sample
+            }),
+            Some((1280, 720))
+        );
+    }
+
     #[test]
     fn skip_mdat_and_reject_spoofed_or_truncated_video() {
         let mut movie = fixture(200_000);

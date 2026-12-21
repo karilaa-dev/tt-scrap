@@ -19,6 +19,15 @@ pub(super) struct Mp4StreamTracker {
 }
 
 impl Mp4StreamTracker {
+    // A skipped box extending past the ready prefix (usually mdat) means
+    // waiting for the movie could block the upload until the end of the file.
+    pub(super) fn preview(&self, ready: u64) -> Option<Movie> {
+        if self.movie == Movie::Unparsed && self.next_box > ready {
+            return None;
+        }
+        Some(self.movie)
+    }
+
     pub(super) fn is_discardable(&self, end: u64) -> bool {
         self.movie != Movie::Invalid && end <= self.next_box
     }

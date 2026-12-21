@@ -381,7 +381,7 @@ async fn extraction_download_and_confirmed_delivery_over_http() {
                     }))
                     .into_response()
                 }
-                "/video" => ([("content-type", "video/mp4")], mp4::fixture(160_000)).into_response(),
+                "/video" => ([("content-type", "video/mp4")], mp4::video_fixture(160_000, 640, 640, true)).into_response(),
                 "/audio" => ([("content-type", "audio/mpeg")], b"ID3\x03\x00\x00\x00\x00\x00\x00mp3".as_slice()).into_response(),
                 "/cover" => {
                     covers.fetch_add(1, Ordering::SeqCst);
@@ -441,7 +441,7 @@ async fn extraction_download_and_confirmed_delivery_over_http() {
     assert!(!post_data.to_string().contains("127.0.0.1"));
     let url = post_data["media"][0]["download_url"].as_str().unwrap();
     let download = get(url).send().await.unwrap();
-    let mp4 = mp4::fixture(160_000);
+    let mp4 = mp4::video_fixture(160_000, 640, 640, true);
     let digest = hex::encode(Sha256::digest(&mp4));
     if download.status() != 200 {
         panic!("asset response {}", download.text().await.unwrap());

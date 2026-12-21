@@ -1016,6 +1016,31 @@ impl Buffer {
             _ => Err(Error::internal()),
         }
     }
+    /// Wait only for leading MP4 metadata. A disk spill, a failed attempt or
+    /// a trailing movie leaves the preview unspecified. Final validation still
+    /// runs on the complete transfer before Telegram can receive the tail.
+    pub(crate) async fn preview_dimensions(&self) -> Option<(u32, u32)> {
+        loop {
+            let changed = self.0.changed.notified();
+            {
+                let state = self.0.state.lock();
+                let movie = match &state.backing {
+                    Backing::Writable(_) if state.phase == Phase::Writing => {
+                        state.mp4.as_ref()?.preview(state.ready)?
+                    }
+                    Backing::Ready(mem) => mem.movie,
+                    _ => return None,
+                };
+                match movie {
+                    Movie::Unparsed if state.phase == Phase::Writing => {}
+                    Movie::Dimensions(w, h) if w > 0 && h > 0 => return Some((w, h)),
+                    _ => return None,
+                }
+            }
+            changed.await;
+        }
+    }
+
     pub async fn verified(&self) -> Result<()> {
         loop {
             let ready = self.0.changed.notified();
@@ -1037,8 +1062,8 @@ impl Buffer {
         if s.cursor.readers.reclaimed() || s.phase == Phase::Failed {
             return false;
         }
+        // Shared readers retain all bytes but can still use the parsed movie.
         s.cursor.readers = Readers::Shared;
-        s.mp4 = None;
         true
     }
 

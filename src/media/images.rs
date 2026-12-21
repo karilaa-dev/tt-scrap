@@ -52,6 +52,12 @@ fn units(bytes: u64) -> u32 {
     bytes.div_ceil(UNIT).clamp(1, u32::MAX as u64) as u32
 }
 
+#[derive(Clone)]
+pub(crate) struct PreparedImage {
+    pub file: MediaFile,
+    pub dimensions: (u32, u32),
+}
+
 pub struct Processor {
     slots: Arc<Semaphore>,
     memory: Arc<Semaphore>,
@@ -70,6 +76,9 @@ impl Processor {
         }
     }
     pub async fn prepare(&self, file: MediaFile, mode: Mode) -> Result<MediaFile> {
+        Ok(self.prepare_image(file, mode).await?.file)
+    }
+    pub(crate) async fn prepare_image(&self, file: MediaFile, mode: Mode) -> Result<PreparedImage> {
         if file.size == 0 || file.size > MAX_ENCODED_IMAGE_BYTES {
             return Err(invalid());
         }
@@ -544,7 +553,7 @@ fn convert(
     mode: Mode,
     info: Info,
     cancel: &CancellationToken,
-) -> Result<MediaFile> {
+) -> Result<PreparedImage> {
     let decoded = info.decode(&file.data, mode)?;
     if cancel.is_cancelled() {
         return Err(Error::timeout());
@@ -553,7 +562,10 @@ fn convert(
         Decoded::VerifiedPass => {
             file.filename = filename(&file.filename, info.mime);
             file.mime = info.mime;
-            return Ok(file);
+            return Ok(PreparedImage {
+                file,
+                dimensions: (info.width, info.height),
+            });
         }
         Decoded::Rgb { image, target } => finish_rgb(image, target, mode)?,
         Decoded::Dynamic(image) => {
@@ -596,11 +608,14 @@ fn convert(
             .map_err(|_| invalid())?;
         if encoded.len() as u64 <= limit {
             let mime = "image/jpeg";
-            return Ok(MediaFile {
-                size: encoded.len() as u64,
-                data: Buffer::from_bytes(encoded),
-                mime,
-                filename: filename(&file.filename, mime),
+            return Ok(PreparedImage {
+                dimensions: (w, h),
+                file: MediaFile {
+                    size: encoded.len() as u64,
+                    data: Buffer::from_bytes(encoded),
+                    mime,
+                    filename: filename(&file.filename, mime),
+                },
             });
         }
         quality = 75;
