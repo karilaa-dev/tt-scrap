@@ -104,6 +104,6 @@ Only a failed `not_started`, `uncommitted` or `rejected` outcome permits a dupli
 | Upstream routing, cache, parser or scheduler | Run `cargo test --locked --lib` with `platform::`, `cache::`, `identity::` or `instagram::` |
 | Cancellation, fragmentation or delivery | Run the same command with `download::`, `spool::`, `media::` or `telegram::` |
 | Stored state, ownership and process restart | [Disposable local database](../CONTRIBUTING.md#test-with-postgresql) and `make test-db` |
-| Full local verification | `make check` and `deploy/dokploy/swarm-settings-test.sh`. Use `make bench` for CPU and buffer work. |
+| Full local verification | `make check` and `deploy/dokploy/swarm-settings-test.sh`. Use `make bench` for CPU and buffer work or `make bench-http` for [loopback delivery](../benches/support/http.rs). |
 
 When adding a transition, identify its owner, the last point where cancellation is safe, the irreversible effect and the cleanup path. Add a test for an interrupted transition and a test for a late event. Keep the [public traces](fixtures) and this map aligned with the domain code.

@@ -21,7 +21,7 @@ docker build -t tt-scrap:test .
 
 ## Test with PostgreSQL
 
-The default suite lists PostgreSQL tests as ignored. Run `make test-db` explicitly for schema ownership, checkpointing, account persistence, attempt records and process restarts. It requires `TIKTOK_APP_TEST_DB_URL` and refuses to run in GitHub Actions. Each case creates and drops a random schema. Use a disposable database whose role can create schemas.
+The default suite lists PostgreSQL tests and the separate HTTP benchmark as ignored. Run `make test-db` explicitly for schema ownership, checkpointing, account persistence, attempt records and process restarts. It requires `TIKTOK_APP_TEST_DB_URL` and refuses to run in GitHub Actions. Each case creates and drops a random schema. Use a disposable database whose role can create schemas.
 
 ```sh
 docker run --detach --rm --name tt-scrap-test-db \
@@ -55,6 +55,8 @@ Keep the public [OpenAPI document](openapi.json), [operation protocol](docs/tikt
 ## Measure performance
 
 `make bench` runs the [offline benchmarks](benches/pipeline.rs) in optimized mode. Each workload warms up and reports the median of five samples lasting at least 700 ms each. Instagram photo, video and mixed carousel cases start with parsed JSON. They exercise rendition selection, normalization, asset registration and eviction. The buffer case writes, seals and reads 4 MiB in 128 KiB chunks.
+
+`make bench-http` runs the [HTTP benchmark](benches/support/http.rs) in an optimized test build. It starts two loopback listeners, one for the API and one for synthetic upstream responses. It checks 4 MiB deliveries with fresh and reused covers, eight concurrent 16 MiB uploads and NDJSON resolution. Fresh extraction can prefetch the cover before delivery begins. Both benchmark commands run without PostgreSQL, including when a test database URL is set.
 
 Run repeated trials on an idle machine with consistent CPU settings. Measure live service latency separately because network, upstream queueing and account limits can dominate these local costs.
 

@@ -4,6 +4,9 @@ use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+#[path = "../benches/support/http.rs"]
+mod benchmark;
+
 #[path = "../tests/support/mod.rs"]
 mod support;
 
