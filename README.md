@@ -25,6 +25,8 @@ Instagram uses the app backend by default. Mount a private session manifest or d
 
 Open `/docs` or `/redoc` on the running service for interactive documentation. Send `Authorization: Bearer <TT_SCRAP_API_KEY>` on versioned API requests, including TikTok downloads from `media[].download_url` and Instagram downloads from `media[].asset.download_url`. The complete route and response reference is also available at `/openapi.json`. [OpenAPI schema](openapi.json)
 
+Instagram posts can include music metadata and cover art. When that metadata is present, `music.audio` is always `null`. Clients should offer an audio download only when the extraction includes an audio asset. TikTok can supply one.
+
 Telegram albums can return HTTP 207 after partial delivery. A lost response after an upload commits can leave its outcome unknown. Check before resending. Clients that need a shared deadline and NDJSON progress can use the [TikTok operation protocol](docs/tiktok-operation.md).
 
 ## Identity lifecycle
