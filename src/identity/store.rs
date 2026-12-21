@@ -106,6 +106,57 @@ pub(super) struct Store {
 
 type Backend = (i32, DateTime<Utc>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Access {
+    Ready,
+    Reconnecting,
+    Unwritable,
+    Lost,
+}
+
+impl Access {
+    pub(super) fn require_ready(self) -> Result<()> {
+        match self {
+            Self::Ready => Ok(()),
+            Self::Reconnecting => Err(Error::unavailable(
+                "The identity pool is reconnecting to its database.",
+            )),
+            Self::Unwritable => Err(Error::unavailable(
+                "The identity pool cannot save its state.",
+            )),
+            Self::Lost => Err(Error::unavailable("The identity pool is unavailable.")),
+        }
+    }
+}
+
+enum Wake {
+    Listening,
+    Backoff(u64),
+}
+
+impl Wake {
+    async fn wait(&self, shared: &Shared) {
+        let delay = match self {
+            Self::Listening => 5,
+            Self::Backoff(seconds) => *seconds,
+        };
+        tokio::select! {
+            _ = shared.save_stop.cancelled() => {},
+            _ = shared.persist.notified(), if matches!(self, Self::Listening) => {},
+            _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+        }
+    }
+
+    fn failed(&mut self) -> u64 {
+        let seconds = match self {
+            Self::Listening => 1,
+            Self::Backoff(seconds) => (*seconds * 2).min(30),
+        };
+        *self = Self::Backoff(seconds);
+        seconds
+    }
+}
+
 #[derive(PartialEq, Eq)]
 enum Failure {
     Conflict,
@@ -322,21 +373,10 @@ impl Store {
     }
 
     pub(super) async fn run(mut self, shared: Arc<Shared>) -> bool {
-        let mut delay = 0;
+        let mut wake = Wake::Listening;
         loop {
             if !shared.save_stop.is_cancelled() {
-                if delay == 0 {
-                    tokio::select! {
-                        _ = shared.save_stop.cancelled() => {},
-                        _ = shared.persist.notified() => {},
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    }
-                } else {
-                    tokio::select! {
-                        _ = shared.save_stop.cancelled() => {},
-                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
-                    }
-                }
+                wake.wait(&shared).await;
             }
             if shared.save_stop.is_cancelled() && Batch::collect(&shared).empty() {
                 if let Some(db) = self.db.take() {
@@ -349,29 +389,28 @@ impl Store {
                 .unwrap_or(Err(Failure::Disconnected))
             {
                 Ok(()) => {
-                    if delay != 0 {
+                    if matches!(wake, Wake::Backoff(_)) {
                         tracing::info!("identity database restored");
                     }
-                    delay = 0;
-                    let mut s = shared.schedule.lock();
-                    s.connected = true;
-                    s.writable = true;
+                    wake = Wake::Listening;
+                    shared.schedule.lock().access = Access::Ready;
                 }
                 Err(Failure::Conflict) => {
                     tracing::error!("identity schema ownership lost");
+                    shared.schedule.lock().access = Access::Lost;
                     shared.stopping.cancel();
                     shared.lost.cancel();
                     shared.changed.notify_waiters();
                     return false;
                 }
                 Err(e) => {
-                    delay = (delay * 2).clamp(1, 30);
+                    let delay = wake.failed();
                     if e == Failure::Disconnected {
-                        shared.schedule.lock().connected = false;
+                        shared.schedule.lock().access = Access::Reconnecting;
                         self.db.take();
                     }
                     if e == Failure::Unwritable {
-                        shared.schedule.lock().writable = false;
+                        shared.schedule.lock().access = Access::Unwritable;
                     }
                     shared.changed.notify_waiters();
                     tracing::warn!(retry_seconds = delay, "identity database save failed");

@@ -111,7 +111,7 @@ async fn owner_token_prevents_writes_after_intervening_process() {
     assert!(ended);
     p.shared.persist.notify_one();
     timeout(Duration::from_secs(2), async {
-        while p.shared.schedule.lock().connected {
+        while p.shared.schedule.lock().access == Access::Ready {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -159,4 +159,98 @@ async fn proxy_batches_keep_slot_ownership_and_restore_independent_health() {
     }
     assert!(p.close().await);
     t.close().await;
+}
+
+fn fixture() -> Arc<Pool> {
+    Pool::fixture(Arc::new(Config::fixture()), "http://127.0.0.1:1")
+}
+
+#[tokio::test]
+async fn database_access_gates_both_api_and_cdn_without_losing_pool_ownership() {
+    let p = fixture();
+    let id = p.first_id().unwrap();
+    for access in [Access::Reconnecting, Access::Unwritable] {
+        p.shared.schedule.lock().access = access;
+        assert!(p.ready());
+        let api = p.acquire(Some(&id)).await.err().unwrap();
+        let media = p.media_route(&id).err().unwrap();
+        assert_eq!(api.status, 503);
+        assert_eq!(api.message, media.message);
+        assert!(p.media_transport(&id).is_none());
+    }
+    p.shared.schedule.lock().access = Access::Ready;
+    let lease = p.acquire(Some(&id)).await.unwrap();
+    assert!(p.media_route(&id).is_ok());
+    drop(lease);
+    assert!(p.close().await);
+    assert!(p.media_route(&id).is_err());
+}
+
+#[tokio::test]
+async fn late_proxy_success_never_overwrites_new_failures_and_cancellation_is_neutral() {
+    let p = fixture();
+    let id = p.first_id().unwrap();
+    let mut lease = p.acquire(Some(&id)).await.unwrap();
+    let (_, version) = p.media_route(&id).unwrap();
+    let persist = p.shared.persist.notified();
+    p.report_media_outcome(&id, version, Some(&Error::network()));
+    assert!(futures_util::poll!(std::pin::pin!(persist)).is_ready());
+    p.report_media_outcome(&id, version, None);
+    lease.finish(None);
+    drop(lease);
+    assert_eq!(p.media_route(&id).err().unwrap().status, 429);
+    assert_eq!(p.acquire(None).await.err().unwrap().status, 429);
+    // Simulate expiry without a wall-clock delay.
+    {
+        let mut state = p.shared.schedule.lock();
+        assert_eq!(state.proxies[0].health.failures, 1);
+        state.proxies[0].health.cooldown_until = 0;
+    }
+    let cancelled = p.acquire(Some(&id)).await.unwrap();
+    cancelled.app.session.lock().store_region = "checkpoint".into();
+    drop(cancelled);
+    {
+        let s = p.shared.schedule.lock();
+        assert_eq!(s.proxies[0].health.failures, 1);
+        assert_eq!(s.dirty[&s.slots[0].id].session.store_region, "checkpoint");
+    }
+    let (_, current) = p.media_route(&id).unwrap();
+    p.report_media_outcome(&id, current, None);
+    assert_eq!(p.shared.schedule.lock().proxies[0].health.failures, 0);
+    assert!(p.close().await);
+}
+
+#[tokio::test]
+async fn preparation_is_idempotent_and_can_restart_after_losing_registration() {
+    let p = fixture();
+    let idle = p.status();
+    assert_eq!(idle.state, "idle");
+    assert!(idle.started_at.is_none() && idle.finished_at.is_none());
+    for slot in &mut p.shared.schedule.lock().slots {
+        slot.registered = true;
+    }
+    let run = p.start().unwrap();
+    assert_eq!(run.state, "running");
+    assert_eq!(p.start().unwrap().started_at, run.started_at);
+    assert!(run.started_at.is_some() && run.finished_at.is_none());
+    p.prepare().await.unwrap();
+    let complete = p.start().unwrap();
+    assert_eq!(complete.state, "completed");
+    assert_eq!(complete.ready, complete.target);
+    assert!(complete.finished_at.is_some());
+    {
+        let mut s = p.shared.schedule.lock();
+        s.slots[0].registered = false;
+        s.proxies[0].next_registration = Instant::now() + Duration::from_secs(60);
+    }
+    let pending = p.start().unwrap();
+    assert_eq!(pending.state, "running");
+    let done = p.shared.prepared.notified();
+    assert!(p.close().await);
+    assert!(futures_util::poll!(std::pin::pin!(done)).is_ready());
+    let failed = p.status();
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.failed, 1);
+    assert!(failed.finished_at.is_some());
+    assert!(p.start().is_err());
 }

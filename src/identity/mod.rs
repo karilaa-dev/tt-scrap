@@ -1,6 +1,7 @@
 //! TikTok identities have one owner per schema. Leases are held for the
 //! lifetime of the work (including a batch's response bodies). Their Drop
 //! releases waiting callers and queues one immutable snapshot for the writer.
+mod lease;
 mod preparation;
 mod store;
 
@@ -11,12 +12,14 @@ use crate::{
     tiktok::{client::App, detail::Aweme, failure, session::Session},
 };
 use chrono::{DateTime, Utc};
+pub use lease::Lease;
+use lease::Outcome;
 use parking_lot::Mutex;
 pub use preparation::Preparation;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use store::{Checkpoint, Store};
+use store::{Access, Checkpoint, Store};
 use tokio::{
     sync::Notify,
     task::JoinHandle,
@@ -43,12 +46,15 @@ impl Health {
         self.failures = 0;
         self.cooldown_until = 0;
     }
-    fn failed(&mut self, e: &Error, network: bool) {
+    fn failed(&mut self, e: &Error) {
         self.failures = self.failures.saturating_add(1);
         let now = Utc::now();
         self.last_failure_at = Some(now);
         self.last_failure_code = Some(e.code.into());
-        let base = if network || e.code == "upstream_unavailable" {
+        let base = if matches!(
+            e.code,
+            "upstream_network_error" | "upstream_timeout" | "upstream_unavailable"
+        ) {
             1
         } else {
             5
@@ -99,6 +105,20 @@ impl ProxyState {
             next_registration: Instant::now(),
         }
     }
+
+    // A success only clears failures that predate its lease. A late success
+    // cannot erase a more recent network failure from another CDN transfer.
+    fn report(&mut self, version: u64, outcome: &Outcome) -> bool {
+        match outcome {
+            Outcome::Success if self.version == version && self.health.failures > 0 => {
+                self.health.reset()
+            }
+            Outcome::ProxyFailure(error) => self.health.failed(error),
+            _ => return false,
+        }
+        self.version += 1;
+        true
+    }
 }
 
 struct Slot {
@@ -114,16 +134,30 @@ struct Slot {
     health: Health,
 }
 
+enum Availability {
+    Cooling,
+    Leased,
+    Reserved,
+    Free,
+}
+
+fn cooling() -> Error {
+    Error::new(
+        "upstream_rate_limited",
+        "All eligible identities are temporarily cooling down.",
+        429,
+    )
+}
+
 struct Schedule {
     slots: Vec<Slot>,
     proxies: Vec<ProxyState>,
     by_id: HashMap<Uuid, usize>,
     queued: usize,
     sequence: u64,
-    connected: bool,
-    writable: bool,
+    access: Access,
     dirty: HashMap<Uuid, Arc<Checkpoint>>,
-    preparation: Preparation,
+    preparation: preparation::Phase,
 }
 
 type SavedSlot = (Uuid, Session, i64, Health);
@@ -177,57 +211,56 @@ impl Schedule {
             proxies: states,
             queued: 0,
             sequence: 0,
-            connected: true,
-            writable: true,
+            access: Access::Ready,
             dirty: HashMap::new(),
-            preparation: Preparation::idle(proxies.len()),
+            preparation: preparation::Phase::Idle,
         })
     }
 
+    fn cooldown_until(&self, slot: &Slot) -> i64 {
+        slot.health
+            .cooldown_until
+            .max(self.proxies[slot.proxy].health.cooldown_until)
+    }
+
+    fn availability(&self, slot: &Slot, now: i64) -> Availability {
+        if self.cooldown_until(slot) > now {
+            Availability::Cooling
+        } else if slot.busy {
+            Availability::Leased
+        } else if slot.waiting > 0 {
+            Availability::Reserved
+        } else {
+            Availability::Free
+        }
+    }
+
     fn select(&self, pinned: Option<usize>) -> Result<Option<usize>> {
-        if !self.connected {
-            return Err(Error::unavailable(
-                "The identity pool is reconnecting to its database.",
-            ));
-        }
-        if !self.writable {
-            return Err(Error::unavailable(
-                "The identity pool cannot save its state.",
-            ));
-        }
+        self.access.require_ready()?;
         let now = Utc::now().timestamp_millis();
-        let available = |e: &Slot| {
-            e.health.cooldown_until <= now && self.proxies[e.proxy].health.cooldown_until <= now
-        };
-        let cooling = || {
-            Error::new(
-                "upstream_rate_limited",
-                "All eligible identities are temporarily cooling down.",
-                429,
-            )
-        };
         if let Some(index) = pinned {
-            let e = &self.slots[index];
-            if !available(e) {
-                return Err(cooling());
-            }
-            return Ok((!e.busy).then_some(index));
+            return match self.availability(&self.slots[index], now) {
+                Availability::Cooling => Err(cooling()),
+                Availability::Leased => Ok(None),
+                Availability::Reserved | Availability::Free => Ok(Some(index)),
+            };
         }
-        let mut eligible = false;
+        let mut waiting = false;
         let selected = self
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                if !available(e) {
-                    return false;
+            .filter(|(_, slot)| match self.availability(slot, now) {
+                Availability::Cooling => false,
+                Availability::Leased | Availability::Reserved => {
+                    waiting = true;
+                    false
                 }
-                eligible = true;
-                !e.busy && e.waiting == 0
+                Availability::Free => true,
             })
             .min_by_key(|(_, e)| (e.assignments, e.selected, e.ordinal, e.proxy))
             .map(|(i, _)| i);
-        if !eligible {
+        if selected.is_none() && !waiting {
             return Err(cooling());
         }
         Ok(selected)
@@ -319,15 +352,7 @@ impl Pool {
     /// acquiring its lease. Returns `None` when the identity is unknown or
     /// unavailable so callers never silently bypass proxy routing.
     pub fn media_transport(&self, id: &str) -> Option<MediaRoute> {
-        let uuid = Uuid::parse_str(id).ok()?;
-        let s = self.shared.schedule.lock();
-        let &index = s.by_id.get(&uuid)?;
-        if self.shared.cfg.data_only {
-            return Some(MediaRoute::Direct);
-        }
-        Some(MediaRoute::Proxy(
-            self.shared.proxies[s.slots[index].proxy].media.clone(),
-        ))
+        self.media_route(id).ok().map(|(route, _)| route)
     }
 
     /// Resolve a TikTok identity's CDN media transport without locking its
@@ -341,16 +366,7 @@ impl Pool {
         let uuid = Uuid::parse_str(id)
             .map_err(|_| Error::upstream("The requested identity is unavailable."))?;
         let s = self.shared.schedule.lock();
-        if !s.connected {
-            return Err(Error::unavailable(
-                "The identity pool is reconnecting to its database.",
-            ));
-        }
-        if !s.writable {
-            return Err(Error::unavailable(
-                "The identity pool cannot save its state.",
-            ));
-        }
+        s.access.require_ready()?;
         let &index = s
             .by_id
             .get(&uuid)
@@ -358,12 +374,8 @@ impl Pool {
         let e = &s.slots[index];
         let proxy = &s.proxies[e.proxy];
         let now = Utc::now().timestamp_millis();
-        if e.health.cooldown_until > now || proxy.health.cooldown_until > now {
-            return Err(Error::new(
-                "upstream_rate_limited",
-                "All eligible identities are temporarily cooling down.",
-                429,
-            ));
+        if matches!(s.availability(e, now), Availability::Cooling) {
+            return Err(cooling());
         }
         let route = if self.shared.cfg.data_only {
             MediaRoute::Direct
@@ -386,19 +398,10 @@ impl Pool {
             return;
         };
         let proxy_index = s.slots[index].proxy;
-        let proxy = &mut s.proxies[proxy_index];
-        match error {
-            None => {
-                if proxy.version == proxy_version && proxy.health.failures > 0 {
-                    proxy.health.reset();
-                    proxy.version += 1;
-                }
-            }
-            Some(e) if matches!(e.code, "upstream_network_error" | "upstream_timeout") => {
-                proxy.health.failed(e, true);
-                proxy.version += 1;
-            }
-            _ => {}
+        if s.proxies[proxy_index].report(proxy_version, &Outcome::finished(error)) {
+            drop(s);
+            self.shared.persist.notify_one();
+            self.shared.changed.notify_waiters();
         }
     }
     pub fn addresses(&self) -> Vec<String> {
@@ -437,67 +440,6 @@ impl Pool {
         }
     }
 
-    pub async fn acquire(&self, id: Option<&str>) -> Result<Lease> {
-        let shared = &self.shared;
-        let pinned = if let Some(id) = id {
-            Some(
-                Uuid::parse_str(id)
-                    .ok()
-                    .and_then(|id| shared.schedule.lock().by_id.get(&id).copied())
-                    .ok_or_else(|| Error::upstream("The requested identity is unavailable."))?,
-            )
-        } else {
-            None
-        };
-        let mut wait = Reservation {
-            shared,
-            pinned,
-            active: false,
-        };
-        loop {
-            let changed = shared.changed.notified();
-            {
-                let mut s = shared.schedule.lock();
-                if !self.ready() {
-                    return Err(Error::unavailable("The identity pool is unavailable."));
-                }
-                if let Some(index) = s.select(pinned)? {
-                    s.sequence = s.sequence.wrapping_add(1);
-                    let sequence = s.sequence;
-                    let e = &mut s.slots[index];
-                    e.busy = true;
-                    if pinned.is_none() {
-                        e.assignments = e.assignments.saturating_add(1);
-                        e.selected = sequence;
-                    }
-                    return Ok(Lease {
-                        shared: shared.clone(),
-                        index,
-                        id: e.id,
-                        app: e.app.clone(),
-                        proxy_version: s.proxies[s.slots[index].proxy].version,
-                        outcome: None,
-                    });
-                }
-                if !wait.active {
-                    if s.queued >= shared.cfg.max_queue {
-                        return Err(Error::new(
-                            "service_busy",
-                            "The identity request queue is full.",
-                            503,
-                        ));
-                    }
-                    s.queued += 1;
-                    if let Some(i) = pinned {
-                        s.slots[i].waiting += 1;
-                    }
-                    wait.active = true;
-                }
-            }
-            changed.await;
-        }
-    }
-
     pub async fn detail(&self, id: &str, op: &Operation) -> Result<(Aweme, String, String)> {
         let mut lease = self.acquire(None).await?;
         let mut result = lease.app.detail(id, &self.shared.cfg.session_id).await;
@@ -531,130 +473,6 @@ impl Drop for Pool {
     fn drop(&mut self) {
         self.shared.stopping.cancel();
         self.shared.save_stop.cancel();
-    }
-}
-
-struct Reservation<'a> {
-    shared: &'a Shared,
-    pinned: Option<usize>,
-    active: bool,
-}
-impl Drop for Reservation<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let mut s = self.shared.schedule.lock();
-            s.queued -= 1;
-            if let Some(index) = self.pinned {
-                let slot = &mut s.slots[index];
-                slot.waiting -= 1;
-                if slot.waiting == 0 && !slot.busy {
-                    self.shared.changed.notify_waiters();
-                }
-            }
-        }
-    }
-}
-
-pub struct Lease {
-    shared: Arc<Shared>,
-    index: usize,
-    id: Uuid,
-    pub app: Arc<App>,
-    proxy_version: u64,
-    // None denotes cancellation: persist session mutations without penalizing
-    // or resetting the route's health.
-    outcome: Option<Result<()>>,
-}
-
-impl Lease {
-    pub fn finish(&mut self, error: Option<&Error>) {
-        self.outcome = Some(error.cloned().map_or(Ok(()), Err));
-    }
-    pub fn recover(&self, e: &Error, op: &Operation) -> bool {
-        if !failure::recoverable(e) || !op.retry_with_error("identity_recovery", Some(e)) {
-            return false;
-        }
-        let recreate = e.code == "identity_rejected";
-        if recreate {
-            *self.app.session.lock() = Session::fresh();
-        } else {
-            self.app.session.lock().sdk = None;
-        }
-        let now = Utc::now();
-        let mut s = self.shared.schedule.lock();
-        let slot = &mut s.slots[self.index];
-        if recreate {
-            slot.registered = false;
-        }
-        slot.health.last_recovery = Some(if recreate { "recreate" } else { "refresh" }.into());
-        slot.health.last_recovery_at = Some(now);
-        slot.health.last_failure_at = Some(now);
-        slot.health.last_failure_code = Some(e.code.into());
-        true
-    }
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        // Snapshot the session state outside the scheduler lock, deferring JSON
-        // serialization to the background database writer so rapid requests on
-        // the same identity coalesce without blocking the hot request path.
-        let session = self.app.session.lock().clone();
-        let registered = session.registered();
-        let mut s = self.shared.schedule.lock();
-        let Schedule {
-            slots,
-            proxies,
-            dirty,
-            ..
-        } = &mut *s;
-        let entry = &mut slots[self.index];
-        let proxy = &mut proxies[entry.proxy];
-        entry.busy = false;
-        entry.registered = registered;
-        match &self.outcome {
-            Some(Ok(())) => {
-                entry.health.reset();
-                if proxy.version == self.proxy_version && proxy.health.failures > 0 {
-                    proxy.health.reset();
-                    proxy.version += 1;
-                }
-            }
-            Some(Err(e)) if matches!(e.code, "upstream_network_error" | "upstream_timeout") => {
-                proxy.health.failed(e, true);
-                proxy.version += 1;
-            }
-            Some(Err(e))
-                if matches!(
-                    e.code,
-                    "upstream_rate_limited"
-                        | "upstream_unavailable"
-                        | "upstream_invalid_response"
-                        | "upstream_blocked"
-                        | "upstream_rejected"
-                        | "identity_rejected"
-                        | "signature_rejected"
-                ) =>
-            {
-                entry.health.failed(e, false)
-            }
-            _ => {}
-        }
-        dirty.insert(
-            entry.id,
-            Arc::new(Checkpoint {
-                id: entry.id,
-                proxy_id: self.shared.proxies[entry.proxy].id,
-                ordinal: entry.ordinal,
-                session,
-                assignments: entry.assignments,
-                health: entry.health.clone(),
-                finished: Utc::now(),
-            }),
-        );
-        drop(s);
-        self.shared.changed.notify_waiters();
-        self.shared.persist.notify_one();
     }
 }
 
