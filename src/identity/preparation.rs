@@ -15,25 +15,103 @@ pub struct Preparation {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-impl Preparation {
-    pub(super) fn idle(proxies: usize) -> Self {
-        Self {
-            state: "idle",
-            proxies,
-            target: proxies * SLOTS,
-            ready: 0,
-            failed: 0,
-            started_at: None,
-            finished_at: None,
+// The public Preparation is a snapshot. Only this phase is mutable, so an
+// idle or running job cannot have a finish time or a stale failure count.
+#[derive(Clone, Copy)]
+pub(super) enum Phase {
+    Idle,
+    Running {
+        started: DateTime<Utc>,
+    },
+    Completed {
+        started: DateTime<Utc>,
+        finished: DateTime<Utc>,
+    },
+    Failed {
+        started: DateTime<Utc>,
+        finished: DateTime<Utc>,
+        failed: usize,
+    },
+}
+
+impl Schedule {
+    fn registered(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.registered).count()
+    }
+
+    fn status(&self) -> Preparation {
+        let (state, started_at, finished_at, failed) = match self.preparation {
+            Phase::Idle => ("idle", None, None, 0),
+            Phase::Running { started } => ("running", Some(started), None, 0),
+            Phase::Completed { started, finished } => {
+                ("completed", Some(started), Some(finished), 0)
+            }
+            Phase::Failed {
+                started,
+                finished,
+                failed,
+            } => ("failed", Some(started), Some(finished), failed),
+        };
+        Preparation {
+            state,
+            started_at,
+            finished_at,
+            failed,
+            proxies: self.proxies.len(),
+            target: self.slots.len(),
+            ready: self.registered(),
+        }
+    }
+
+    fn begin_preparation(&mut self) -> bool {
+        match self.preparation {
+            Phase::Running { .. } => return false,
+            Phase::Completed { .. } if self.registered() == self.slots.len() => return false,
+            _ => {}
+        }
+        self.preparation = Phase::Running {
+            started: Utc::now(),
+        };
+        true
+    }
+}
+
+struct Run {
+    pool: Arc<Pool>,
+    finished: bool,
+}
+
+impl Run {
+    async fn prepare(mut self) {
+        let pool = &self.pool;
+        let work = join_all((0..pool.shared.proxies.len()).map(|i| pool.prepare_proxy(i)));
+        tokio::select! {
+            _ = pool.shared.stopping.cancelled() => {}
+            _ = work => self.finished = true,
         }
     }
 }
 
-impl Schedule {
-    fn status(&self) -> Preparation {
-        let mut status = self.preparation.clone();
-        status.ready = self.slots.iter().filter(|e| e.registered).count();
-        status
+impl Drop for Run {
+    fn drop(&mut self) {
+        let pool = &self.pool;
+        let mut s = pool.shared.schedule.lock();
+        let Phase::Running { started } = s.preparation else {
+            return;
+        };
+        let failed = s.slots.len() - s.registered();
+        let finished = Utc::now();
+        s.preparation = if self.finished && failed == 0 && pool.ready() {
+            Phase::Completed { started, finished }
+        } else {
+            Phase::Failed {
+                started,
+                finished,
+                failed,
+            }
+        };
+        drop(s);
+        pool.shared.prepared.notify_waiters();
     }
 }
 
@@ -41,54 +119,43 @@ impl Pool {
     pub fn status(&self) -> Preparation {
         self.shared.schedule.lock().status()
     }
+
     pub fn start(self: &Arc<Self>) -> Result<Preparation> {
         let mut job = self.preparation.lock();
         let mut s = self.shared.schedule.lock();
         if !self.ready() {
             return Err(Error::unavailable("The identity pool is unavailable."));
         }
-        let current = s.status();
-        if current.state == "running"
-            || current.state == "completed" && current.ready == current.target
-        {
-            return Ok(current);
-        }
-        s.preparation = Preparation {
-            state: "running",
-            started_at: Some(Utc::now()),
-            ..Preparation::idle(s.proxies.len())
-        };
-        let pool = self.clone();
-        *job = Some(tokio::spawn(async move {
-            let work = join_all((0..pool.shared.proxies.len()).map(|i| pool.prepare_proxy(i)));
-            tokio::select! {
-                _ = pool.shared.stopping.cancelled() => {}
-                _ = work => {}
-            }
-            let mut s = pool.shared.schedule.lock();
-            let status = s.status();
-            s.preparation.failed = status.target - status.ready;
-            s.preparation.state = if s.preparation.failed == 0 && pool.ready() {
-                "completed"
-            } else {
-                "failed"
+        let begin = s.begin_preparation();
+        let status = s.status();
+        drop(s);
+        if begin {
+            let run = Run {
+                pool: self.clone(),
+                finished: false,
             };
-            s.preparation.finished_at = Some(Utc::now());
-            pool.shared.prepared.notify_waiters();
-        }));
-        Ok(s.status())
+            *job = Some(tokio::spawn(run.prepare()));
+        }
+        Ok(status)
     }
+
     pub async fn prepare(self: &Arc<Self>) -> std::result::Result<(), &'static str> {
-        let done = self.shared.prepared.notified();
-        let status = self.start().map_err(|_| "identity pool unavailable")?;
-        if status.state == "running" {
-            done.await;
+        self.start().map_err(|_| "identity pool unavailable")?;
+        loop {
+            let done = self.shared.prepared.notified();
+            let phase = self.shared.schedule.lock().preparation;
+            match phase {
+                Phase::Running { .. } => done.await,
+                Phase::Completed { .. } => return Ok(()),
+                Phase::Idle | Phase::Failed { .. } => {
+                    return Err(
+                        "identity preparation failed; saved progress will be reused on retry",
+                    );
+                }
+            }
         }
-        if self.status().state != "completed" {
-            return Err("identity preparation failed; saved progress will be reused on retry");
-        }
-        Ok(())
     }
+
     async fn prepare_proxy(&self, proxy: usize) {
         for index in proxy * SLOTS..(proxy + 1) * SLOTS {
             for _ in 0..3 {
@@ -105,10 +172,7 @@ impl Pool {
                     let mut lease = loop {
                         let until = {
                             let s = self.shared.schedule.lock();
-                            s.slots[index]
-                                .health
-                                .cooldown_until
-                                .max(s.proxies[proxy].health.cooldown_until)
+                            s.cooldown_until(&s.slots[index])
                         };
                         let delay = until.saturating_sub(Utc::now().timestamp_millis());
                         if delay > 0 {

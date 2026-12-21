@@ -35,6 +35,29 @@ pub struct Service {
     legacy: net::Transport,
 }
 
+// A memoized response can outlive an independently evicted asset. Validate
+// each candidate once. A caller that already requested fresh data never
+// triggers a second upstream call on an undersized asset cache.
+async fn live_metadata<T, F>(
+    refresh: bool,
+    fetch: impl Fn(bool) -> F,
+    live: impl Fn(&T) -> bool,
+) -> Result<Arc<T>>
+where
+    F: Future<Output = Result<Arc<T>>>,
+{
+    if !refresh {
+        let cached = fetch(false).await?;
+        if live(&cached) {
+            return Ok(cached);
+        }
+    }
+    let fresh = fetch(true).await?;
+    live(&fresh)
+        .then_some(fresh)
+        .ok_or_else(Error::missing_asset)
+}
+
 impl Service {
     pub fn new(
         cfg: Arc<Config>,
@@ -131,51 +154,6 @@ impl Service {
         })
         .await?
     }
-    fn post_assets_live(&self, post: &Post) -> bool {
-        if let Some(cover) = &post.cover
-            && self.assets.get_id(cover.asset_id).is_err()
-        {
-            return false;
-        }
-        if let Some(music) = &post.music {
-            if let Some(audio) = &music.audio
-                && self.assets.get_id(audio.asset_id).is_err()
-            {
-                return false;
-            }
-            if let Some(cover) = &music.cover
-                && self.assets.get_id(cover.asset_id).is_err()
-            {
-                return false;
-            }
-        }
-        match &post.details {
-            crate::model::Details::TikTok { media } => {
-                media.iter().all(|a| self.assets.get_id(a.asset_id).is_ok())
-            }
-            crate::model::Details::Instagram { media, .. } => media.iter().all(|m| {
-                self.assets.get_id(m.asset.asset_id).is_ok()
-                    && m.thumbnail
-                        .as_ref()
-                        .is_none_or(|t| self.assets.get_id(t.asset_id).is_ok())
-            }),
-        }
-    }
-
-    fn music_assets_live(&self, resp: &MusicResponse) -> bool {
-        if let Some(audio) = &resp.music.audio
-            && self.assets.get_id(audio.asset_id).is_err()
-        {
-            return false;
-        }
-        if let Some(cover) = &resp.music.cover
-            && self.assets.get_id(cover.asset_id).is_err()
-        {
-            return false;
-        }
-        true
-    }
-
     pub async fn tiktok(&self, raw: &str, refresh: bool, op: &Operation) -> Result<Extraction> {
         let r = self.resolver.resolve(raw, refresh, op).await?;
         let id = &r.source_id;
@@ -193,18 +171,10 @@ impl Service {
                     .await?;
                 let until = post.expiry.min(Instant::now() + self.cfg.metadata_ttl);
                 let post = Arc::new(post);
-                self.tt_extractions
-                    .insert_key(post.extraction_id, post.clone(), until);
                 Ok((post, until))
             })
         };
-        let mut post = fetch(refresh).await?;
-        if !refresh && !self.post_assets_live(&post) {
-            post = fetch(true).await?;
-        }
-        if !self.post_assets_live(&post) {
-            return Err(Error::missing_asset());
-        }
+        let post = live_metadata(refresh, fetch, |post| self.assets.post_live(post)).await?;
         let until = post.expiry.min(Instant::now() + self.cfg.metadata_ttl);
         self.tt_extractions
             .insert_key(post.extraction_id, post.clone(), until);
@@ -229,7 +199,6 @@ impl Service {
                     && let Some(post) = self.tt_posts.cache.get(id)
                     && let Some(music) = &post.music
                     && music.audio.is_some()
-                    && self.post_assets_live(&post)
                 {
                     return Ok((
                         Arc::new(MusicResponse {
@@ -266,50 +235,37 @@ impl Service {
                 .await
             })
         };
-        let mut resp = fetch(refresh).await?;
-        if !refresh && !self.music_assets_live(&resp) {
-            resp = fetch(true).await?;
-        }
-        if !self.music_assets_live(&resp) {
-            return Err(Error::missing_asset());
-        }
-        Ok(resp)
+        live_metadata(refresh, fetch, |resp| self.assets.music_live(&resp.music)).await
     }
     pub async fn instagram(&self, raw: &str, refresh: bool) -> Result<Extraction> {
         let link = resolve::instagram(raw)?;
-        let legacy = self.cfg.ig_method == InstagramMethod::Legacy;
-        let key = if !legacy && !link.story {
+        let method = self.cfg.ig_method;
+        let key = if method == InstagramMethod::App && !link.story {
             format!("post:{}", link.id)
         } else {
             link.normalized.clone()
         };
         let fetch = |force: bool| {
             self.ig_posts.lookup(&key, force, || async {
-                let mut result = self.attempt(&link, legacy).await;
-                if !legacy
-                    && self.cfg.legacy_fallback
-                    && let Err(e) = &result
-                    && !matches!(
-                        e.code,
-                        "content_too_long" | "instagram_database_unavailable"
-                    )
-                {
-                    result = self.attempt(&link, true).await;
-                }
-                let post = Arc::new(result?);
+                let post = match self.attempt(&link, method).await {
+                    Err(e)
+                        if method == InstagramMethod::App
+                            && self.cfg.legacy_fallback
+                            && !matches!(
+                                e.code,
+                                "content_too_long" | "instagram_database_unavailable"
+                            ) =>
+                    {
+                        self.attempt(&link, InstagramMethod::Legacy).await?
+                    }
+                    result => result?,
+                };
+                let post = Arc::new(post);
                 let until = post.expiry;
-                self.ig_extractions
-                    .insert_key(post.extraction_id, post.clone(), until);
                 Ok((post, until))
             })
         };
-        let mut post = fetch(refresh).await?;
-        if !refresh && !self.post_assets_live(&post) {
-            post = fetch(true).await?;
-        }
-        if !self.post_assets_live(&post) {
-            return Err(Error::missing_asset());
-        }
+        let post = live_metadata(refresh, fetch, |post| self.assets.post_live(post)).await?;
         self.ig_extractions
             .insert_key(post.extraction_id, post.clone(), post.expiry);
         Ok(Extraction {
@@ -318,12 +274,12 @@ impl Service {
             post,
         })
     }
-    async fn attempt(&self, link: &InstagramLink, legacy: bool) -> Result<Post> {
+    async fn attempt(&self, link: &InstagramLink, method: InstagramMethod) -> Result<Post> {
         let id = &link.id;
         self.ig
             .store
-            .attempt(id, legacy, async {
-                if legacy {
+            .attempt(id, method == InstagramMethod::Legacy, async {
+                if method == InstagramMethod::Legacy {
                     let data = self.fetch_legacy(&link.normalized).await?;
                     return normalize::legacy(&self.assets.batch(Route::Legacy), id, &data);
                 }
@@ -396,5 +352,39 @@ impl Service {
             }
         }
         Err(last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[tokio::test]
+    async fn one_validation_per_candidate_with_at_most_one_refresh() {
+        for (refresh, valid, expected) in [
+            (false, true, vec![false]),
+            (false, false, vec![false, true]),
+            (true, true, vec![true]),
+            (true, false, vec![true]),
+        ] {
+            let fetched = std::cell::RefCell::new(Vec::new());
+            let validated = Cell::new(0);
+            let result = live_metadata(
+                refresh,
+                |force| {
+                    fetched.borrow_mut().push(force);
+                    std::future::ready(Ok(Arc::new(())))
+                },
+                |_| {
+                    validated.set(validated.get() + 1);
+                    valid
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), valid);
+            assert_eq!(fetched.into_inner(), expected);
+            assert_eq!(validated.get(), expected.len());
+        }
     }
 }

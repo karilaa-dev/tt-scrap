@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     media::mp4,
-    test_support::{self, Server, TestDb},
+    test_support::{self, Server},
 };
 use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
 use serde_json::json;
@@ -78,7 +78,7 @@ fn authentication_correlation_and_path_redaction() {
         let log = RequestLog::new(
             "id",
             &Method::GET,
-            path,
+            Endpoint::lookup(path),
             Instant::now(),
             CancellationToken::new(),
         );
@@ -88,10 +88,7 @@ fn authentication_correlation_and_path_redaction() {
 
 #[tokio::test]
 async fn public_http_contract_and_preflight_failures() {
-    let Some(t) = TestDb::new().await else {
-        return;
-    };
-    let s = test_support::service(t.cfg.clone(), "http://127.0.0.1:1").await;
+    let s = test_support::service(crate::Config::fixture(), "http://127.0.0.1:1").await;
     let app = router(s.clone(), CancellationToken::new()).unwrap();
     for (method, path, auth, body, expected, contains) in [
         ("GET", "/health/live", false, "", 200, r#""status":"ok""#),
@@ -318,7 +315,6 @@ async fn public_http_contract_and_preflight_failures() {
     assert_eq!(status, 504);
     assert_eq!(h["x-tt-safe-to-retry"], "true");
     test_support::close(&s).await;
-    t.close().await;
 }
 
 async fn ndjson(response: reqwest::Response) -> Vec<Value> {
@@ -342,9 +338,7 @@ async fn ndjson(response: reqwest::Response) -> Vec<Value> {
 
 #[tokio::test]
 async fn extraction_download_and_confirmed_delivery_over_http() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut cfg = crate::Config::fixture();
     let count = Arc::new(AtomicUsize::new(0));
     let cover_hits = Arc::new(AtomicUsize::new(0));
     let deliveries = count.clone();
@@ -412,12 +406,12 @@ async fn extraction_download_and_confirmed_delivery_over_http() {
         }
     }))
     .await;
-    t.cfg.telegram_url = mock.url.clone();
-    t.cfg.bot_token = "fixture".into();
-    t.cfg.legacy_fallback = true;
-    t.cfg.rapid_key = "fixture".into();
-    t.cfg.rapid_url = mock.url.clone();
-    let s = test_support::service(t.cfg.clone(), &mock.url).await;
+    cfg.telegram_url = mock.url.clone();
+    cfg.bot_token = "fixture".into();
+    cfg.legacy_fallback = true;
+    cfg.rapid_key = "fixture".into();
+    cfg.rapid_url = mock.url.clone();
+    let s = test_support::service(cfg, &mock.url).await;
     let server = Server::new(router(s.clone(), CancellationToken::new()).unwrap()).await;
     let client = crate::net::client_builder("", 4)
         .unwrap()
@@ -582,7 +576,6 @@ async fn extraction_download_and_confirmed_delivery_over_http() {
     assert_eq!(count.load(Ordering::SeqCst), 3);
     drop(server);
     test_support::close(&s).await;
-    t.close().await;
 }
 
 #[test]

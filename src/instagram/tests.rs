@@ -27,14 +27,12 @@ fn fixture(id: &str) -> Stored {
 
 #[tokio::test]
 async fn independent_slots_priority_and_cancel_safe_update() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
-    t.cfg.active_accounts = 1;
-    t.cfg.account_concurrency = 1;
-    t.cfg.account_downloads = 1;
-    t.cfg.max_queue = 1;
-    let p = Pool::open(Arc::new(t.cfg.clone()), vec![]).await.unwrap();
+    let mut cfg = crate::Config::fixture();
+    cfg.active_accounts = 1;
+    cfg.account_concurrency = 1;
+    cfg.account_downloads = 1;
+    cfg.max_queue = 1;
+    let p = Pool::fixture(Arc::new(cfg), "http://127.0.0.1:1").await;
     for id in ["1", "2"] {
         p.add(fixture(id)).unwrap();
     }
@@ -42,20 +40,20 @@ async fn independent_slots_priority_and_cancel_safe_update() {
     let lease = p.acquire(None, &HashSet::new()).await.unwrap();
     let account = lease.account.clone();
     let media = p.media("1").await.unwrap();
-    let p2 = p.clone();
-    let queued = tokio::spawn(async move { p2.media("1").await });
-    tokio::task::yield_now().await;
+    let mut queued = Box::pin(p.media("1"));
+    assert!(futures_util::poll!(&mut queued).is_pending());
     assert_eq!(
         p.acquire(None, &HashSet::new()).await.err().unwrap().code,
         "service_busy"
     );
-    queued.abort();
-    let _ = queued.await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), p.pause(account.clone()))
-            .await
-            .is_err()
+    drop(queued);
+    let mut pause = Box::pin(p.pause(account.clone()));
+    assert!(futures_util::poll!(&mut pause).is_pending());
+    assert_eq!(
+        p.pause(account.clone()).await.err().unwrap().code,
+        "import_busy"
     );
+    drop(pause);
     drop(lease);
     let lease = p.acquire(None, &HashSet::new()).await.unwrap();
     assert_eq!(lease.account.id, "1");
@@ -74,14 +72,34 @@ async fn independent_slots_priority_and_cancel_safe_update() {
     drop(media);
     assert!(p.media("1").await.is_ok());
     p.close().await.unwrap();
-    t.close().await;
 }
 
 #[tokio::test]
+async fn malformed_trailing_record_does_not_disable_a_live_session() {
+    let mut cfg = crate::Config::fixture();
+    cfg.ig_attempts = 1;
+    let server = Server::new(Router::new().fallback(|uri: Uri| async move {
+        if uri.path().contains("/11/") {
+            r#"{"challenge_required":true}{"status":"#
+        } else {
+            r#"{"items":[1]}{"items":[2]}"#
+        }
+    }))
+    .await;
+    let p = Pool::fixture(Arc::new(cfg), &server.url).await;
+    let account = p.add(fixture("123")).unwrap();
+    let error = p.detail("11").await.unwrap_err();
+    assert_eq!(error.code, "upstream_extraction_error");
+    assert!(p.ready() && !p.store.dirty());
+    assert!(!account.live.lock().row.dead);
+    assert_eq!(p.detail("12").await.unwrap().0["items"], json!([1, 2]));
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn metadata_uses_private_context_and_persists_restrictions() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    let mut t = TestDb::new().await;
     t.cfg.ig_retry_delay = Duration::ZERO;
     let server = Server::new(Router::new().fallback(|uri: Uri, h: HeaderMap| async move {
         assert!(h.contains_key("authorization"));
@@ -144,10 +162,9 @@ fn cookies(id: &str, session: &str) -> Credentials {
 }
 
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn import_verifies_once_preserves_backup_and_stops_on_throttle() {
-    let Some(t) = TestDb::new().await else {
-        return;
-    };
+    let t = TestDb::new().await;
     let count = Arc::new(AtomicUsize::new(0));
     let requests = count.clone();
     let server = Server::new(Router::new().fallback(move |uri: Uri, h: HeaderMap| {
@@ -226,12 +243,11 @@ async fn import_verifies_once_preserves_backup_and_stops_on_throttle() {
 }
 
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn interrupted_metadata_retains_only_explicit_throttles_after_restart() {
     use axum::body::{Body, Bytes};
     use tokio::time::timeout;
-    let Some(t) = TestDb::new().await else {
-        return;
-    };
+    let t = TestDb::new().await;
     let server = Server::new(Router::new().fallback(|uri: Uri| async move {
         let status = if uri.path().contains("/11/") {
             StatusCode::OK

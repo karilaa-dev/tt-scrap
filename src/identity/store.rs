@@ -106,6 +106,57 @@ pub(super) struct Store {
 
 type Backend = (i32, DateTime<Utc>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Access {
+    Ready,
+    Reconnecting,
+    Unwritable,
+    Lost,
+}
+
+impl Access {
+    pub(super) fn require_ready(self) -> Result<()> {
+        match self {
+            Self::Ready => Ok(()),
+            Self::Reconnecting => Err(Error::unavailable(
+                "The identity pool is reconnecting to its database.",
+            )),
+            Self::Unwritable => Err(Error::unavailable(
+                "The identity pool cannot save its state.",
+            )),
+            Self::Lost => Err(Error::unavailable("The identity pool is unavailable.")),
+        }
+    }
+}
+
+enum Wake {
+    Listening,
+    Backoff(u64),
+}
+
+impl Wake {
+    async fn wait(&self, shared: &Shared) {
+        let delay = match self {
+            Self::Listening => 5,
+            Self::Backoff(seconds) => *seconds,
+        };
+        tokio::select! {
+            _ = shared.save_stop.cancelled() => {},
+            _ = shared.persist.notified(), if matches!(self, Self::Listening) => {},
+            _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+        }
+    }
+
+    fn failed(&mut self) -> u64 {
+        let seconds = match self {
+            Self::Listening => 1,
+            Self::Backoff(seconds) => (*seconds * 2).min(30),
+        };
+        *self = Self::Backoff(seconds);
+        seconds
+    }
+}
+
 #[derive(PartialEq, Eq)]
 enum Failure {
     Conflict,
@@ -209,23 +260,9 @@ impl Store {
             let Json(health) = row
                 .try_get("health")
                 .map_err(|_| "stored proxy health is invalid")?;
-            let http = net::Transport::open_media_single(&address, cfg.connections)
-                .map_err(|_| "invalid proxy settings")?;
-            let media = net::Transport::open_media(&address, cfg.connections)
-                .map_err(|_| "invalid proxy settings")?;
             indexes.insert(id, proxies.len());
-            proxies.push(Proxy {
-                id,
-                address,
-                http,
-                media,
-            });
-            states.push(ProxyState {
-                health,
-                version: 0,
-                saved: 0,
-                next_registration: Instant::now(),
-            });
+            proxies.push(Proxy::new(id, address, cfg.connections)?);
+            states.push(ProxyState::new(health));
         }
         let err = "stored identity has an invalid proxy slot";
         let mut slots = std::iter::repeat_with(|| None)
@@ -266,42 +303,7 @@ impl Store {
             ));
         }
         drop(rows);
-        let direct = cfg
-            .data_only
-            .then(|| net::Transport::open_media("", cfg.connections))
-            .transpose()
-            .map_err(|_| "cannot create media client")?;
-        let slots = slots
-            .into_iter()
-            .enumerate()
-            .map(|(i, row)| {
-                let proxy = i / SLOTS;
-                let (id, session, assignments, health) =
-                    row.unwrap_or_else(|| (Uuid::new_v4(), Session::fresh(), 0, Health::default()));
-                let registered = session.registered();
-                let app = Arc::new(App::new(
-                    session,
-                    proxies[proxy].http.clone(),
-                    Some(
-                        direct
-                            .clone()
-                            .unwrap_or_else(|| proxies[proxy].media.clone()),
-                    ),
-                ));
-                Slot {
-                    id,
-                    proxy,
-                    ordinal: (i % SLOTS) as i16,
-                    app,
-                    assignments,
-                    health,
-                    registered,
-                    selected: 0,
-                    busy: false,
-                    waiting: 0,
-                }
-            })
-            .collect::<Vec<_>>();
+        let schedule = Schedule::new(cfg, &proxies, states, slots)?;
         let token = sqlx::query_scalar(
             "INSERT INTO scrap_ownership(singleton,token) VALUES(true,gen_random_uuid())
             ON CONFLICT(singleton) DO UPDATE SET token=EXCLUDED.token RETURNING token",
@@ -312,17 +314,6 @@ impl Store {
         tx.commit()
             .await
             .map_err(|_| "identity database commit failed")?;
-        let schedule = Schedule {
-            by_id: slots.iter().enumerate().map(|(i, e)| (e.id, i)).collect(),
-            slots,
-            proxies: states,
-            queued: 0,
-            sequence: 0,
-            connected: true,
-            writable: true,
-            dirty: HashMap::new(),
-            preparation: Preparation::idle(proxies.len()),
-        };
         Ok((
             Self {
                 db: Some(db),
@@ -382,21 +373,10 @@ impl Store {
     }
 
     pub(super) async fn run(mut self, shared: Arc<Shared>) -> bool {
-        let mut delay = 0;
+        let mut wake = Wake::Listening;
         loop {
             if !shared.save_stop.is_cancelled() {
-                if delay == 0 {
-                    tokio::select! {
-                        _ = shared.save_stop.cancelled() => {},
-                        _ = shared.persist.notified() => {},
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    }
-                } else {
-                    tokio::select! {
-                        _ = shared.save_stop.cancelled() => {},
-                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
-                    }
-                }
+                wake.wait(&shared).await;
             }
             if shared.save_stop.is_cancelled() && Batch::collect(&shared).empty() {
                 if let Some(db) = self.db.take() {
@@ -409,29 +389,28 @@ impl Store {
                 .unwrap_or(Err(Failure::Disconnected))
             {
                 Ok(()) => {
-                    if delay != 0 {
+                    if matches!(wake, Wake::Backoff(_)) {
                         tracing::info!("identity database restored");
                     }
-                    delay = 0;
-                    let mut s = shared.schedule.lock();
-                    s.connected = true;
-                    s.writable = true;
+                    wake = Wake::Listening;
+                    shared.schedule.lock().access = Access::Ready;
                 }
                 Err(Failure::Conflict) => {
                     tracing::error!("identity schema ownership lost");
+                    shared.schedule.lock().access = Access::Lost;
                     shared.stopping.cancel();
                     shared.lost.cancel();
                     shared.changed.notify_waiters();
                     return false;
                 }
                 Err(e) => {
-                    delay = (delay * 2).clamp(1, 30);
+                    let delay = wake.failed();
                     if e == Failure::Disconnected {
-                        shared.schedule.lock().connected = false;
+                        shared.schedule.lock().access = Access::Reconnecting;
                         self.db.take();
                     }
                     if e == Failure::Unwritable {
-                        shared.schedule.lock().writable = false;
+                        shared.schedule.lock().access = Access::Unwritable;
                     }
                     shared.changed.notify_waiters();
                     tracing::warn!(retry_seconds = delay, "identity database save failed");

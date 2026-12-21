@@ -1,4 +1,5 @@
 pub mod mp4;
+pub(crate) mod redirects;
 use crate::model::Kind;
 
 pub fn detect(bytes: &[u8], kind: Kind) -> Option<&'static str> {

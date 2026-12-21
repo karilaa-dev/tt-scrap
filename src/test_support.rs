@@ -4,18 +4,21 @@ use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+#[path = "../benches/support/http.rs"]
+mod benchmark;
+
+#[path = "../tests/support/mod.rs"]
+mod support;
+
 pub struct TestDb {
     pub cfg: Config,
     pub db: PgPool,
 }
 
 impl TestDb {
-    pub async fn new() -> Option<Self> {
-        let url = std::env::var("TIKTOK_APP_TEST_DB_URL")
-            .ok()
-            .filter(|s| !s.is_empty())?;
+    pub async fn new() -> Self {
         let mut cfg = Config::fixture();
-        cfg.db_url = url;
+        cfg.db_url = support::test_db_url();
         cfg.schema = format!("scrap_test_{}", Uuid::new_v4().simple());
         cfg.include_host = true;
         let db = PgPool::connect(&cfg.db_url).await.unwrap();
@@ -23,7 +26,7 @@ impl TestDb {
             .execute(&db)
             .await
             .unwrap();
-        Some(Self { cfg, db })
+        Self { cfg, db }
     }
     pub async fn close(self) {
         sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.cfg.schema))
@@ -59,9 +62,8 @@ impl Drop for Server {
 pub async fn service(cfg: Config, origin: &str) -> std::sync::Arc<crate::platform::Service> {
     use crate::{identity, instagram, platform::Service};
     let cfg = std::sync::Arc::new(cfg);
-    let tt = identity::Pool::open(cfg.clone()).await.unwrap();
-    tt.set_origin(origin);
-    let ig = instagram::Pool::at(cfg.clone(), origin).await.unwrap();
+    let tt = identity::Pool::fixture(cfg.clone(), origin);
+    let ig = instagram::Pool::fixture(cfg.clone(), origin).await;
     Service::new(cfg, tt, ig).unwrap()
 }
 

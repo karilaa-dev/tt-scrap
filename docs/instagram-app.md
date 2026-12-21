@@ -81,7 +81,7 @@ The response’s `method` field identifies the successful provider. Fallback app
 
 ## Verification
 
-Run `cargo test --locked --lib instagram::` and `cargo test --locked --lib platform::` for fixture checks. Set [the disposable test database URL](../CONTRIBUTING.md#test-with-postgresql) to include persistence, login, account selection, aliases and fallback scenarios.
+Run `cargo test --locked --lib instagram::` and `cargo test --locked --lib platform::` for login, account selection, alias and fallback fixtures. Run `make test-db` with [a disposable local database](../CONTRIBUTING.md#test-with-postgresql) for persistence and restart checks.
 
 For a live check, use a private test account and content you have permission to access. Follow [the extraction example](#extracting-and-downloading-media) for a Reel, a photo and a carousel, then fetch the returned assets. The Rust client uses rustls and HTTP/2. Test private-session connectivity when changing transport or proxies.
 

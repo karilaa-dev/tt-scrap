@@ -15,9 +15,6 @@ use std::sync::{
 
 #[tokio::test]
 async fn tiktok_registration_and_shared_music_metadata() {
-    let Some(t) = TestDb::new().await else {
-        return;
-    };
     let count = Arc::new(AtomicUsize::new(0));
     let calls = count.clone();
     let server=Server::new(Router::new().fallback(move|uri:Uri|{
@@ -34,7 +31,9 @@ async fn tiktok_registration_and_shared_music_metadata() {
             }
         }
     })).await;
-    let s = test_support::service(t.cfg.clone(), &server.url).await;
+    let mut cfg = crate::Config::fixture();
+    cfg.cache_max = 100;
+    let s = test_support::service(cfg, &server.url).await;
     let op = Operation::default();
     let url = "https://www.tiktok.com/@name/video/1234567890123456789";
     let alias = format!("{url}?alias=1");
@@ -57,15 +56,45 @@ async fn tiktok_registration_and_shared_music_metadata() {
     let refreshed = s.tiktok(url, true, &op).await.unwrap();
     assert_ne!(first.post.extraction_id, refreshed.post.extraction_id);
     assert_eq!(count.load(Ordering::SeqCst), 2);
+
+    // Evict the assets independently of the metadata. Aliases should join
+    // the same refresh and publish only the usable replacement.
+    let unrelated = s.assets.batch(Route::Legacy);
+    for _ in 0..100 {
+        unrelated.register(
+            vec!["https://cdn.example/a".into()],
+            crate::model::Kind::Image,
+            "a.jpg".into(),
+            0,
+            0,
+        );
+    }
+    assert!(!s.assets.post_live(&refreshed.post));
+    let (a, b) = tokio::join!(s.tiktok(url, false, &op), s.tiktok(&alias, false, &op));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(Arc::ptr_eq(&a.post, &b.post));
+    assert!(s.assets.post_live(&a.post));
+    assert_ne!(a.post.extraction_id, refreshed.post.extraction_id);
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert!(s.get(&a.post.extraction_id.to_string(), false).is_ok());
     test_support::close(&s).await;
-    t.close().await;
 }
 
 #[tokio::test]
+async fn instagram_aliases_and_fallback_share_attempts() {
+    check_instagram(None).await;
+}
+
+#[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn instagram_aliases_and_fallback_have_exact_attempt_rows() {
-    let Some(mut t) = TestDb::new().await else {
-        return;
-    };
+    check_instagram(Some(TestDb::new().await)).await;
+}
+
+async fn check_instagram(db: Option<TestDb>) {
+    let mut cfg = db
+        .as_ref()
+        .map_or_else(crate::Config::fixture, |t| t.cfg.clone());
     let server = Server::new(Router::new().fallback(|uri: Uri, h: HeaderMap| async move {
         match uri.path() {
             "/api/v1/media/3902057773219159336/info/" => {
@@ -88,11 +117,20 @@ async fn instagram_aliases_and_fallback_have_exact_attempt_rows() {
         r#"{"accounts":[{"id":"fixture","authorization":"IGT:2:fixture"}]}"#,
     )
     .unwrap();
-    t.cfg.accounts_file = manifest.display().to_string();
-    t.cfg.legacy_fallback = true;
-    t.cfg.rapid_key = "test-only".into();
-    t.cfg.rapid_url = server.url.clone();
-    let s = test_support::service(t.cfg.clone(), &server.url).await;
+    cfg.accounts_file = manifest.display().to_string();
+    cfg.legacy_fallback = true;
+    cfg.rapid_key = "test-only".into();
+    cfg.rapid_url = server.url.clone();
+    let s = if db.is_some() {
+        let cfg = Arc::new(cfg);
+        let tt = crate::identity::Pool::fixture(cfg.clone(), &server.url);
+        let ig = crate::instagram::Pool::at(cfg.clone(), &server.url)
+            .await
+            .unwrap();
+        crate::platform::Service::new(cfg, tt, ig).unwrap()
+    } else {
+        test_support::service(cfg, &server.url).await
+    };
     let (a, b) = tokio::join!(
         s.instagram("https://www.instagram.com/p/DYm5N7px50o/", false),
         s.instagram("https://instagram.com/reel/DYm5N7px50o?tracking=1", false)
@@ -115,14 +153,20 @@ async fn instagram_aliases_and_fallback_have_exact_attempt_rows() {
             ..
         }
     ));
-    let rows = sqlx::query_as::<_, (bool, bool)>(&format!(
-        "SELECT legacy_used,succeeded FROM {}.scrap_instagram_attempts ORDER BY created_at",
-        t.cfg.schema
-    ))
-    .fetch_all(&t.db)
-    .await
-    .unwrap();
+    let rows = if let Some(t) = &db {
+        sqlx::query_as::<_, (bool, bool)>(&format!(
+            "SELECT legacy_used,succeeded FROM {}.scrap_instagram_attempts ORDER BY created_at",
+            t.cfg.schema
+        ))
+        .fetch_all(&t.db)
+        .await
+        .unwrap()
+    } else {
+        s.ig.store.fixture_attempts.as_ref().unwrap().lock().clone()
+    };
     assert_eq!(rows, [(false, true), (false, false), (true, true)]);
     test_support::close(&s).await;
-    t.close().await;
+    if let Some(t) = db {
+        t.close().await;
+    }
 }

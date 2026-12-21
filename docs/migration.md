@@ -4,10 +4,10 @@
 
 The HTTP routes, OpenAPI schema, environment names, PostgreSQL tables, schema ownership lock and `tt-scrap healthcheck` command are retained. The same build target installs `bin/tt-scrap`. There is no separate data conversion step.
 
-1. Keep the previous executable or image and configuration available for rollback. Run `make check` with a disposable test database, then build the Rust image or use the executable from `make build`.
+1. Keep the previous executable or image and configuration available for rollback. Run `make check` and [`make test-db` with a disposable local database](../CONTRIBUTING.md#test-with-postgresql), then build the Rust image or use the executable from `make build`.
 2. Keep the configured `DB_URL`, `DB_SCHEMA`, API token, platform settings and media budgets. The Rust executable uses the configured media and image limits. `GOMEMLIMIT` has no effect. HEIC and AVIF decoding no longer requires system plugins.
 3. Allow 60 seconds for shutdown. Stop the old instance and let it finish saving identity and account state. Start exactly one replacement per schema. For Dokploy, see the [existing stop-first settings](dokploy.md).
-4. Check `/health/live`, `/health/ready` and the authenticated preparation status. Verify an extraction and download for each configured platform using test content. The Instagram app transport now uses rustls. Validate private-session connectivity with a test account before relying on it.
+4. Check `/health/live`, `/health/ready` and the identity preparation result in the startup logs. Verify an extraction and download for each configured platform using test content. The Instagram app transport now uses rustls. Validate private-session connectivity with a test account before relying on it.
 5. Fetch fresh metadata after a restart. Asset and extraction tokens are process-local. Check Telegram delivery outcomes before retrying an interrupted send.
 
 For rollback, stop the Rust service cleanly before starting the saved Go executable on the same configuration. Use a previous version that understands the stored account formats and cooldown fields.

@@ -20,7 +20,7 @@ use super::{
     detail::Aweme,
     failure::{classify, detail_response, json_response, restricted},
     protocol,
-    session::{Session, app_host, server_id},
+    session::{Bootstrap, Session, app_host, server_id},
 };
 
 const ACCOUNT_NAMES: [&str; 3] = ["sid_tt", "sessionid", "sessionid_ss"];
@@ -316,6 +316,8 @@ impl App {
             .collect::<Vec<_>>();
         rules.sort_by_key(|v| integer(&v["act_priority"]));
         let mut session = self.session.lock();
+        // Any seed carried by an unregistered snapshot belongs to an old identity.
+        session.sdk = None;
         session.identity.kind = "registered".into();
         session.identity.device_id = device;
         session.identity.install_id = install;
@@ -332,30 +334,19 @@ impl App {
     }
 
     async fn bootstrap(&self) -> Result<()> {
-        // Fast path: avoid acquiring the async bootstrap mutex when already
-        // registered with a fresh SDK seed (99.9%+ of TikTok API calls).
-        {
-            let s = self.session.lock();
-            if s.registered()
-                && s.sdk.as_ref().is_some_and(|sdk| {
-                    let now = Utc::now();
-                    (0..3600).contains(&(now - sdk.fetched_at).num_seconds())
-                        && sdk.fetched_at <= now
-                })
-            {
-                return Ok(());
-            }
+        if self.session.lock().bootstrap(Utc::now()) == Bootstrap::Ready {
+            return Ok(());
         }
         let _lock = self.bootstrap.lock().await;
-        self.register_locked().await?;
+        // The previous holder may already have completed one or both steps.
+        let step = self.session.lock().bootstrap(Utc::now());
+        match step {
+            Bootstrap::Ready => return Ok(()),
+            Bootstrap::Register => self.register_locked().await?,
+            Bootstrap::FetchSeed => {}
+        }
         let (url, body) = {
             let s = self.session.lock();
-            if s.sdk.as_ref().is_some_and(|sdk| {
-                let now = Utc::now();
-                (0..3600).contains(&(now - sdk.fetched_at).num_seconds()) && sdk.fetched_at <= now
-            }) {
-                return Ok(());
-            }
             protocol::seed(self.origins[1].clone(), &s.identity)?
         };
         let mut headers = HeaderMap::new();

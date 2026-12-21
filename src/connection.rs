@@ -164,9 +164,14 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteTimeoutIo<T> {
 // Hyper starts the first header timer on accept and resets the same timer
 // after a completed request. Only these subsequent requests may idle.
 struct HeaderTimer(Arc<AtomicBool>);
+enum HeaderPhase {
+    Reading,
+    KeepAlive,
+}
+
 struct Deadline {
     received: Arc<AtomicBool>,
-    idle: bool,
+    phase: HeaderPhase,
     timer: Pin<Box<time::Sleep>>,
 }
 
@@ -180,7 +185,7 @@ impl Timer for HeaderTimer {
     fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
         Box::pin(Deadline {
             received: self.0.clone(),
-            idle: false,
+            phase: HeaderPhase::Reading,
             timer: Box::pin(time::sleep_until(deadline.into())),
         })
     }
@@ -190,7 +195,7 @@ impl Timer for HeaderTimer {
             return;
         };
         d.received.store(false, Ordering::Relaxed);
-        d.idle = true;
+        d.phase = HeaderPhase::KeepAlive;
         d.timer.as_mut().reset(time::Instant::now() + IDLE);
     }
 }
@@ -198,8 +203,8 @@ impl Sleep for Deadline {}
 impl Future for Deadline {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.idle && self.received.load(Ordering::Relaxed) {
-            self.idle = false;
+        if matches!(self.phase, HeaderPhase::KeepAlive) && self.received.load(Ordering::Relaxed) {
+            self.phase = HeaderPhase::Reading;
             self.timer.as_mut().reset(time::Instant::now() + HEADER);
         }
         self.timer.as_mut().poll(cx)

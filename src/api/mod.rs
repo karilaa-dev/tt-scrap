@@ -5,7 +5,8 @@ use crate::{
     Error, Result,
     cache::fast_uuid,
     download::Downloader,
-    model::Details,
+    endpoint::{Action, Endpoint, Methods, Route, Target},
+    model::{Details, Extraction},
     operation::{self, Operation},
     platform::{
         Service,
@@ -18,7 +19,7 @@ use axum::{
     Router,
     body::{Body, Bytes, HttpBody},
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, Method, Uri, request::Parts},
+    http::{HeaderMap, HeaderValue, Method, request::Parts},
     response::Response,
 };
 use futures_util::FutureExt;
@@ -64,50 +65,6 @@ pub fn live_router(service: Arc<Service>, shutdown: CancellationToken) -> Result
     build_router(service, shutdown, true)
 }
 
-fn route_label(path: &str) -> &'static str {
-    match path {
-        "/docs" => "/docs",
-        "/redoc" => "/redoc",
-        "/docs/oauth2-redirect" => "/docs/oauth2-redirect",
-        "/openapi.json" => "/openapi.json",
-        "/health/live" => "/health/live",
-        "/health/ready" => "/health/ready",
-        "/v1/tiktok/resolutions" => "/v1/tiktok/resolutions",
-        "/v1/extractions" => "/v1/extractions",
-        "/v1/tiktok/extractions" => "/v1/tiktok/extractions",
-        "/v1/instagram/extractions" => "/v1/instagram/extractions",
-        "/v1/downloads" => "/v1/downloads",
-        "/v1/tiktok/downloads" => "/v1/tiktok/downloads",
-        "/v1/instagram/downloads" => "/v1/instagram/downloads",
-        "/v1/telegram-deliveries" => "/v1/telegram-deliveries",
-        "/v1/tiktok/telegram-deliveries" => "/v1/tiktok/telegram-deliveries",
-        "/v1/instagram/telegram-deliveries" => "/v1/instagram/telegram-deliveries",
-        p if p.starts_with("/v1/assets/") => "/v1/assets/{token}",
-        _ => "/unknown",
-    }
-}
-fn methods(path: &str) -> Option<&'static str> {
-    match path {
-        "/docs" | "/redoc" | "/docs/oauth2-redirect" | "/openapi.json" => Some("GET, HEAD"),
-        "/health/live" | "/health/ready" => Some("GET"),
-        "/v1/tiktok/resolutions"
-        | "/v1/extractions"
-        | "/v1/tiktok/extractions"
-        | "/v1/instagram/extractions"
-        | "/v1/downloads"
-        | "/v1/tiktok/downloads"
-        | "/v1/instagram/downloads"
-        | "/v1/telegram-deliveries"
-        | "/v1/tiktok/telegram-deliveries"
-        | "/v1/instagram/telegram-deliveries" => Some("POST"),
-        p if asset_token(p).is_some() => Some("GET"),
-        _ => None,
-    }
-}
-fn asset_token(path: &str) -> Option<&str> {
-    path.strip_prefix("/v1/assets/")
-        .filter(|s| !s.is_empty() && !s.contains('/'))
-}
 fn get_header<'a>(h: &'a HeaderMap, key: &str) -> &'a str {
     h.get(key).and_then(|s| s.to_str().ok()).unwrap_or("")
 }
@@ -138,9 +95,10 @@ fn request_id(h: &HeaderMap) -> String {
     }
 }
 
-enum Admitted {
+enum Admitted<'a> {
     Done(Reply),
-    Work(Fields),
+    Asset(&'a str),
+    Work(Action, Fields),
 }
 async fn body_bytes(body: &mut Body, deadline: Instant) -> Result<Bytes> {
     timeout_at(deadline, Limited::new(body, LIMIT).collect())
@@ -178,28 +136,41 @@ async fn reusable(body: &mut Body, headers: &HeaderMap, start: Instant) -> bool 
 }
 
 impl Api {
-    fn early(&self, path: &str, method: &Method, uri: &Uri) -> Result<Option<Reply>> {
-        let Some(allowed) = methods(path) else {
-            if let Some(trimmed) = path.strip_suffix('/')
-                && methods(trimmed).is_some_and(|v| v != "GET, HEAD")
-            {
-                let target = match uri.query() {
-                    Some(q) => format!("{trimmed}?{q}"),
-                    None => trimmed.into(),
-                };
-                return Ok(Some(Reply::empty(307).header("location", &target)?));
-            }
-            return Ok(Some(Reply::static_json(404, br#"{"detail":"Not Found"}"#)));
-        };
-        if !allowed.split(", ").any(|v| method.as_str() == v) {
-            return Ok(Some(
+    async fn admit<'a>(
+        &self,
+        endpoint: Endpoint<'a>,
+        path: &str,
+        parts: &Parts,
+        body: &mut Body,
+        started: Instant,
+    ) -> Result<Admitted<'a>> {
+        if let Some(allowed) = endpoint.methods()
+            && !allowed.accepts(&parts.method)
+        {
+            return Ok(Admitted::Done(
                 Reply::static_json(405, br#"{"detail":"Method Not Allowed"}"#)
-                    .header("allow", allowed)?,
+                    .header("allow", allowed.allow())?,
             ));
         }
-        let reply = match path {
-            "/health/live" => Reply::static_json(200, br#"{"status":"ok"}"#),
-            "/health/ready" => {
+        let reply = match endpoint.route {
+            Route::Missing => {
+                if let Some(trimmed) = path.strip_suffix('/')
+                    && matches!(
+                        Endpoint::lookup(trimmed).methods(),
+                        Some(Methods::Get | Methods::Post)
+                    )
+                {
+                    let target = match parts.uri.query() {
+                        Some(q) => format!("{trimmed}?{q}"),
+                        None => trimmed.into(),
+                    };
+                    Reply::empty(307).header("location", &target)?
+                } else {
+                    Reply::static_json(404, br#"{"detail":"Not Found"}"#)
+                }
+            }
+            Route::Live => Reply::static_json(200, br#"{"status":"ok"}"#),
+            Route::Ready => {
                 if !self.service.instagram_ready() {
                     return Err(Error::unavailable("Instagram backend is not ready"));
                 }
@@ -208,40 +179,27 @@ impl Api {
                 }
                 Reply::static_json(200, br#"{"status":"ready"}"#)
             }
-            "/openapi.json" => Reply::bytes(
+            Route::OpenApi => Reply::bytes(
                 200,
                 "application/json",
                 Bytes::from_static(include_bytes!("../../openapi.json")),
             )?,
-            "/docs" => Reply::html(include_str!("docs.html"))?,
-            "/redoc" => Reply::html(include_str!("redoc.html"))?,
-            "/docs/oauth2-redirect" => Reply::html(include_str!("oauth.html"))?,
-            _ => return Ok(None),
+            Route::Docs => Reply::html(include_str!("docs.html"))?,
+            Route::Redoc => Reply::html(include_str!("redoc.html"))?,
+            Route::Oauth => Reply::html(include_str!("oauth.html"))?,
+            Route::Asset(token) => {
+                authenticate(&parts.headers, &self.service.cfg.api_key)?;
+                return Ok(Admitted::Asset(token));
+            }
+            Route::Post(action) => {
+                let mime = get_header(&parts.headers, "content-type");
+                let data = body_bytes(body, started + Duration::from_secs(15)).await?;
+                let fields = validation::object(&data, mime, false)?;
+                authenticate(&parts.headers, &self.service.cfg.api_key)?;
+                return Ok(Admitted::Work(action, fields));
+            }
         };
-        Ok(Some(reply))
-    }
-
-    async fn admit(
-        &self,
-        path: &str,
-        parts: &Parts,
-        body: &mut Body,
-        started: Instant,
-    ) -> Result<Admitted> {
-        if let Some(reply) = self.early(path, &parts.method, &parts.uri)? {
-            return Ok(Admitted::Done(reply));
-        }
-        let h = &parts.headers;
-        let mime = get_header(h, "content-type");
-        let deadline = started + Duration::from_secs(15);
-        let fields = if parts.method == Method::POST {
-            let data = body_bytes(body, deadline).await?;
-            validation::object(&data, mime, false)?
-        } else {
-            Fields::new()
-        };
-        authenticate(h, &self.service.cfg.api_key)?;
-        Ok(Admitted::Work(fields))
+        Ok(Admitted::Done(reply))
     }
 
     async fn extract_for(
@@ -250,14 +208,11 @@ impl Api {
         url: &str,
         refresh: bool,
         op: &Operation,
-    ) -> Result<Reply> {
-        let extraction = match platform {
-            Platform::TikTok => self.service.tiktok(url, refresh, op).await?,
-            Platform::Instagram => self.service.instagram(url, refresh).await?,
-        };
-        self.telegram
-            .prefetch_cover(&extraction.post, &self.shutdown);
-        Reply::json(200, &extraction)
+    ) -> Result<Extraction> {
+        match platform {
+            Platform::TikTok => self.service.tiktok(url, refresh, op).await,
+            Platform::Instagram => self.service.instagram(url, refresh).await,
+        }
     }
 
     async fn download_for(
@@ -268,10 +223,7 @@ impl Api {
         refresh: bool,
         op: &Operation,
     ) -> Result<Reply> {
-        let extraction = match platform {
-            Platform::TikTok => self.service.tiktok(url, refresh, op).await?,
-            Platform::Instagram => self.service.instagram(url, refresh).await?,
-        };
+        let extraction = self.extract_for(platform, url, refresh, op).await?;
         let asset_id = match &extraction.post.details {
             Details::TikTok { media } => media.get(index).map(|a| a.asset_id),
             Details::Instagram { media, .. } => media.get(index).map(|m| m.asset.asset_id),
@@ -314,67 +266,44 @@ impl Api {
         }
     }
 
-    async fn execute(&self, path: &str, fields: Fields, op: &Operation) -> Result<Reply> {
-        if let Some(token) = asset_token(path) {
-            let id = percent_decode_str(token)
-                .decode_utf8()
-                .map_err(|_| Error::missing_asset())?;
-            let source = self.service.assets.get(&id)?;
-            let asset = self.downloader.asset(&source, op).await?;
-            return Reply::asset(asset);
-        }
-        let field = |name: &str| fields.get(name).unwrap_or(&Value::Null);
-        match path {
-            "/v1/tiktok/resolutions" => {
-                let url = validation::http_url(field("url"))?;
+    async fn asset(&self, token: &str, op: &Operation) -> Result<Reply> {
+        let id = percent_decode_str(token)
+            .decode_utf8()
+            .map_err(|_| Error::missing_asset())?;
+        let source = self.service.assets.get(&id)?;
+        Reply::asset(self.downloader.asset(&source, op).await?)
+    }
+
+    async fn execute(&self, action: Action, fields: Fields, op: &Operation) -> Result<Reply> {
+        let url = || validation::http_url(fields.get("url").unwrap_or(&Value::Null));
+        match action {
+            Action::Resolve => {
+                let url = url()?;
                 Reply::json(200, &self.service.resolver.resolve(&url, false, op).await?)
             }
-            "/v1/extractions" => {
-                let url = validation::http_url(field("url"))?;
+            Action::Extract(target) => {
+                let url = url()?;
                 let refresh = validation::refresh(&fields)?;
-                let platform = resolve::detect(&url)?;
-                self.extract_for(platform, &url, refresh, op).await
+                let extraction = self
+                    .extract_for(target.platform(&url)?, &url, refresh, op)
+                    .await?;
+                self.telegram
+                    .prefetch_cover(&extraction.post, &self.shutdown);
+                Reply::json(200, &extraction)
             }
-            "/v1/tiktok/extractions" => {
-                let url = validation::http_url(field("url"))?;
-                let refresh = validation::refresh(&fields)?;
-                self.extract_for(Platform::TikTok, &url, refresh, op).await
-            }
-            "/v1/instagram/extractions" => {
-                let url = validation::http_url(field("url"))?;
-                let refresh = validation::refresh(&fields)?;
-                self.extract_for(Platform::Instagram, &url, refresh, op)
-                    .await
-            }
-            "/v1/downloads" => {
-                let url = validation::http_url(field("url"))?;
+            Action::Download(target) => {
+                let url = url()?;
                 let refresh = validation::refresh(&fields)?;
                 let index = validation::media_index(&fields)?;
-                let platform = resolve::detect(&url)?;
-                self.download_for(platform, &url, index, refresh, op).await
-            }
-            "/v1/tiktok/downloads" => {
-                let url = validation::http_url(field("url"))?;
-                let refresh = validation::refresh(&fields)?;
-                let index = validation::media_index(&fields)?;
-                self.download_for(Platform::TikTok, &url, index, refresh, op)
+                self.download_for(target.platform(&url)?, &url, index, refresh, op)
                     .await
             }
-            "/v1/instagram/downloads" => {
-                let url = validation::http_url(field("url"))?;
-                let refresh = validation::refresh(&fields)?;
-                let index = validation::media_index(&fields)?;
-                self.download_for(Platform::Instagram, &url, index, refresh, op)
-                    .await
-            }
-            "/v1/telegram-deliveries"
-            | "/v1/tiktok/telegram-deliveries"
-            | "/v1/instagram/telegram-deliveries" => {
-                let is_ig = match path {
-                    "/v1/instagram/telegram-deliveries" => true,
-                    "/v1/tiktok/telegram-deliveries" => false,
-                    _ => self.detect_telegram_platform(&fields)? == Platform::Instagram,
+            Action::Deliver(target) => {
+                let platform = match target {
+                    Target::Auto => self.detect_telegram_platform(&fields)?,
+                    Target::Fixed(platform) => platform,
                 };
+                let is_ig = platform == Platform::Instagram;
                 let request = validation::telegram(fields, is_ig)?;
                 let result = Box::pin(self.telegram.deliver(request, is_ig, op)).await?;
                 let mut reply = Reply::bytes(result.status, &result.mime, result.body)?;
@@ -384,7 +313,6 @@ impl Api {
                 reply.outcome = result.outcome;
                 Ok(reply)
             }
-            _ => Err(Error::internal()),
         }
     }
 }
@@ -415,13 +343,17 @@ async fn handle(State(api): State<Arc<Api>>, req: Request) -> Response {
         Cow::Borrowed(raw_path)
     };
     let id = request_id(&parts.headers);
-    let log = RequestLog::new(&id, &parts.method, &path, started, api.shutdown.clone());
+    let endpoint = Endpoint::lookup(&path);
+    let log = RequestLog::new(&id, &parts.method, endpoint, started, api.shutdown.clone());
     let head = parts.method == Method::HEAD;
-    let stream =
-        operation::supported(&path) && get_header(&parts.headers, "accept") == operation::NDJSON;
-    let (op, admission) = match Operation::parse(&parts.headers, &path, started) {
+    let supported = endpoint.supports_operation();
+    let stream = supported && get_header(&parts.headers, "accept") == operation::NDJSON;
+    let (op, admission) = match Operation::parse_for(&parts.headers, supported, started) {
         Ok(op) => {
-            let result = bounded(&op, || api.admit(&path, &parts, &mut body, started)).await;
+            let result = bounded(&op, || {
+                api.admit(endpoint, &path, &parts, &mut body, started)
+            })
+            .await;
             (op, result)
         }
         Err(e) => (Operation::default(), Err(e)),
@@ -431,10 +363,13 @@ async fn handle(State(api): State<Arc<Api>>, req: Request) -> Response {
     let reply = match admission {
         Err(e) => Reply::error(e, &id),
         Ok(Admitted::Done(reply)) => reply,
-        Ok(Admitted::Work(fields)) if stream => {
-            return response::stream(api, path.into_owned(), fields, op, log);
+        Ok(Admitted::Asset(token)) => bounded(&op, || api.asset(token, &op))
+            .await
+            .unwrap_or_else(|e| Reply::error(e, &id)),
+        Ok(Admitted::Work(action, fields)) if stream => {
+            return response::stream(api, action, fields, op, log);
         }
-        Ok(Admitted::Work(fields)) => bounded(&op, || api.execute(&path, fields, &op))
+        Ok(Admitted::Work(action, fields)) => bounded(&op, || api.execute(action, fields, &op))
             .await
             .unwrap_or_else(|e| Reply::error(e, &id)),
     };

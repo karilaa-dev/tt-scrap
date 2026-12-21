@@ -135,6 +135,13 @@ pub fn server_id(s: &str) -> bool {
     !s.is_empty() && !s.starts_with('0') && s.bytes().all(|v| v.is_ascii_digit())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Bootstrap {
+    Register,
+    FetchSeed,
+    Ready,
+}
+
 impl Session {
     pub fn fresh() -> Self {
         Self {
@@ -159,6 +166,18 @@ impl Session {
 
     pub fn registered(&self) -> bool {
         self.identity.kind == "registered"
+    }
+
+    pub(super) fn bootstrap(&self, now: DateTime<Utc>) -> Bootstrap {
+        if !self.registered() {
+            Bootstrap::Register
+        } else if self.sdk.as_ref().is_some_and(|sdk| {
+            sdk.fetched_at <= now && now - sdk.fetched_at < chrono::Duration::hours(1)
+        }) {
+            Bootstrap::Ready
+        } else {
+            Bootstrap::FetchSeed
+        }
     }
 
     pub fn valid(&self) -> bool {
@@ -271,6 +290,36 @@ fn pattern(s: &str, path: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn bootstrap_requires_registration_and_a_seed_less_than_an_hour_old() {
+        let mut s = Session::fresh();
+        let now = Utc::now();
+        assert_eq!(s.bootstrap(now), Bootstrap::Register);
+        s.identity.kind = "registered".into();
+        assert_eq!(s.bootstrap(now), Bootstrap::FetchSeed);
+        s.sdk = Some(Sdk {
+            seed: String::new(),
+            algorithm: 1,
+            fetched_at: now,
+            request_count: 0,
+        });
+        assert_eq!(
+            s.bootstrap(now - chrono::Duration::nanoseconds(1)),
+            Bootstrap::FetchSeed
+        );
+        assert_eq!(s.bootstrap(now), Bootstrap::Ready);
+        assert_eq!(
+            s.bootstrap(now + chrono::Duration::seconds(3599)),
+            Bootstrap::Ready
+        );
+        assert_eq!(
+            s.bootstrap(now + chrono::Duration::hours(1)),
+            Bootstrap::FetchSeed
+        );
+        s.identity.kind = "local".into();
+        assert_eq!(s.bootstrap(now), Bootstrap::Register);
+    }
+
     #[test]
     fn catalog_and_session_roundtrip() {
         assert!(!DEVICES.is_empty());

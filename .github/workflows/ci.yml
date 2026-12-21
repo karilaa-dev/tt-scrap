@@ -1,29 +1,17 @@
 name: CI
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_call:
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:19
-        env:
-          POSTGRES_USER: scrap_test
-          POSTGRES_PASSWORD: scrap_test
-          POSTGRES_DB: scrap_test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U scrap_test -d scrap_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Install the Rust toolchain
@@ -31,11 +19,11 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
           rustup default 1.100.1
       - run: deploy/dokploy/swarm-settings-test.sh
-      - run: make check
-        env:
-          TIKTOK_APP_TEST_DB_URL: postgresql://scrap_test:scrap_test@127.0.0.1:5432/scrap_test
+      - name: Check Rust and run the offline suite
+        run: make check
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: docker/setup-buildx-action@v4.4.1
@@ -45,14 +33,10 @@ jobs:
           push: false
           load: true
           tags: tt-scrap:test
-      - name: Verify that the packaged executable runs as an unprivileged user
+      - name: Verify the unprivileged Docker image and embedded schema
         run: |
           test "$(docker image inspect tt-scrap:test --format '{{.Config.User}}')" = '10001:10001'
-          status=0
-          output=$(docker run --rm --network none --env TT_SCRAP_API_KEY= tt-scrap:test 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 1
-          [[ "$output" == *'"error":"invalid configuration: TT_SCRAP_API_KEY"'* ]]
+          .github/check-image.sh tt-scrap:test /usr/local/bin/tt-scrap
   railpack:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -74,10 +58,5 @@ jobs:
             --build-arg BUILDKIT_SYNTAX=ghcr.io/railwayapp/railpack-frontend:v0.15.4 \
             --file "$RUNNER_TEMP/railpack-plan.json" \
             --load --tag tt-scrap:railpack .
-      - name: Verify the image startup reaches application validation
-        run: |
-          status=0
-          output=$(docker run --rm --network none --env TT_SCRAP_API_KEY= tt-scrap:railpack 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 1
-          [[ "$output" == *'"error":"invalid configuration: TT_SCRAP_API_KEY"'* ]]
+      - name: Verify Railpack startup and embedded schema
+        run: .github/check-image.sh tt-scrap:railpack /app/out

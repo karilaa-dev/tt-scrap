@@ -1,13 +1,9 @@
 //! Deterministic offline workloads. Fixture construction is outside the timed
 //! section. Metadata measurements include selection, IDs and cache eviction.
-use axum::{
-    Router,
-    extract::Request,
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-};
+#[path = "support/media.rs"]
+mod fixtures;
 use bytes::Bytes;
-use futures_util::StreamExt;
+use fixtures::{jpeg_fixture, mp4_fixture};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -15,18 +11,14 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
 use tt_scrap::{
-    Config, api, identity, instagram,
+    Config,
     media::{MediaFile, Mode, Processor, mp4},
     model::{Assets, Details, Extraction, Route},
-    net, operation,
-    platform::{Service, normalize},
+    platform::normalize,
     spool::{Buffer, CHUNK, Store},
     tiktok::detail,
 };
-use uuid::Uuid;
 
 fn instagram(kind: &str) -> Value {
     let images = [1080, 750, 640, 480, 320, 240, 150, 1080, 640, 480, 320, 240]
@@ -135,47 +127,6 @@ fn tiktok_video_json(video_url: &str, cover_url: &str) -> Value {
     })
 }
 
-fn mp4_fixture(mdat_bytes: usize) -> Vec<u8> {
-    fn atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        [
-            &((body.len() + 8) as u32).to_be_bytes(),
-            kind.as_slice(),
-            body,
-        ]
-        .concat()
-    }
-    let mut sample = vec![0; 24];
-    sample.extend(1080u16.to_be_bytes());
-    sample.extend(1920u16.to_be_bytes());
-    let description = atom(b"stsd", &[vec![0; 8], atom(b"avc1", &sample)].concat());
-    let info = atom(b"minf", &atom(b"stbl", &description));
-    let handler = atom(b"hdlr", b"\0\0\0\0\0\0\0\0vide");
-    let movie = atom(
-        b"moov",
-        &atom(b"trak", &atom(b"mdia", &[handler, info].concat())),
-    );
-    [
-        atom(b"ftyp", b"isom"),
-        atom(b"mdat", &vec![17u8; mdat_bytes]),
-        movie,
-    ]
-    .concat()
-}
-
-fn jpeg_fixture(width: u16, height: u16) -> Bytes {
-    let mut rgb = vec![0u8; usize::from(width) * usize::from(height) * 3];
-    for (i, chunk) in rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-        chunk[0] = (i % 251) as u8;
-        chunk[1] = ((i / 7) % 251) as u8;
-        chunk[2] = ((i / 29) % 251) as u8;
-    }
-    let mut encoded = Vec::new();
-    jpeg_encoder::Encoder::new(&mut encoded, 85)
-        .encode(&rgb, width, height, jpeg_encoder::ColorType::Rgb)
-        .unwrap();
-    Bytes::from(encoded)
-}
-
 fn jpeg_photo_fixture(width: u16, height: u16) -> Bytes {
     let (w, h) = (usize::from(width), usize::from(height));
     let mut rgb = vec![0u8; w * h * 3];
@@ -237,41 +188,6 @@ fn tiktok_120kib_response() -> Vec<u8> {
     .unwrap()
 }
 
-fn proc_rss_kib() -> (u64, u64) {
-    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
-        return (0, 0);
-    };
-    let parse = |prefix: &str| {
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix(prefix))
-            .and_then(|v| v.split_whitespace().next())
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0)
-    };
-    (parse("VmRSS:"), parse("VmHWM:"))
-}
-
-fn proc_cpu_ms() -> u64 {
-    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
-        return 0;
-    };
-    let Some(after) = stat.rsplit_once(')').map(|(_, s)| s) else {
-        return 0;
-    };
-    let fields: Vec<&str> = after.split_whitespace().collect();
-    // fields[11] = utime, fields[12] = stime in clock ticks (100 Hz on Linux)
-    let utime = fields
-        .get(11)
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    let stime = fields
-        .get(12)
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    (utime + stime) * 10
-}
-
 fn measure<T>(name: &str, batch: usize, mut work: impl FnMut() -> T) {
     if let Ok(filter) = std::env::var("BENCH_FILTER")
         && !filter.is_empty()
@@ -304,365 +220,6 @@ fn measure<T>(name: &str, batch: usize, mut work: impl FnMut() -> T) {
     }
     ns.sort_unstable();
     println!("{name:<30} {:>10} ns/op median    samples {ns:?}", ns[2]);
-}
-
-async fn bench_e2e_video_flow(db_url: &str) {
-    let schema = format!("scrap_bench_{}", Uuid::new_v4().simple());
-    let db = sqlx::PgPool::connect(db_url).await.unwrap();
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(&db)
-        .await
-        .unwrap();
-
-    let video_4m = Bytes::from(mp4_fixture(4 << 20));
-    let video_16m = Bytes::from(mp4_fixture(16 << 20));
-    let cover_jpg = jpeg_fixture(720, 1280);
-
-    let v4 = video_4m.clone();
-    let v16 = video_16m.clone();
-    let cv = cover_jpg.clone();
-    let mock_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let mock_url = format!("http://{}", mock_listener.local_addr().unwrap());
-    let mock_router = Router::new().fallback(move |req: Request| {
-        let v4 = v4.clone();
-        let v16 = v16.clone();
-        let cv = cv.clone();
-        async move {
-            match req.uri().path() {
-                "/service/2/device_register/" => {
-                    r#"{"device_id_str":"1234567890123456","install_id_str":"2345678901234567"}"#
-                        .into_response()
-                }
-                "/ms/get_seed" => include_bytes!("../tests/fixtures/sdk-seed.bin")
-                    .as_slice()
-                    .into_response(),
-                "/aweme/v1/aweme/detail/" => {
-                    let host = req.headers()["host"].to_str().unwrap();
-                    let query = req.uri().query().unwrap_or("");
-                    let big = query.contains("7412345678901234568");
-                    let id = if big {
-                        "7412345678901234568"
-                    } else {
-                        "7412345678901234567"
-                    };
-                    let vpath = if big { "/video16m" } else { "/video4m" };
-                    let mut detail = tiktok_video_json(
-                        &format!("http://{host}{vpath}"),
-                        &format!("http://{host}/cover"),
-                    );
-                    detail["aweme_id"] = json!(id);
-                    axum::Json(json!({ "status_code": 0, "aweme_detail": detail })).into_response()
-                }
-                "/video4m" | "/video16m" => {
-                    let data = if req.uri().path() == "/video16m" {
-                        v16
-                    } else {
-                        v4
-                    };
-                    if let Some(range) = req.headers().get("range").and_then(|v| v.to_str().ok())
-                        && let Some((a, b)) =
-                            range.strip_prefix("bytes=").and_then(|s| s.split_once('-'))
-                    {
-                        let start = a.parse::<usize>().unwrap();
-                        let end = (b.parse::<usize>().unwrap() + 1).min(data.len());
-                        let span = format!("bytes {start}-{}/{}", end - 1, data.len());
-                        return (
-                            StatusCode::PARTIAL_CONTENT,
-                            [
-                                ("content-type", "video/mp4"),
-                                ("content-range", span.as_str()),
-                                ("etag", "\"bench-v1\""),
-                            ],
-                            data.slice(start..end),
-                        )
-                            .into_response();
-                    }
-                    ([("content-type", "video/mp4")], data).into_response()
-                }
-                "/cover" => ([("content-type", "image/jpeg")], cv).into_response(),
-                "/botbench-token/sendVideo" => {
-                    let mut stream = req.into_body().into_data_stream();
-                    let mut received = 0usize;
-                    while let Some(chunk) = stream.next().await {
-                        received += chunk.unwrap().len();
-                    }
-                    black_box(received);
-                    (
-                        StatusCode::OK,
-                        [("content-type", "application/json")],
-                        r#"{"ok":true,"result":{"message_id":42,"chat":{"id":1,"type":"private"},"video":{"file_id":"BAACAgIAAxkBA","file_unique_id":"AgAD123","duration":18,"width":1080,"height":1920}}}"#,
-                    )
-                        .into_response()
-                }
-                _ => StatusCode::NOT_FOUND.into_response(),
-            }
-        }
-    });
-    let mock_task = tokio::spawn(async move {
-        axum::serve(mock_listener, mock_router).await.unwrap();
-    });
-
-    let mut cfg = Config::parse(&HashMap::from([
-        ("TT_SCRAP_API_KEY".into(), "benchmark-api-key-only".into()),
-        ("DB_URL".into(), db_url.into()),
-        ("DB_SCHEMA".into(), schema.clone()),
-        ("PROXY_INCLUDE_HOST".into(), "true".into()),
-        ("TELEGRAM_BOT_TOKEN".into(), "bench-token".into()),
-        ("TELEGRAM_API_BASE_URL".into(), mock_url.clone()),
-    ]))
-    .unwrap();
-    cfg.metadata_ttl = Duration::from_secs(1);
-    let cfg = Arc::new(cfg);
-
-    let tt = identity::Pool::open(cfg.clone()).await.unwrap();
-    // Prepare identities against mock origin? Note: Pool::set_origin is #[cfg(test)].
-    // For the E2E bench we use real TikTok identity pool + legacy/direct CDN via
-    // Downloader & Telegram endpoints OR Instagram legacy extraction -> Telegram delivery!
-    let ig = instagram::Pool::open(cfg.clone(), tt.addresses())
-        .await
-        .unwrap();
-    let mut ig_cfg = (*cfg).clone();
-    ig_cfg.ig_method = tt_scrap::config::InstagramMethod::Legacy;
-    ig_cfg.rapid_key = "bench-rapid".into();
-    ig_cfg.rapid_url = mock_url.clone();
-    let ig_cfg = Arc::new(ig_cfg);
-    let service = Service::new(ig_cfg, tt.clone(), ig.clone()).unwrap();
-
-    // Serve real HTTP API (same path as tt-bot calling tt-scrap!)
-    let api_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let api_url = format!("http://{}", api_listener.local_addr().unwrap());
-    let stop = CancellationToken::new();
-    let router = api::router(service.clone(), stop.clone()).unwrap();
-    let api_task = tokio::spawn(async move {
-        axum::serve(api_listener, router).await.unwrap();
-    });
-
-    let http = net::client("", 16).unwrap();
-
-    // Pre-register a 4 MiB and 16 MiB video post in the Service's asset/extraction caches
-    // (simulating fresh extraction right before tt-bot sends POST /v1/tiktok/telegram-deliveries).
-    let make_extraction = |video_path: &str, with_cover: bool| {
-        let batch = service.assets.batch(Route::Legacy);
-        let mut detail = tiktok_video_json(
-            &format!("{mock_url}{video_path}"),
-            &format!("{mock_url}/cover"),
-        );
-        if !with_cover {
-            detail["video"]["cover"] = Value::Null;
-            detail["video"]["origin_cover"] = Value::Null;
-        }
-        let post = normalize::tiktok(&batch, "7412345678901234567", &detail, 0).unwrap();
-        let id = post.extraction_id.to_string();
-        // Register in service via Direct extraction? Use public API /v1/tiktok/telegram-deliveries
-        // with source.url or register via mock /convert on /v1/instagram/extractions!
-        drop(post);
-        id
-    };
-    let _ = make_extraction;
-
-    // Spin up a second mock handler for /convert so /v1/instagram/extractions +
-    // /v1/instagram/telegram-deliveries exercises the ENTIRE HTTP -> extraction ->
-    // parallel 4-part CDN download -> zero-copy spool -> MP4 validation ->
-    // thumbnail conversion -> streamed Telegram sendVideo pipeline!
-    let legacy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let legacy_url = format!("http://{}", legacy_listener.local_addr().unwrap());
-    let m_url = mock_url.clone();
-    let legacy_router = Router::new().fallback(move |req: Request| {
-        let m_url = m_url.clone();
-        async move {
-            let query = req.uri().query().unwrap_or("");
-            let path = if query.contains("BIG16M") {
-                "/video16m"
-            } else {
-                "/video4m"
-            };
-            axum::Json(json!({
-                "media": [{
-                    "type": "video",
-                    "url": format!("{m_url}{path}"),
-                    "thumbnail": format!("{m_url}/cover"),
-                    "quality": "1080x1920"
-                }]
-            }))
-            .into_response()
-        }
-    });
-    let legacy_task = tokio::spawn(async move {
-        axum::serve(legacy_listener, legacy_router).await.unwrap();
-    });
-
-    // Build a second service pointed at legacy_url for full HTTP extraction + delivery E2E
-    let mut cfg2 = (*cfg).clone();
-    cfg2.ig_method = tt_scrap::config::InstagramMethod::Legacy;
-    cfg2.rapid_key = "bench-rapid".into();
-    cfg2.rapid_url = legacy_url.clone();
-    let service2 = Service::new(Arc::new(cfg2), tt.clone(), ig.clone()).unwrap();
-    let api2_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let api2_url = format!("http://{}", api2_listener.local_addr().unwrap());
-    let router2 = api::router(service2.clone(), stop.clone()).unwrap();
-    let api2_task = tokio::spawn(async move {
-        axum::serve(api2_listener, router2).await.unwrap();
-    });
-
-    // Extract once and reuse extraction_id (exact tt-bot cache-miss delivery step!)
-    let extract_id = |code: &'static str| {
-        let http = http.clone();
-        let api2_url = api2_url.clone();
-        async move {
-            let ext: Value = http
-                .post(format!("{api2_url}/v1/instagram/extractions"))
-                .header("authorization", "Bearer benchmark-api-key-only")
-                .json(&json!({ "url": format!("https://www.instagram.com/reel/{code}/"), "refresh": true }))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            ext["extraction_id"].as_str().unwrap().to_owned()
-        }
-    };
-    let deliver_id = |extraction_id: String| {
-        let http = http.clone();
-        let api2_url = api2_url.clone();
-        async move {
-            let res = http
-                .post(format!("{api2_url}/v1/instagram/telegram-deliveries"))
-                .header("authorization", "Bearer benchmark-api-key-only")
-                .json(&json!({
-                    "source": { "extraction_id": extraction_id },
-                    "delivery": "media",
-                    "telegram": {
-                        "chat_id": 12345,
-                        "caption": "Video from tt-bot",
-                        "parse_mode": "HTML",
-                        "supports_streaming": true
-                    }
-                }))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(res.status(), 200);
-            let body = res.bytes().await.unwrap();
-            assert!(body.starts_with(br#"{"ok":true"#));
-            body.len()
-        }
-    };
-
-    let id_4m = extract_id("SMALL4M").await;
-    let id_16m = extract_id("BIG16M").await;
-
-    // Warmup
-    for _ in 0..3 {
-        black_box(deliver_id(id_4m.clone()).await);
-    }
-
-    // 1. Cold-thumbnail single 4 MiB delivery (fresh cover asset per video, measuring scaled-IDCT thumbnail + streaming delivery)
-    let cpu0 = proc_cpu_ms();
-    let mut cold_times = Vec::with_capacity(10);
-    for _ in 0..10 {
-        let fresh_id = extract_id("SMALL4M").await;
-        let t0 = Instant::now();
-        black_box(deliver_id(fresh_id).await);
-        cold_times.push(t0.elapsed().as_micros() as u64);
-    }
-    let cpu1 = proc_cpu_ms();
-    cold_times.sort_unstable();
-    println!(
-        "{:<30} {:>10} us/op median    p95={} us  cpu={}ms/10op",
-        "e2e/deliver-4MiB-cold-thumb",
-        cold_times[cold_times.len() / 2],
-        cold_times[(cold_times.len() * 95) / 100],
-        cpu1 - cpu0
-    );
-
-    // 2. Single-stream 4 MiB video delivery latency (30 iterations, delivery only - exact tt-bot sendVideo flow)
-    let cpu0 = proc_cpu_ms();
-    let (rss0, _) = proc_rss_kib();
-    let mut times_us = Vec::with_capacity(30);
-    for _ in 0..30 {
-        let t0 = Instant::now();
-        black_box(deliver_id(id_4m.clone()).await);
-        times_us.push(t0.elapsed().as_micros() as u64);
-    }
-    let cpu1 = proc_cpu_ms();
-    let (rss1, hwm1) = proc_rss_kib();
-    times_us.sort_unstable();
-    let med = times_us[times_us.len() / 2];
-    let p95 = times_us[(times_us.len() * 95) / 100];
-    println!(
-        "{:<30} {:>10} us/op median    p95={} us  cpu={}ms/30op  rss={}->{} KiB  hwm={} KiB",
-        "e2e/deliver-4MiB-to-tg",
-        med,
-        p95,
-        cpu1 - cpu0,
-        rss0,
-        rss1,
-        hwm1
-    );
-
-    // 2. Concurrent 8 x 16 MiB video-to-Telegram deliveries (128 MiB total transferred)
-    let cpu0 = proc_cpu_ms();
-    let (rss0, _) = proc_rss_kib();
-    let t0 = Instant::now();
-    let mut set = tokio::task::JoinSet::new();
-    for _ in 0..8 {
-        set.spawn(deliver_id(id_16m.clone()));
-    }
-    while let Some(res) = set.join_next().await {
-        black_box(res.unwrap());
-    }
-    let elapsed = t0.elapsed();
-    let cpu1 = proc_cpu_ms();
-    let (rss1, hwm1) = proc_rss_kib();
-    let mb_s = 128.0 / elapsed.as_secs_f64();
-    println!(
-        "{:<30} {:>10} us total      {:.1} MB/s  cpu={}ms  rss={}->{} KiB  hwm={} KiB",
-        "e2e/deliver-16MiB-x8",
-        elapsed.as_micros(),
-        mb_s,
-        cpu1 - cpu0,
-        rss0,
-        rss1,
-        hwm1
-    );
-
-    // Also measure NDJSON resolution + streaming frame overhead
-    let mut ndjson_times = Vec::with_capacity(100);
-    for _ in 0..100 {
-        let t0 = Instant::now();
-        let res = http
-            .post(format!("{api_url}/v1/tiktok/resolutions"))
-            .header("authorization", "Bearer benchmark-api-key-only")
-            .header("accept", operation::NDJSON)
-            .header("x-tt-operation-budget-ms", "5000")
-            .header(operation::ATTEMPT, "1")
-            .json(&json!({ "url": "https://www.tiktok.com/@creator/video/7412345678901234567" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), 200);
-        black_box(res.bytes().await.unwrap());
-        ndjson_times.push(t0.elapsed().as_micros() as u64);
-    }
-    ndjson_times.sort_unstable();
-    println!(
-        "{:<30} {:>10} us/op median    p95={} us",
-        "e2e/resolve-ndjson-cached", ndjson_times[50], ndjson_times[95]
-    );
-
-    stop.cancel();
-    api_task.abort();
-    api2_task.abort();
-    legacy_task.abort();
-    mock_task.abort();
-    ig.close().await.unwrap();
-    assert!(tt.close().await);
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&db)
-        .await
-        .unwrap();
-    db.close().await;
 }
 
 fn main() {
@@ -838,15 +395,4 @@ fn main() {
             out
         })
     });
-
-    // Full end-to-end video-to-Telegram benchmark when Postgres is provided
-    if std::env::args().any(|a| a == "--bench")
-        && let Ok(db_url) = std::env::var("TIKTOK_APP_TEST_DB_URL")
-        && !db_url.is_empty()
-    {
-        runtime.block_on(bench_e2e_video_flow(&db_url));
-    }
-
-    // Keep unused import check quiet
-    let _ = HeaderMap::new();
 }

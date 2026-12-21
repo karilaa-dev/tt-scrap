@@ -38,6 +38,59 @@ pub(super) fn bounds(res: &MediaResponse) -> Result<(u64, u64, u64)> {
     Ok((from, end, total))
 }
 
+pub(super) enum Plan {
+    Whole(Option<u64>),
+    Parallel { end: u64, total: u64, tag: String },
+}
+
+impl Plan {
+    pub(super) fn lengths(&self) -> (Option<u64>, Option<u64>) {
+        match self {
+            Self::Whole(length) => (*length, *length),
+            Self::Parallel { end, total, .. } => (Some(*end), Some(*total)),
+        }
+    }
+}
+
+impl Transfer<'_> {
+    pub(super) async fn begin(&self, source: &str, ranged: bool) -> Result<(MediaResponse, Plan)> {
+        let maximum = self.limits.maximum;
+        let mut response = self
+            .open(source, ranged.then_some((0, FIRST_PART)), None)
+            .await?;
+        if ranged && response.response.status() == 206 {
+            let (from, end, total) = bounds(&response)?;
+            if from != 0 {
+                return Err(invalid_range());
+            }
+            if maximum > 0 && total > maximum {
+                return Err(too_large());
+            }
+            if end == total {
+                return Ok((response, Plan::Whole(Some(total))));
+            }
+            if let Some(tag) = strong_etag(&response).map(str::to_owned) {
+                return Ok((response, Plan::Parallel { end, total, tag }));
+            }
+            // The partial representation is unsafe to combine. Release its
+            // connection before the single full-body fallback.
+            self.batch
+                .dl
+                .record_weak_etag(source, response.response.url());
+            drop(response);
+            response = self.open(source, None, None).await?;
+        }
+        if response.response.status() != 200 {
+            return Err(invalid("Media download returned an unsuccessful response"));
+        }
+        if maximum > 0 && response.length.is_some_and(|n| n > maximum) {
+            return Err(too_large());
+        }
+        let plan = Plan::Whole(response.length);
+        Ok((response, plan))
+    }
+}
+
 struct Ranges<'a> {
     transfer: &'a Transfer<'a>,
     writer: &'a Writer,
@@ -83,7 +136,8 @@ impl Transfer<'_> {
             });
         let first = async {
             let mut offset = 0;
-            self.copy(writer, response, &mut offset, Some(end), None)
+            self.limits
+                .copy(writer, response, &mut offset, Some(end), None)
                 .await?;
             // The original connection is also available after the prefix.
             job.work().await
@@ -158,6 +212,7 @@ impl Ranges<'_> {
                 continue;
             }
             match t
+                .limits
                 .copy(self.writer, response, &mut offset, Some(end), None)
                 .await
             {

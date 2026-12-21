@@ -4,6 +4,9 @@
 //! out-of-order expiries arrive. No task is spawned for a lookup: dropping the
 //! leader releases its slot and a waiting caller can take over with its own
 //! remaining budget.
+mod expiry;
+use expiry::Expiry;
+
 use std::{
     borrow::Borrow,
     collections::HashMap,
@@ -119,12 +122,7 @@ struct Entries<T, K, S> {
     // Intrusive doubly-linked LRU: head = most recent, tail = least recent.
     head: u32,
     tail: u32,
-    // Expiry order: O(1) doubly-linked list while monotonic; lazily upgraded
-    // to a cache-friendly 4-ary min-heap if out-of-order TTLs are inserted.
-    monotonic: bool,
-    exp_head: u32,
-    exp_tail: u32,
-    expiries: Vec<(Instant, u32)>,
+    expiry: Expiry,
 }
 
 impl<T, K: Eq + Hash + Clone, S: BuildHasher> Entries<T, K, S> {
@@ -138,19 +136,15 @@ impl<T, K: Eq + Hash + Clone, S: BuildHasher> Entries<T, K, S> {
             index: HashMap::with_capacity_and_hasher(prealloc, hasher),
             head: NONE,
             tail: NONE,
-            monotonic: true,
-            exp_head: NONE,
-            exp_tail: NONE,
-            expiries: Vec::new(),
+            expiry: Expiry::new(),
         }
     }
 
     #[cfg(test)]
     fn expiry_count(&self) -> usize {
-        if self.monotonic {
-            self.index.len()
-        } else {
-            self.expiries.len()
+        match &self.expiry {
+            Expiry::Ordered { .. } => self.index.len(),
+            Expiry::Heap(heap) => heap.len(),
         }
     }
 
@@ -210,175 +204,9 @@ impl<T, K: Eq + Hash + Clone, S: BuildHasher> Entries<T, K, S> {
         self.lru_push_front(idx);
     }
 
-    // ---- O(1) monotonic expiry list ----
-
-    #[inline]
-    fn exp_list_detach(&mut self, idx: u32) {
-        let (prev, next) = {
-            let s = self.slot(idx);
-            (s.exp_prev, s.exp_next)
-        };
-        if prev != NONE {
-            self.slot_mut(prev).exp_next = next;
-        } else {
-            self.exp_head = next;
-        }
-        if next != NONE {
-            self.slot_mut(next).exp_prev = prev;
-        } else {
-            self.exp_tail = prev;
-        }
-        let s = self.slot_mut(idx);
-        s.exp_prev = NONE;
-        s.exp_next = NONE;
-    }
-
-    #[inline]
-    fn exp_list_push_back(&mut self, idx: u32) {
-        let old_tail = self.exp_tail;
-        {
-            let s = self.slot_mut(idx);
-            s.exp_prev = old_tail;
-            s.exp_next = NONE;
-        }
-        if old_tail != NONE {
-            self.slot_mut(old_tail).exp_next = idx;
-        } else {
-            self.exp_head = idx;
-        }
-        self.exp_tail = idx;
-    }
-
-    fn upgrade_to_heap(&mut self) {
-        self.monotonic = false;
-        self.expiries.clear();
-        self.expiries.reserve(self.index.len());
-        let mut cur = self.exp_head;
-        while cur != NONE {
-            let (exp, next) = {
-                let s = self.slot(cur);
-                (s.expires, s.exp_next)
-            };
-            let pos = self.expiries.len();
-            self.expiries.push((exp, cur));
-            let s = self.slot_mut(cur);
-            s.exp_prev = pos as u32;
-            s.exp_next = NONE;
-            cur = next;
-        }
-        self.exp_head = NONE;
-        self.exp_tail = NONE;
-    }
-
-    // ---- 4-ary indexed min-heap (only used on non-monotonic TTLs) ----
-
-    fn heap_sift_up(&mut self, mut pos: usize) {
-        let item = self.expiries[pos];
-        while pos > 0 {
-            let parent = (pos - 1) >> 2;
-            let parent_item = self.expiries[parent];
-            if item.0 >= parent_item.0 {
-                break;
-            }
-            self.expiries[pos] = parent_item;
-            self.slot_mut(parent_item.1).exp_prev = pos as u32;
-            pos = parent;
-        }
-        self.expiries[pos] = item;
-        self.slot_mut(item.1).exp_prev = pos as u32;
-    }
-
-    fn heap_sift_down(&mut self, mut pos: usize) {
-        let len = self.expiries.len();
-        let item = self.expiries[pos];
-        loop {
-            let first = (pos << 2) + 1;
-            if first >= len {
-                break;
-            }
-            let last = (first + 4).min(len);
-            let mut smallest = first;
-            let mut smallest_item = self.expiries[first];
-            for (offset, &c_item) in self.expiries[(first + 1)..last].iter().enumerate() {
-                if c_item.0 < smallest_item.0 {
-                    smallest = first + 1 + offset;
-                    smallest_item = c_item;
-                }
-            }
-            if smallest_item.0 >= item.0 {
-                break;
-            }
-            self.expiries[pos] = smallest_item;
-            self.slot_mut(smallest_item.1).exp_prev = pos as u32;
-            pos = smallest;
-        }
-        self.expiries[pos] = item;
-        self.slot_mut(item.1).exp_prev = pos as u32;
-    }
-
-    fn heap_push(&mut self, idx: u32, exp: Instant) {
-        let pos = self.expiries.len();
-        self.expiries.push((exp, idx));
-        self.slot_mut(idx).exp_prev = pos as u32;
-        self.heap_sift_up(pos);
-    }
-
-    fn heap_remove(&mut self, pos: usize) {
-        let last = self.expiries.pop().expect("non-empty heap");
-        if pos < self.expiries.len() {
-            self.expiries[pos] = last;
-            self.slot_mut(last.1).exp_prev = pos as u32;
-            if pos > 0 && last.0 < self.expiries[(pos - 1) >> 2].0 {
-                self.heap_sift_up(pos);
-            } else {
-                self.heap_sift_down(pos);
-            }
-        }
-    }
-
-    #[inline]
-    fn expiry_insert(&mut self, idx: u32, exp: Instant) {
-        if self.monotonic {
-            if self.exp_tail == NONE || exp >= self.slot(self.exp_tail).expires {
-                self.exp_list_push_back(idx);
-                return;
-            }
-            self.upgrade_to_heap();
-        }
-        self.heap_push(idx, exp);
-    }
-
-    #[inline]
-    fn expiry_remove(&mut self, idx: u32) {
-        if self.monotonic {
-            self.exp_list_detach(idx);
-        } else {
-            let pos = self.slot(idx).exp_prev as usize;
-            self.heap_remove(pos);
-        }
-    }
-
-    fn expiry_update(&mut self, idx: u32, old_exp: Instant, new_exp: Instant) {
-        if self.monotonic {
-            if new_exp == old_exp {
-                return;
-            }
-            self.exp_list_detach(idx);
-            self.expiry_insert(idx, new_exp);
-        } else {
-            let pos = self.slot(idx).exp_prev as usize;
-            self.expiries[pos].0 = new_exp;
-            if new_exp < old_exp {
-                self.heap_sift_up(pos);
-            } else if new_exp > old_exp {
-                self.heap_sift_down(pos);
-            }
-        }
-    }
-
     fn remove_slot(&mut self, idx: u32) {
         self.lru_detach(idx);
-        self.expiry_remove(idx);
+        self.expiry.remove(&mut self.slots, idx);
         let removed = self.slots[idx as usize].take().expect("occupied slot");
         self.index.remove(&removed.key);
         self.free.push(idx);
@@ -386,30 +214,47 @@ impl<T, K: Eq + Hash + Clone, S: BuildHasher> Entries<T, K, S> {
 
     #[inline]
     fn purge_expired(&mut self, now: Instant) {
-        if self.monotonic {
-            while self.exp_head != NONE && self.slot(self.exp_head).expires <= now {
-                let idx = self.exp_head;
-                self.remove_slot(idx);
+        while let Some((expires, idx)) = self.expiry.first(&self.slots) {
+            if expires > now {
+                break;
             }
-        } else {
-            while let Some(&(exp, idx)) = self.expiries.first() {
-                if exp > now {
-                    break;
-                }
-                self.remove_slot(idx);
-            }
+            self.remove_slot(idx);
         }
     }
 
-    fn insert_at(&mut self, key: K, value: Arc<T>, until: Instant, now: Instant) {
+    fn touch<Q>(&mut self, key: &Q, now: Instant) -> Option<u32>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let idx = *self.index.get(key)?;
+        if self.slot(idx).expires <= now {
+            self.remove_slot(idx);
+            return None;
+        }
+        self.lru_touch(idx);
+        Some(idx)
+    }
+
+    // Borrow a key for updates and allocate its owned form only on insertion.
+    fn insert_at<Q>(
+        &mut self,
+        key: impl Borrow<Q> + Into<K>,
+        value: Arc<T>,
+        until: Instant,
+        now: Instant,
+    ) where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         self.purge_expired(now);
         if until <= now {
-            if let Some(&idx) = self.index.get(&key) {
+            if let Some(&idx) = self.index.get(key.borrow()) {
                 self.remove_slot(idx);
             }
             return;
         }
-        if let Some(&idx) = self.index.get(&key) {
+        if let Some(&idx) = self.index.get(key.borrow()) {
             let old_exp = {
                 let s = self.slot_mut(idx);
                 let old = s.expires;
@@ -417,17 +262,19 @@ impl<T, K: Eq + Hash + Clone, S: BuildHasher> Entries<T, K, S> {
                 s.expires = until;
                 old
             };
-            self.expiry_update(idx, old_exp, until);
+            self.expiry
+                .update(&mut self.slots, idx, old_exp, self.index.len());
             self.lru_touch(idx);
             return;
         }
+        let key = key.into();
         if self.index.len() >= self.cap {
             let victim = self.tail;
             debug_assert!(victim != NONE);
             self.lru_detach(victim);
-            self.expiry_remove(victim);
+            self.expiry.remove(&mut self.slots, victim);
             let old = self.slots[victim as usize].as_mut().expect("occupied slot");
-            self.index.remove(&old.key);
+            self.index.remove::<K>(&old.key);
             old.key = key.clone();
             old.value = value;
             old.expires = until;
@@ -437,7 +284,8 @@ impl<T, K: Eq + Hash + Clone, S: BuildHasher> Entries<T, K, S> {
             old.exp_next = NONE;
             self.index.insert(key, victim);
             self.lru_push_front(victim);
-            self.expiry_insert(victim, until);
+            self.expiry
+                .insert(&mut self.slots, victim, self.index.len());
             return;
         }
         let idx = if let Some(idx) = self.free.pop() {
@@ -458,7 +306,7 @@ impl<T, K: Eq + Hash + Clone, S: BuildHasher> Entries<T, K, S> {
         });
         self.index.insert(key, idx);
         self.lru_push_front(idx);
-        self.expiry_insert(idx, until);
+        self.expiry.insert(&mut self.slots, idx, self.index.len());
     }
 }
 
@@ -481,56 +329,50 @@ impl<T, K: Eq + Hash + Clone, S: BuildHasher> Cache<T, K, S> {
         Q: Hash + Eq + ?Sized,
     {
         let mut inner = self.inner.lock();
-        let idx = *inner.index.get(key)?;
-        if inner.slot(idx).expires > Instant::now() {
-            let value = inner.slot(idx).value.clone();
-            inner.lru_touch(idx);
-            return Some(value);
-        }
-        inner.remove_slot(idx);
-        None
+        let idx = inner.touch(key, Instant::now())?;
+        Some(inner.slot(idx).value.clone())
+    }
+
+    /// Validate one response against a single cache snapshot. Preserve LRU
+    /// access order without cloning the Arc for each source.
+    pub(crate) fn contains_all<'a>(&self, keys: impl IntoIterator<Item = &'a K>) -> bool
+    where
+        K: 'a,
+    {
+        let mut inner = self.inner.lock();
+        let now = Instant::now();
+        keys.into_iter().all(|key| inner.touch(key, now).is_some())
     }
 
     pub fn insert_key(&self, key: K, value: Arc<T>, until: Instant) {
         let now = Instant::now();
-        self.inner.lock().insert_at(key, value, until, now);
+        self.inner.lock().insert_at::<K>(key, value, until, now);
     }
 
     pub fn insert_key_at(&self, key: K, value: Arc<T>, until: Instant, now: Instant) {
-        self.inner.lock().insert_at(key, value, until, now);
+        self.inner.lock().insert_at::<K>(key, value, until, now);
     }
 }
 
 impl<T> Cache<T, Arc<str>, RandomState> {
     pub fn insert(&self, key: &str, value: Arc<T>, until: Instant) {
         let now = Instant::now();
-        let mut inner = self.inner.lock();
-        if until <= now {
-            if let Some(&idx) = inner.index.get(key) {
-                inner.remove_slot(idx);
-            }
-            return;
-        }
-        if inner.index.contains_key(key) {
-            inner.purge_expired(now);
-            if let Some(&idx) = inner.index.get(key) {
-                let old_exp = {
-                    let s = inner.slot_mut(idx);
-                    let old = s.expires;
-                    s.value = value;
-                    s.expires = until;
-                    old
-                };
-                inner.expiry_update(idx, old_exp, until);
-                inner.lru_touch(idx);
-                return;
-            }
-        }
-        inner.insert_at(Arc::from(key), value, until, now);
+        self.inner.lock().insert_at::<str>(key, value, until, now);
     }
 }
 
-type Pending<T> = Mutex<HashMap<String, watch::Sender<Option<Result<Arc<T>>>>>>;
+enum Publication<T> {
+    Loading,
+    Complete(Result<Arc<T>>),
+}
+
+type Pending<T> = Mutex<HashMap<String, watch::Receiver<Publication<T>>>>;
+
+enum Claim<'a, T> {
+    Cached(Arc<T>),
+    Follow(watch::Receiver<Publication<T>>),
+    Fetch(Leader<'a, T>),
+}
 
 pub struct Memo<T> {
     pub cache: Cache<T>,
@@ -542,6 +384,7 @@ pub struct Memo<T> {
 struct Leader<'a, T> {
     key: &'a str,
     pending: &'a Pending<T>,
+    publish: watch::Sender<Publication<T>>,
 }
 
 impl<T> Drop for Leader<'_, T> {
@@ -561,6 +404,31 @@ impl<T> Memo<T> {
         }
     }
 
+    fn claim<'a>(&'a self, key: &'a str, refresh: bool) -> Result<Claim<'a, T>> {
+        let mut flights = self.pending.lock();
+        // An earlier producer can finish between the hot read and this lock.
+        if !refresh && let Some(hit) = self.cache.get(key) {
+            return Ok(Claim::Cached(hit));
+        }
+        if let Some(active) = flights.get(key) {
+            return Ok(Claim::Follow(active.clone()));
+        }
+        if flights.len() >= self.max {
+            return Err(Error::new(
+                "service_busy",
+                "The metadata request queue is full",
+                503,
+            ));
+        }
+        let (publish, wait) = watch::channel(Publication::Loading);
+        flights.insert(key.to_owned(), wait);
+        Ok(Claim::Fetch(Leader {
+            key,
+            pending: &self.pending,
+            publish,
+        }))
+    }
+
     pub async fn lookup<F>(
         &self,
         key: &str,
@@ -575,37 +443,21 @@ impl<T> Memo<T> {
         if !refresh && let Some(hit) = self.cache.get(key) {
             return Ok(hit);
         }
-        loop {
-            let rx = {
-                let mut flights = self.pending.lock();
-                if !refresh && let Some(hit) = self.cache.get(key) {
-                    return Ok(hit);
-                }
-                if let Some(active) = flights.get(key) {
-                    Some(active.subscribe())
-                } else {
-                    if flights.len() >= self.max {
-                        return Err(Error::new(
-                            "service_busy",
-                            "The metadata request queue is full",
-                            503,
-                        ));
+        let leader = loop {
+            match self.claim(key, refresh)? {
+                Claim::Cached(value) => return Ok(value),
+                Claim::Fetch(leader) => break leader,
+                Claim::Follow(mut wait) => loop {
+                    if let Publication::Complete(result) = &*wait.borrow_and_update() {
+                        return result.clone();
                     }
-                    flights.insert(key.to_owned(), watch::channel(None).0);
-                    None
-                }
-            };
-            let Some(mut rx) = rx else {
-                break;
-            };
-            // A refresh may have completed between subscription and polling.
-            if let Ok(value) = rx.wait_for(Option::is_some).await {
-                return value.as_ref().unwrap().clone();
+                    if wait.changed().await.is_err() {
+                        // A canceled leader closed the channel. Compete for
+                        // its place with the caller's own budget and fetch.
+                        break;
+                    }
+                },
             }
-        }
-        let _leader = Leader {
-            key,
-            pending: &self.pending,
         };
         // Only the elected leader allocates the upstream future. A cached
         // lookup or a coalesced waiter carries just the captured references.
@@ -614,9 +466,9 @@ impl<T> Memo<T> {
                 .insert(key, value.clone(), expiry.min(Instant::now() + self.ttl));
             value
         });
-        if let Some(tx) = self.pending.lock().get(key) {
-            tx.send_replace(Some(result.clone()));
-        }
+        leader
+            .publish
+            .send_replace(Publication::Complete(result.clone()));
         result
     }
 }
@@ -644,11 +496,82 @@ mod tests {
         assert_eq!(c.inner.lock().expiry_count(), 2);
         // Also verify out-of-order TTL upgrade to the 4-ary min-heap
         put("e", 5);
-        assert!(!c.inner.lock().monotonic);
+        assert!(matches!(c.inner.lock().expiry, Expiry::Heap(_)));
         assert_eq!(c.inner.lock().expiry_count(), 2);
         advance(Duration::from_secs(4)).await;
         assert!(c.get("e").is_none());
         assert_eq!(c.inner.lock().expiry_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn indexed_expiry_and_lru_match_a_simple_reference_cache() {
+        use rand::{Rng, SeedableRng};
+        // Compare all live values and their recency order after every event.
+        // The reference uses linear scans and no slot recycling.
+        let capacity = 19;
+        let cache: Cache<usize, u8> = Cache::new(capacity);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(741);
+        let mut reference: Vec<(u8, usize, Instant)> = Vec::new();
+        for step in 0..10_000 {
+            advance(Duration::from_millis(rng.gen_range(0..=3))).await;
+            let now = Instant::now();
+            let key = rng.gen_range(0..=35);
+            reference.retain(|entry| entry.2 > now);
+            if rng.gen_bool(0.6) {
+                let ttl = if step < 100 {
+                    300
+                } else {
+                    rng.gen_range(0..=100)
+                };
+                let expiry = now + Duration::from_millis(ttl);
+                cache.insert_key(key, Arc::new(step), expiry);
+                reference.retain(|entry| entry.0 != key);
+                if ttl > 0 {
+                    reference.insert(0, (key, step, expiry));
+                    reference.truncate(capacity);
+                }
+            } else {
+                let expected = reference.iter().position(|e| e.0 == key).map(|idx| {
+                    let hit = reference.remove(idx);
+                    reference.insert(0, hit);
+                    hit.1
+                });
+                assert_eq!(cache.get(&key).as_deref().copied(), expected);
+            }
+            let mut state = cache.inner.lock();
+            state.purge_expired(now);
+            assert_eq!(state.expiry_count(), reference.len());
+            assert_eq!(state.index.len(), reference.len());
+            if step < 100 {
+                assert!(matches!(state.expiry, Expiry::Ordered { .. }));
+            }
+            let mut idx = state.head;
+            for &(key, value, expiry) in &reference {
+                let entry = state.slot(idx);
+                assert_eq!(
+                    (entry.key, *entry.value, entry.expires),
+                    (key, value, expiry)
+                );
+                idx = entry.next;
+            }
+            assert_eq!(idx, NONE);
+        }
+        assert!(matches!(cache.inner.lock().expiry, Expiry::Heap(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn grouped_membership_checks_touch_in_order_and_expire_at_the_boundary() {
+        let cache: Cache<u8, u8> = Cache::new(3);
+        let now = Instant::now();
+        for i in 1..=3 {
+            cache.insert_key(i, Arc::new(i), now + Duration::from_secs(i as u64));
+        }
+        assert!(cache.contains_all(&[2, 1]));
+        cache.insert_key(4, Arc::new(4), now + Duration::from_secs(4));
+        assert!(cache.get(&3).is_none());
+        advance(Duration::from_secs(1)).await;
+        assert!(!cache.contains_all(&[1, 2]));
+        assert!(cache.contains_all(&[2, 4]));
     }
 
     #[tokio::test]

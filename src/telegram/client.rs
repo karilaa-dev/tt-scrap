@@ -7,13 +7,9 @@ use futures_util::Stream;
 use parking_lot::Mutex;
 use rand::Rng;
 use reqwest::{Body, Url};
-use serde::{
-    Deserialize, Deserializer,
-    de::{IgnoredAny, MapAccess, Visitor},
-};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    fmt,
     fmt::Write,
     sync::{
         Arc,
@@ -97,106 +93,63 @@ pub(super) struct Call {
     pub body: Bytes,
     pub mime: String,
     pub error_code: i64,
-    pub ok: bool,
+    ack: Acknowledgement,
 }
 
-/// Zero-allocation parser for Telegram Bot API JSON envelopes. Strictly
-/// validates single-document JSON syntax while ignoring the `result` payload.
-#[derive(Default)]
+impl Call {
+    pub(super) fn confirmed(&self) -> bool {
+        self.ack == Acknowledgement::Confirmed
+    }
+}
+
+/// A streamed request can receive a rejection while its source fails. Only
+/// the owner of the current upload can decide that this reply still applies.
+#[must_use]
+pub(super) struct PendingReply<'op> {
+    op: &'op Operation,
+    call: Call,
+}
+
+impl PendingReply<'_> {
+    pub(super) fn accept(self) -> Call {
+        match self.call.ack {
+            Acknowledgement::Confirmed => self.op.confirm(),
+            Acknowledgement::Rejected => self.op.reject(),
+            Acknowledgement::Uncertain => {}
+        }
+        self.call
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Acknowledgement {
+    Confirmed,
+    Rejected,
+    Uncertain,
+}
+
+// Serde skips the result payload and rejects duplicate decision fields.
+// Require an object because derived structs also accept positional arrays.
+#[derive(Deserialize, Default)]
 struct EnvelopeMeta {
     ok: Option<bool>,
     error_code: Option<i64>,
 }
 
-enum AnyField {
-    Bool(bool),
-    I64(i64),
-    Other,
-}
-
-impl<'de> Deserialize<'de> for AnyField {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct AnyVisitor;
-        impl<'de> Visitor<'de> for AnyVisitor {
-            type Value = AnyField;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("any json value")
-            }
-            fn visit_bool<E>(self, v: bool) -> std::result::Result<AnyField, E> {
-                Ok(AnyField::Bool(v))
-            }
-            fn visit_i64<E>(self, v: i64) -> std::result::Result<AnyField, E> {
-                Ok(AnyField::I64(v))
-            }
-            fn visit_u64<E>(self, v: u64) -> std::result::Result<AnyField, E> {
-                Ok(i64::try_from(v).map_or(AnyField::Other, AnyField::I64))
-            }
-            fn visit_f64<E>(self, _: f64) -> std::result::Result<AnyField, E> {
-                Ok(AnyField::Other)
-            }
-            fn visit_str<E>(self, _: &str) -> std::result::Result<AnyField, E> {
-                Ok(AnyField::Other)
-            }
-            fn visit_unit<E>(self) -> std::result::Result<AnyField, E> {
-                Ok(AnyField::Other)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<AnyField, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(AnyField::Other)
-            }
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<AnyField, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(AnyField::Other)
-            }
+impl EnvelopeMeta {
+    fn parse(body: &[u8]) -> Self {
+        if body.trim_ascii_start().first() != Some(&b'{') {
+            return Self::default();
         }
-        deserializer.deserialize_any(AnyVisitor)
+        serde_json::from_slice(body).unwrap_or_default()
     }
-}
 
-impl<'de> Deserialize<'de> for EnvelopeMeta {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct EnvelopeVisitor;
-        impl<'de> Visitor<'de> for EnvelopeVisitor {
-            type Value = EnvelopeMeta;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a Telegram JSON object")
-            }
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<EnvelopeMeta, A::Error> {
-                let mut meta = EnvelopeMeta::default();
-                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "ok" => {
-                            if let AnyField::Bool(b) = map.next_value::<AnyField>()? {
-                                meta.ok = Some(b);
-                            } else {
-                                meta.ok = None;
-                            }
-                        }
-                        "error_code" => {
-                            if let AnyField::I64(n) = map.next_value::<AnyField>()? {
-                                meta.error_code = Some(n);
-                            } else {
-                                meta.error_code = None;
-                            }
-                        }
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(meta)
-            }
+    fn acknowledgement(&self, status: u16) -> Acknowledgement {
+        match (status, self.ok, self.error_code) {
+            (200..=299, Some(true), None) => Acknowledgement::Confirmed,
+            (..=499, Some(false), Some(400..=499)) => Acknowledgement::Rejected,
+            _ => Acknowledgement::Uncertain,
         }
-        deserializer.deserialize_map(EnvelopeVisitor)
     }
 }
 
@@ -228,11 +181,15 @@ impl Response {
                 status: call.status,
                 body: call.body,
                 mime: call.mime,
-                outcome: if call.ok { "succeeded" } else { "rejected" },
+                outcome: match call.ack {
+                    Acknowledgement::Confirmed => "succeeded",
+                    Acknowledgement::Rejected => "rejected",
+                    Acknowledgement::Uncertain => "failed",
+                },
             });
         }
-        let ok = calls.iter().all(|c| c.ok);
-        let partial = !ok && calls.iter().any(|c| c.ok);
+        let ok = calls.iter().all(Call::confirmed);
+        let partial = !ok && calls.iter().any(Call::confirmed);
         let results = calls
             .into_iter()
             .map(|c| {
@@ -399,14 +356,14 @@ impl Client {
             .map_err(|_| failed("Telegram upload failed before a response"))
     }
 
-    pub async fn call(
+    pub async fn call<'op>(
         &self,
-        op: &Operation,
+        op: &'op Operation,
         method: &'static str,
         fields: Fields,
         uploads: Vec<Upload>,
         hold: Option<oneshot::Receiver<()>>,
-    ) -> Result<Call> {
+    ) -> Result<PendingReply<'op>> {
         if self.cfg.bot_token.is_empty() {
             return Err(Error::unavailable("Telegram delivery is not configured"));
         }
@@ -498,27 +455,23 @@ impl Client {
                     }
                 }
             };
-            let meta = serde_json::from_slice::<EnvelopeMeta>(&body).unwrap_or_default();
-            let ok = (200..300).contains(&status) && meta.ok == Some(true);
-            let error_code = meta.error_code.unwrap_or(0);
-            let committed = tail_committed.load(Ordering::Acquire);
-            if ok {
-                if !committed {
-                    return Err(failed(
-                        "Telegram responded before upload verification completed",
-                    ));
-                }
-                op.confirm();
-            } else if status < 500 && meta.ok == Some(false) && (400..500).contains(&error_code) {
-                op.reject();
+            let meta = EnvelopeMeta::parse(&body);
+            let ack = meta.acknowledgement(status);
+            if ack == Acknowledgement::Confirmed && !tail_committed.load(Ordering::Acquire) {
+                return Err(failed(
+                    "Telegram responded before upload verification completed",
+                ));
             }
-            Ok(Call {
-                method,
-                status,
-                body,
-                mime,
-                error_code,
-                ok,
+            Ok(PendingReply {
+                op,
+                call: Call {
+                    method,
+                    status,
+                    body,
+                    mime,
+                    error_code: meta.error_code.unwrap_or(0),
+                    ack,
+                },
             })
         })
         .await

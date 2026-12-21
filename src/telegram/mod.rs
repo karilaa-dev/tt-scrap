@@ -1,46 +1,59 @@
 mod client;
 mod plan;
 mod prepare;
+mod thumbnail;
 
 use crate::{
     Error, Result,
-    cache::{Cache, Gate, UuidBuildHasher},
+    cache::Gate,
     download::Downloader,
-    media::{MediaFile, Processor},
-    model::{Kind, Post},
+    media::Processor,
+    model::Kind,
     operation::Operation,
     spool::Buffer,
     validation::{Fields, TelegramRequest},
 };
 pub use client::Response;
-use client::{Call, Client, Upload};
-use parking_lot::Mutex;
+use client::{Call, Client, PendingReply, Upload};
 use plan::Plan;
 use prepare::Prepared;
 use serde_json::{Value, json};
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::Arc,
-};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use std::{collections::VecDeque, sync::Arc};
+use thumbnail::Thumbnails;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
-
-pub(super) type ThumbWatch = watch::Receiver<Option<Option<MediaFile>>>;
 
 pub struct Telegram {
     dl: Arc<Downloader>,
     images: Processor,
-    thumbnails: Cache<MediaFile, Uuid, UuidBuildHasher>,
-    in_flight_thumbs: Mutex<HashMap<Uuid, ThumbWatch, UuidBuildHasher>>,
-    prefetch_slots: Arc<Semaphore>,
+    thumbnails: Arc<Thumbnails>,
     pipelines: Gate,
     client: Client,
 }
 
+#[derive(Clone, Copy, Default)]
+enum Stage {
+    #[default]
+    Admission,
+    Extraction,
+    Preparation,
+    Upload,
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Admission => "admission",
+            Self::Extraction => "extraction",
+            Self::Preparation => "preparation",
+            Self::Upload => "upload",
+        }
+    }
+}
+
 #[derive(Default)]
 struct Event {
-    stage: &'static str,
+    stage: Stage,
     batches: usize,
     attempts: usize,
     succeeded: usize,
@@ -49,7 +62,7 @@ struct Event {
 }
 impl Event {
     fn record(&mut self, c: &Call) {
-        if c.ok {
+        if c.confirmed() {
             self.succeeded += 1;
         } else {
             self.telegram_status = c.status;
@@ -68,7 +81,7 @@ impl Event {
             failed_stage = if outcome == "succeeded" {
                 ""
             } else {
-                self.stage
+                self.stage.name()
             },
             batches = self.batches,
             attempts = self.attempts,
@@ -81,14 +94,29 @@ impl Event {
     }
 }
 
+/// The upload future owns its gate permit. The matching buffer and tail
+/// release must be replaced or dropped together on each download retry.
+struct StreamingUpload<F> {
+    buffer: Buffer,
+    release: oneshot::Sender<()>,
+    request: std::pin::Pin<Box<F>>,
+}
+
+async fn upload_response<'op, F: Future<Output = Result<PendingReply<'op>>>>(
+    upload: &mut Option<StreamingUpload<F>>,
+) -> Result<PendingReply<'op>> {
+    match upload {
+        Some(active) => active.request.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Telegram {
     pub fn new(dl: Arc<Downloader>) -> Result<Self> {
         let cfg = &dl.service.cfg;
         Ok(Self {
             images: Processor::new(cfg),
-            thumbnails: Cache::with_hasher(256, UuidBuildHasher),
-            in_flight_thumbs: Mutex::new(HashMap::with_hasher(UuidBuildHasher)),
-            prefetch_slots: Arc::new(Semaphore::new(8)),
+            thumbnails: Thumbnails::new(),
             pipelines: Gate::new(cfg.pipelines, cfg.max_queue),
             client: Client::new(cfg.clone())?,
             dl,
@@ -97,25 +125,19 @@ impl Telegram {
     pub fn spawn_warmer(&self, shutdown: CancellationToken) {
         self.client.spawn_warmer(shutdown);
     }
-    pub fn prefetch_cover(self: &Arc<Self>, post: &Post, shutdown: &CancellationToken) {
-        self.spawn_cover_prefetch(post, shutdown);
-    }
     pub async fn deliver(
         &self,
         request: TelegramRequest,
         instagram: bool,
         op: &Operation,
     ) -> Result<Response> {
-        let mut event = Event {
-            stage: "admission",
-            ..Default::default()
-        };
+        let mut event = Event::default();
         let result = async {
             if self.dl.service.cfg.bot_token.is_empty() {
                 return Err(Error::unavailable("Telegram delivery is not configured"));
             }
             let _permit = self.pipelines.acquire().await?;
-            event.stage = "extraction";
+            event.stage = Stage::Extraction;
             let plan = Plan::resolve(&self.dl.service, request, instagram, op).await?;
             self.send(plan, op, &mut event).await
         }
@@ -124,7 +146,7 @@ impl Telegram {
         result
     }
     async fn send(&self, plan: Plan, op: &Operation, event: &mut Event) -> Result<Response> {
-        event.stage = "preparation";
+        event.stage = Stage::Preparation;
         event.batches = plan.items.len().div_ceil(10);
         if plan.items.len() == 1
             && (plan.document || plan.items[0].source.asset.kind != Kind::Image)
@@ -136,7 +158,7 @@ impl Telegram {
         if max != 0 && prepared.iter().any(|v| v.file.size > max) {
             return Err(client::too_large());
         }
-        event.stage = "upload";
+        event.stage = Stage::Upload;
         if prepared.len() == 1 {
             event.attempts += 1;
             let call = self
@@ -147,21 +169,22 @@ impl Telegram {
                     plan.document,
                     None,
                 )
-                .await?;
+                .await?
+                .accept();
             event.record(&call);
             return Response::collect(vec![call]);
         }
         self.albums(plan, prepared, op, event).await
     }
 
-    async fn single(
+    async fn single<'op>(
         &self,
-        op: &Operation,
+        op: &'op Operation,
         item: Prepared,
         mut fields: Fields,
         document: bool,
         hold: Option<oneshot::Receiver<()>>,
-    ) -> Result<Call> {
+    ) -> Result<PendingReply<'op>> {
         let (field, method) = match (document, item.kind) {
             (true, _) => ("document", "sendDocument"),
             (false, Kind::Video) => ("video", "sendVideo"),
@@ -202,7 +225,6 @@ impl Telegram {
         let download = self.prepare_streamed(item, plan.document, op, &tx);
         tokio::pin!(download);
         let mut upload = None;
-        let mut current: Option<(Buffer, oneshot::Sender<()>)> = None;
         let (prepared, _shared_hold) = loop {
             tokio::select! {
                 biased;
@@ -213,29 +235,23 @@ impl Telegram {
                     // Release the previous attempt's upload future and permit
                     // before creating the replacement upload.
                     drop(upload.take());
-                    drop(current.take());
                     let (release, hold) = oneshot::channel();
-                    current = Some((start.file.data.clone(), release));
-                    upload = Some(Box::pin(self.single(
-                        op, start, plan.fields.clone(), plan.document, Some(hold),
-                    )));
+                    upload = Some(StreamingUpload {
+                        buffer: start.file.data.clone(),
+                        release,
+                        request: Box::pin(self.single(
+                            op, start, plan.fields.clone(), plan.document, Some(hold),
+                        )),
+                    });
                 }
-                result = async { upload.as_mut().unwrap().await }, if upload.is_some() => {
-                    if current.as_ref().is_some_and(|(buffer, _)| buffer.failed()) {
-                        upload = None;
-                        current = None;
+                result = upload_response(&mut upload) => {
+                    if upload.take().is_some_and(|active| active.buffer.failed()) {
                         continue;
                     }
-                    event.stage = "upload";
+                    event.stage = Stage::Upload;
                     event.attempts += 1;
-                    let call = result?;
-                    if call.ok {
-                        return Err(Error::new(
-                            "telegram_network_error",
-                            "Telegram responded before upload verification completed",
-                            502,
-                        ));
-                    }
+                    // A confirmed reply requires the tail release below.
+                    let call = result?.accept();
                     event.record(&call);
                     return Response::collect(vec![call]);
                 }
@@ -246,31 +262,21 @@ impl Telegram {
         // transfer permits) before publishing `done`. `_shared_hold` keeps the
         // already-resident buffer shareable for staggered burst callers until
         // this upload finishes, then drops it immediately.
-        event.stage = "upload";
+        event.stage = Stage::Upload;
         event.attempts += 1;
-        let matched = match (current, upload) {
-            (Some((buffer, release)), Some(task)) if buffer.same(&prepared.file.data) => {
-                Some((release, task))
-            }
-            (stale_current, stale_upload) => {
-                // Drop any superseded streaming upload and its permit before
-                // starting a fallback upload so TELEGRAM_UPLOAD_CONCURRENCY=1
-                // cannot deadlock waiting on itself.
-                drop(stale_current);
-                drop(stale_upload);
-                None
-            }
-        };
-        let call = match matched {
-            Some((release, task)) => {
-                let _ = release.send(());
-                task.await?
+        // Filtering drops a superseded future (and its permit) before the
+        // fallback request can queue behind it when concurrency is one.
+        let call = match upload.filter(|u| u.buffer.same(&prepared.file.data)) {
+            Some(active) => {
+                let _ = active.release.send(());
+                active.request.await?
             }
             None => {
-                self.single(op, prepared, plan.fields.clone(), plan.document, None)
+                self.single(op, prepared, plan.fields, plan.document, None)
                     .await?
             }
-        };
+        }
+        .accept();
         event.record(&call);
         Response::collect(vec![call])
     }
@@ -352,9 +358,10 @@ impl Telegram {
             let call = self
                 .client
                 .call(op, "sendMediaGroup", parameters, uploads, None)
-                .await?;
+                .await?
+                .accept();
             event.record(&call);
-            let ok = call.ok;
+            let ok = call.confirmed();
             calls.push(call);
             if !ok {
                 break;

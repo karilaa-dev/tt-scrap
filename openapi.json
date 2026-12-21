@@ -66,7 +66,7 @@
           "media"
         ],
         "summary": "Extract Media (Auto-Detect Platform)",
-        "description": "Detect whether the HTTPS URL targets TikTok or Instagram and return its normalized metadata extraction without downloading primary video/image media (video extractions may prefetch the cover thumbnail in the background when Telegram delivery is configured). TikTok URLs also support X-TT-Operation-Budget-Ms and NDJSON progress.",
+        "description": "Detect whether the HTTPS URL targets TikTok or Instagram and return its normalized metadata extraction without downloading primary video/image media (video extractions may prefetch the cover thumbnail in the background when Telegram delivery is configured). Send X-TT-Operation-Budget-Ms to opt into the shared deadline. Request application/x-ndjson for progress.",
         "operationId": "extractMedia",
         "security": [
           {
@@ -105,6 +105,35 @@
                   "description": "One JSON event per line for TikTok URLs with an operation budget. HTTP 200 is transport status; terminal.status is authoritative."
                 }
               }
+            },
+            "headers": {
+              "X-TT-Operation-Attempt": {
+                "description": "Final cursor for opted-in JSON calls.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 3
+                }
+              },
+              "X-TT-Delivery-State": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "not_started",
+                    "uncommitted",
+                    "unknown",
+                    "confirmed",
+                    "rejected",
+                    "partial"
+                  ]
+                }
+              },
+              "X-TT-Safe-To-Retry": {
+                "description": "Duplicate safety only. Missing delivery outcome is unknown.",
+                "schema": {
+                  "type": "boolean"
+                }
+              }
             }
           },
           "401": {
@@ -137,7 +166,41 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-TT-Operation-Budget-Ms",
+            "in": "header",
+            "required": false,
+            "description": "Remaining shared operation budget, including queues and retries; do not reset between calls.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 15000
+            }
+          },
+          {
+            "name": "X-TT-Operation-Attempt",
+            "in": "header",
+            "required": false,
+            "description": "Continue the final attempt from the previous call, without incrementing for a new stage. Requires budget header.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3,
+              "default": 1
+            }
+          },
+          {
+            "name": "Accept",
+            "in": "header",
+            "required": false,
+            "description": "Use application/x-ndjson with an operation budget for real attempt progress; otherwise existing JSON.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/v1/downloads": {
@@ -341,7 +404,7 @@
           "media"
         ],
         "summary": "Deliver Media to Telegram (Auto-Detect Platform)",
-        "description": "Detect whether the request targets TikTok or Instagram from source.url, a cached source.extraction_id, or source.video_id (TikTok audio), and deliver the media directly to Telegram.",
+        "description": "Detect whether the request targets TikTok or Instagram from source.url, a cached source.extraction_id, or source.video_id (TikTok audio), and deliver the media directly to Telegram. Send X-TT-Operation-Budget-Ms to opt into the shared deadline. Request application/x-ndjson for progress.",
         "operationId": "deliverMediaToTelegram",
         "security": [
           {
@@ -461,7 +524,41 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-TT-Operation-Budget-Ms",
+            "in": "header",
+            "required": false,
+            "description": "Remaining shared operation budget, including queues and retries; do not reset between calls.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 15000
+            }
+          },
+          {
+            "name": "X-TT-Operation-Attempt",
+            "in": "header",
+            "required": false,
+            "description": "Continue the final attempt from the previous call, without incrementing for a new stage. Requires budget header.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3,
+              "default": 1
+            }
+          },
+          {
+            "name": "Accept",
+            "in": "header",
+            "required": false,
+            "description": "Use application/x-ndjson with an operation budget for real attempt progress; otherwise existing JSON.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/v1/tiktok/resolutions": {

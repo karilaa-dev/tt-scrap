@@ -2,12 +2,12 @@
 //! sample entry describes the encoded dimensions, even for rotated tracks.
 use crate::{
     Error, Result,
-    spool::{Buffer, ReadyMemory},
+    spool::{Buffer, Movie, ReadyMemory},
 };
 use std::io::{Read, Seek, SeekFrom};
 
-const LIMIT: u64 = 8 << 20;
-const MAX_BOXES: usize = 10000;
+pub(crate) const MOOV_LIMIT: u64 = 8 << 20;
+pub(crate) const MAX_BOXES: usize = 10000;
 type Dimensions = (u32, u32);
 
 fn invalid() -> Error {
@@ -22,10 +22,11 @@ pub async fn dimensions(buffer: &Buffer) -> Result<Dimensions> {
     // In-memory MP4 validation scans a handful of box headers without blocking
     // I/O, avoiding blocking-pool hops on the critical video delivery path.
     if let Some(mem) = buffer.memory()? {
-        if let Some(streamed) = mem.streamed_mp4_dimensions() {
-            return streamed.ok_or_else(invalid);
-        }
-        return read_memory(&mem).ok_or_else(invalid);
+        return match mem.movie {
+            Movie::Unparsed => read_memory(&mem).ok_or_else(invalid),
+            Movie::Dimensions(width, height) => Ok((width, height)),
+            Movie::Invalid => Err(invalid()),
+        };
     }
     let reader = buffer.reader()?;
     tokio::task::spawn_blocking(move || read(reader).ok_or_else(invalid))
@@ -56,7 +57,7 @@ fn read_memory(mem: &ReadyMemory) -> Option<Dimensions> {
             return None;
         }
         if movie {
-            if size > LIMIT {
+            if size > MOOV_LIMIT {
                 return None;
             }
             let data = mem.slice_or_copy(offset + header, (size - header) as usize)?;
@@ -87,7 +88,7 @@ fn read(mut file: impl Read + Seek) -> Option<Dimensions> {
             return None;
         }
         if movie {
-            if size > LIMIT {
+            if size > MOOV_LIMIT {
                 return None;
             }
             let mut data = vec![0; (size - header) as usize];

@@ -3,10 +3,9 @@ use crate::test_support::TestDb;
 use serde_json::json;
 
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn persisted_session_checks_identity_and_keeps_health_until_flushed() {
-    let Some(t) = TestDb::new().await else {
-        return;
-    };
+    let t = TestDb::new().await;
     let store = Store::open(&t.cfg, &[]).await.unwrap();
     let mut a = Stored {
         id: "fixture".into(),
@@ -69,10 +68,9 @@ async fn persisted_session_checks_identity_and_keeps_health_until_flushed() {
 }
 
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn logs_success_failure_and_canceled_attempts() {
-    let Some(t) = TestDb::new().await else {
-        return;
-    };
+    let t = TestDb::new().await;
     let store = Store::open(&t.cfg, &[]).await.unwrap();
     store.attempt("1", false, async { Ok(()) }).await.unwrap();
     assert!(
@@ -111,11 +109,10 @@ async fn logs_success_failure_and_canceled_attempts() {
 }
 
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn cancellation_while_insert_is_locked_still_finishes_the_attempt() {
     use tokio::time::{Duration, timeout};
-    let Some(t) = TestDb::new().await else {
-        return;
-    };
+    let t = TestDb::new().await;
     let store = Store::open(&t.cfg, &[]).await.unwrap();
     let mut lock = store.db.begin().await.unwrap();
     sqlx::query("LOCK TABLE scrap_instagram_attempts IN ACCESS EXCLUSIVE MODE")
@@ -154,10 +151,9 @@ async fn cancellation_while_insert_is_locked_still_finishes_the_attempt() {
 }
 
 #[tokio::test]
+#[ignore = "local PostgreSQL (make test-db)"]
 async fn batched_manifest_retains_ordinal_and_skips_existing_sessions() {
-    let Some(t) = TestDb::new().await else {
-        return;
-    };
+    let t = TestDb::new().await;
     let mut seeds = (0..520)
         .map(|n| {
             serde_json::from_value::<Seed>(json!({

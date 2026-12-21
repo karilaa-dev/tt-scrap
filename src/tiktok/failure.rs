@@ -25,8 +25,22 @@ pub fn restricted(e: &Error) -> bool {
         "content_private" | "content_restricted" | "region_blocked"
     )
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recovery {
+    Recreate,
+    Refresh,
+}
+
+pub(crate) fn recovery(e: &Error) -> Option<Recovery> {
+    match e.code {
+        "identity_rejected" => Some(Recovery::Recreate),
+        "signature_rejected" => Some(Recovery::Refresh),
+        _ => None,
+    }
+}
+
 pub fn recoverable(e: &Error) -> bool {
-    matches!(e.code, "identity_rejected" | "signature_rejected")
+    recovery(e).is_some()
 }
 pub fn public(mut e: Error) -> Error {
     if e.code == "invalid_media_url" {

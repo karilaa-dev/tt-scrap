@@ -129,3 +129,35 @@ async fn verifies_both_two_factor_forms_with_a_fresh_local_key() {
         assert_eq!(count.load(Ordering::Relaxed), if classic { 8 } else { 11 });
     }
 }
+
+#[test]
+fn only_verified_browser_sessions_retain_input_and_unhandled_challenges_stop() {
+    let cookies = Some(json!([]));
+    assert!(
+        SessionOrigin::Password
+            .retained_cookies(cookies.clone())
+            .is_none()
+    );
+    assert!(
+        SessionOrigin::BrowserCookies
+            .retained_cookies(cookies)
+            .is_some()
+    );
+    for info in [
+        json!({}),
+        json!({"totp_two_factor_on": false}),
+        json!({"totp_two_factor_on": true, "two_factor_identifier": ""}),
+    ] {
+        let mut reply = Reply {
+            status: 400,
+            headers: HeaderMap::new(),
+            value: json!({"two_factor_required": true, "two_factor_info": info}),
+        };
+        assert_eq!(
+            Challenge::from_reply(&reply).err().unwrap().code,
+            "unsupported_two_factor"
+        );
+        reply.status = 429;
+        assert!(matches!(Challenge::from_reply(&reply), Ok(Challenge::None)));
+    }
+}

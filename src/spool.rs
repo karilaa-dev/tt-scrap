@@ -5,6 +5,10 @@
 //! reclaim already-uploaded `mdat` payload chunks immediately to bound RSS.
 //! Unknown-length transfers grow until they need to spill. Disk access runs
 //! off the async executor.
+mod movie;
+pub(crate) use movie::Movie;
+use movie::Mp4StreamTracker;
+
 use crate::{Config, Error, Result};
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
@@ -21,11 +25,10 @@ use std::{
 use tokio::sync::Notify;
 
 pub const CHUNK: usize = 128 << 10;
-const MP4_MOOV_LIMIT: u64 = 8 << 20;
-const MP4_MAX_BOXES: usize = 10000;
 const MAX_MEMORY_SEGMENTS: usize = 4096;
+const INCLUDED_SEGMENTS: usize = 16;
 const SEGMENT_META_BYTES: u64 = 128;
-const MAX_SEGMENT_META: u64 = (MAX_MEMORY_SEGMENTS.saturating_sub(16) as u64) * SEGMENT_META_BYTES;
+const MAX_SEGMENT_META: u64 = (MAX_MEMORY_SEGMENTS - INCLUDED_SEGMENTS) as u64 * SEGMENT_META_BYTES;
 const COALESCE_LIMIT: usize = 8192;
 const COALESCE_TARGET: usize = 32768;
 
@@ -61,10 +64,10 @@ impl Store {
     pub async fn open(&self, size: Option<u64>) -> Result<Writer> {
         let initial = size.unwrap_or(0);
         let backing = if let Some(reservation) = Reservation::try_new(self.clone(), initial) {
-            Backing::Writable(Memory::new(Arc::new(reservation)))
+            Backing::Writable(Memory::new(Arc::new(reservation), initial))
         } else {
             let store = self.clone();
-            Backing::Disk(Arc::new(blocking(move || store.temp()).await?))
+            Backing::Disk(Disk::new(Arc::new(blocking(move || store.temp()).await?)))
         };
         Ok(Writer {
             buffer: Buffer(Arc::new(Inner {
@@ -112,30 +115,44 @@ impl Reservation {
         self.reserved.load(Ordering::Relaxed)
     }
 
-    fn grow(&self, end: u64) -> bool {
+    fn grow(&self, end: u64, expected: Option<u64>) -> bool {
         let cur = self.reserved.load(Ordering::Relaxed);
         if end <= cur {
             return true;
         }
         let b = &self.store.0;
-        let next = (cur.saturating_mul(2))
-            .max(64 << 10)
-            .min(b.per_file)
-            .max(end);
-        if next > b.per_file || next > isize::MAX as u64 {
+        let limit = b.per_file.min(isize::MAX as u64);
+        if end > limit {
             return false;
         }
-        let delta = next - cur;
-        if b.used
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                v.checked_add(delta).filter(|n| *n <= b.max)
-            })
-            .is_err()
-        {
-            return false;
+        // Known payloads were fully reserved at open. Grow just their segment
+        // metadata. Doubling the payload here can force a needless disk spill.
+        let preferred = match expected {
+            Some(size) => {
+                let meta = (cur - size).saturating_mul(2).clamp(
+                    INCLUDED_SEGMENTS as u64 * SEGMENT_META_BYTES,
+                    MAX_SEGMENT_META,
+                );
+                size.saturating_add(meta)
+            }
+            None => cur.saturating_mul(2).max(64 << 10),
         }
-        self.reserved.store(next, Ordering::Relaxed);
-        true
+        .clamp(end, limit);
+        let reserve = |next: u64| {
+            let delta = next - cur;
+            if b.used
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    v.checked_add(delta).filter(|n| *n <= b.max)
+                })
+                .is_err()
+            {
+                return false;
+            }
+            self.reserved.store(next, Ordering::Relaxed);
+            true
+        };
+        // If rounding exceeds the shared budget, try just the required bytes.
+        reserve(preferred) || (preferred > end && reserve(end))
     }
 }
 
@@ -171,106 +188,6 @@ pub(crate) struct Segment {
     pub(crate) start: u64,
     pub(crate) end: u64,
     pub(crate) data: Bytes,
-}
-
-#[derive(Default)]
-struct Mp4StreamTracker {
-    next_box: u64,
-    boxes_seen: usize,
-    dims: Option<(u32, u32)>,
-    invalid: bool,
-}
-
-impl Mp4StreamTracker {
-    fn is_discardable(&self, end: u64) -> bool {
-        !self.invalid && end <= self.next_box
-    }
-
-    fn advance(&mut self, segments: &[Segment], ready: u64, total: u64) {
-        let mut h = [0u8; 8];
-        while !self.invalid && self.next_box + 8 <= ready {
-            if self.boxes_seen >= MP4_MAX_BOXES {
-                if self.dims.is_none() {
-                    self.invalid = true;
-                }
-                break;
-            }
-            if !segments_read_exact(segments, self.next_box, &mut h) {
-                break;
-            }
-            let raw_size = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
-            let kind = [h[4], h[5], h[6], h[7]];
-            let (size, header) = match raw_size {
-                0 => {
-                    if self.dims.is_none() {
-                        self.invalid = true;
-                    }
-                    break;
-                }
-                1 => {
-                    if self.next_box + 16 > ready {
-                        break;
-                    }
-                    let mut ext = [0u8; 8];
-                    if !segments_read_exact(segments, self.next_box + 8, &mut ext) {
-                        break;
-                    }
-                    (u64::from_be_bytes(ext), 16u64)
-                }
-                n => (u64::from(n), 8u64),
-            };
-            let Some(remaining) = total.checked_sub(self.next_box) else {
-                if self.dims.is_none() {
-                    self.invalid = true;
-                }
-                break;
-            };
-            if size < header || size > remaining {
-                if self.dims.is_none() {
-                    self.invalid = true;
-                }
-                break;
-            }
-            let box_end = self.next_box + size;
-            if &kind == b"mdat" {
-                self.next_box = box_end;
-                self.boxes_seen += 1;
-            } else if &kind == b"moov" {
-                if self.dims.is_some() {
-                    self.next_box = box_end;
-                    self.boxes_seen += 1;
-                    continue;
-                }
-                if size > MP4_MOOV_LIMIT {
-                    self.invalid = true;
-                    break;
-                }
-                if box_end > ready {
-                    break;
-                }
-                let Some(body) = segments_slice_or_copy(
-                    segments,
-                    self.next_box + header,
-                    (size - header) as usize,
-                ) else {
-                    self.invalid = true;
-                    break;
-                };
-                match crate::media::mp4::parse_movie_dimensions(&body) {
-                    Some(dims) => self.dims = Some(dims),
-                    None => {
-                        self.invalid = true;
-                        break;
-                    }
-                }
-                self.next_box = box_end;
-                self.boxes_seen += 1;
-            } else {
-                self.next_box = box_end;
-                self.boxes_seen += 1;
-            }
-        }
-    }
 }
 
 fn segments_read_exact(segments: &[Segment], offset: u64, mut dst: &mut [u8]) -> bool {
@@ -335,17 +252,125 @@ struct Memory {
     reservation: Arc<Reservation>,
     ready: Vec<Segment>,
     pending: BTreeMap<u64, Bytes>,
-    stored: u64,
+}
+
+enum MemoryWrite {
+    Extended(u64),
+    Pending,
+    Spill(Bytes),
 }
 
 impl Memory {
-    fn new(reservation: Arc<Reservation>) -> Self {
+    fn new(reservation: Arc<Reservation>, initial: u64) -> Self {
+        let capacity = initial.div_ceil(CHUNK as u64).min(INCLUDED_SEGMENTS as u64);
         Self {
             reservation,
-            ready: Vec::new(),
+            ready: Vec::with_capacity(capacity as usize),
             pending: BTreeMap::new(),
-            stored: 0,
         }
+    }
+
+    /// Store one range or return the untouched bytes for a disk spill.
+    fn write(
+        &mut self,
+        ready: u64,
+        expected: Option<u64>,
+        offset: u64,
+        end: u64,
+        data: Bytes,
+    ) -> MemoryWrite {
+        let coalesce = offset == ready
+            && data.len() <= COALESCE_LIMIT
+            && self.ready.last().is_some_and(|last| {
+                !last.data.is_empty()
+                    && last.end == offset
+                    && last.data.len() + data.len() <= COALESCE_TARGET
+            });
+        let segments = self.ready.len() + self.pending.len() + usize::from(!coalesce);
+        let metadata = segments.saturating_sub(INCLUDED_SEGMENTS) as u64 * SEGMENT_META_BYTES;
+        if segments > MAX_MEMORY_SEGMENTS
+            || (expected.is_none() || metadata > 0)
+                && !self
+                    .reservation
+                    .grow(expected.unwrap_or(end).saturating_add(metadata), expected)
+        {
+            return MemoryWrite::Spill(data);
+        }
+        if offset != ready {
+            self.pending.insert(offset, track(data, &self.reservation));
+            return MemoryWrite::Pending;
+        }
+        if coalesce {
+            let last = self.ready.last_mut().unwrap();
+            let mut combined = BytesMut::with_capacity(last.data.len() + data.len());
+            combined.extend_from_slice(&last.data);
+            combined.extend_from_slice(&data);
+            last.data = track(combined.freeze(), &self.reservation);
+            last.end = end;
+        } else {
+            self.ready.push(Segment {
+                start: offset,
+                end,
+                data: track(data, &self.reservation),
+            });
+        }
+        let mut through = end;
+        while let Some(next) = self.pending.first_entry()
+            && *next.key() == through
+        {
+            let (start, data) = next.remove_entry();
+            through = start + data.len() as u64;
+            self.ready.push(Segment {
+                start,
+                end: through,
+                data,
+            });
+        }
+        MemoryWrite::Extended(through)
+    }
+
+    // After reclaiming bytes spilling to disk is no longer possible. Bound
+    // segment metadata even when the single reader stops making progress.
+    #[cold]
+    fn compact(&mut self, cursor: &mut ReclaimCursor, tracker: Option<&Mp4StreamTracker>) {
+        if let Some(tracker) = tracker {
+            for seg in &mut self.ready {
+                if seg.end > cursor.taken_until || !tracker.is_discardable(seg.end) {
+                    break;
+                }
+                seg.data = Bytes::new();
+                cursor.readers.reclaim(seg.end);
+            }
+        }
+        self.ready.dedup_by(|current, previous| {
+            if previous.data.is_empty() && current.data.is_empty() {
+                previous.end = current.end;
+                return true;
+            }
+            false
+        });
+        cursor.hint = 0;
+        cursor.reclaimed = 0;
+        if self.ready.len() < MAX_MEMORY_SEGMENTS {
+            return;
+        }
+        // Join pairs of adjacent live segments without crossing discarded spans.
+        let mut merged = Vec::with_capacity(self.ready.len().div_ceil(2) + 1);
+        let mut iter = self.ready.drain(..).peekable();
+        while let Some(mut first) = iter.next() {
+            if !first.data.is_empty()
+                && let Some(second) = iter.next_if(|next| !next.data.is_empty())
+            {
+                let mut data = BytesMut::with_capacity(first.data.len() + second.data.len());
+                data.extend_from_slice(&first.data);
+                data.extend_from_slice(&second.data);
+                first.data = track(data.freeze(), &self.reservation);
+                first.end = second.end;
+            }
+            merged.push(first);
+        }
+        drop(iter);
+        self.ready = merged;
     }
 }
 
@@ -353,7 +378,7 @@ pub(crate) struct ReadyMemory {
     segments: Vec<Segment>,
     size: u64,
     reservation: Option<Arc<Reservation>>,
-    streamed_mp4: Option<Option<(u32, u32)>>,
+    pub(crate) movie: Movie,
 }
 
 impl ReadyMemory {
@@ -372,16 +397,12 @@ impl ReadyMemory {
             segments,
             size,
             reservation: None,
-            streamed_mp4: None,
+            movie: Movie::Unparsed,
         }
     }
 
     pub(crate) fn len(&self) -> u64 {
         self.size
-    }
-
-    pub(crate) fn streamed_mp4_dimensions(&self) -> Option<Option<(u32, u32)>> {
-        self.streamed_mp4
     }
 
     pub(crate) fn as_single_slice(&self) -> Option<&[u8]> {
@@ -454,12 +475,36 @@ enum Discard<'a> {
     Tracker(Option<&'a Mp4StreamTracker>),
 }
 
+/// Sharing and destructive reads are mutually exclusive. Track the boundary
+/// so a stale reader cannot index an already released segment.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Readers {
+    #[default]
+    Exclusive,
+    Shared,
+    ReclaimedThrough(u64),
+}
+
+impl Readers {
+    fn reclaim(&mut self, end: u64) {
+        let through = match *self {
+            Self::Exclusive => end,
+            Self::ReclaimedThrough(previous) => previous.max(end),
+            Self::Shared => unreachable!("shared buffers use non-destructive reads"),
+        };
+        *self = Self::ReclaimedThrough(through);
+    }
+    fn reclaimed(self) -> bool {
+        matches!(self, Self::ReclaimedThrough(_))
+    }
+}
+
 #[derive(Default)]
 struct ReclaimCursor {
     hint: usize,
     reclaimed: usize,
     taken_until: u64,
-    any_reclaimed: bool,
+    readers: Readers,
 }
 
 fn take_segment_one(
@@ -475,7 +520,7 @@ fn take_segment_one(
         while cursor.reclaimed < idx {
             if !segments[cursor.reclaimed].data.is_empty() {
                 segments[cursor.reclaimed].data = Bytes::new();
-                cursor.any_reclaimed = true;
+                cursor.readers.reclaim(segments[cursor.reclaimed].end);
             }
             cursor.reclaimed += 1;
         }
@@ -496,7 +541,7 @@ fn take_segment_one(
         if cursor.reclaimed == idx {
             cursor.reclaimed = idx + 1;
         }
-        cursor.any_reclaimed = true;
+        cursor.readers.reclaim(seg.end);
         let full = std::mem::take(&mut seg.data);
         if rel == 0 {
             full
@@ -513,23 +558,26 @@ fn read_segments_exact(
     offset: u64,
     n: usize,
     reservation: Option<&Arc<Reservation>>,
+    hint: &mut usize,
 ) -> Bytes {
-    let idx = segments.partition_point(|s| s.end <= offset);
+    let idx = find_segment(segments, offset, *hint);
     let first = &segments[idx];
     let rel = (offset - first.start) as usize;
     if first.data.len() - rel >= n {
+        *hint = idx + usize::from(rel + n == first.data.len());
         return first.data.slice(rel..rel + n);
     }
     let mut out = BytesMut::with_capacity(n);
     let mut remaining = n;
     let mut pos = offset;
-    for seg in &segments[idx..] {
+    for (i, seg) in segments.iter().enumerate().skip(idx) {
         let rel = (pos - seg.start) as usize;
         let take = (seg.data.len() - rel).min(remaining);
         out.extend_from_slice(&seg.data[rel..rel + take]);
         pos += take as u64;
         remaining -= take;
         if remaining == 0 {
+            *hint = i + usize::from(rel + take == seg.data.len());
             break;
         }
     }
@@ -546,7 +594,117 @@ enum Backing {
     Spilling,
     Writable(Memory),
     Ready(Arc<ReadyMemory>),
-    Disk(Arc<File>),
+    Disk(Disk),
+}
+
+struct Disk {
+    file: Arc<File>,
+    // These spans are being written by blocking workers. They must never
+    // overlap each other or count as published bytes until the worker returns.
+    writing: Vec<std::ops::Range<u64>>,
+}
+
+impl Disk {
+    fn new(file: Arc<File>) -> Self {
+        Self {
+            file,
+            writing: Vec::new(),
+        }
+    }
+
+    fn reserve(&mut self, from: u64, to: u64) -> Result<Arc<File>> {
+        if self.writing.iter().any(|r| from < r.end && r.start < to) {
+            return Err(Error::network());
+        }
+        self.writing.push(from..to);
+        Ok(self.file.clone())
+    }
+
+    fn finish(&mut self, from: u64) {
+        let index = self
+            .writing
+            .iter()
+            .position(|r| r.start == from)
+            .expect("reserved disk write");
+        self.writing.swap_remove(index);
+    }
+}
+
+enum DiskWrite {
+    Spill(Memory),
+    Range(Arc<File>),
+}
+
+impl DiskWrite {
+    async fn commit(self, inner: &Inner, offset: u64, end: u64, data: Bytes) -> Result<()> {
+        // Dropping a blocking task's handle does not stop its file writes.
+        // No reader can rely on a buffer with an abandoned range or spill.
+        struct WriteGuard<'a>(Option<&'a Inner>);
+        impl Drop for WriteGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(inner) = self.0 {
+                    inner.abort();
+                }
+            }
+        }
+        let mut guard = WriteGuard(Some(inner));
+        let file = blocking(move || {
+            let file = match self {
+                DiskWrite::Spill(m) => {
+                    let f = m.reservation.store.temp()?;
+                    for seg in &m.ready {
+                        write_file(&f, &seg.data, seg.start)?;
+                    }
+                    for (&seg_start, seg_data) in &m.pending {
+                        write_file(&f, seg_data, seg_start)?;
+                    }
+                    drop(m);
+                    Arc::new(f)
+                }
+                DiskWrite::Range(f) => f,
+            };
+            write_file(&file, &data, offset)?;
+            Ok(file)
+        })
+        .await?;
+        let mut s = inner.state.lock();
+        let finished_spill = match &mut s.backing {
+            Backing::Spilling => {
+                s.backing = Backing::Disk(Disk::new(file));
+                true
+            }
+            Backing::Disk(disk) => {
+                disk.finish(offset);
+                false
+            }
+            _ => return Err(Error::internal()),
+        };
+        s.check(offset, end)?;
+        let published = s.publish(offset, end);
+        guard.0 = None;
+        drop(s);
+        if published || finished_spill {
+            inner.changed.notify_waiters();
+        }
+        Ok(())
+    }
+}
+
+/// Storage location and validation are independent. Sealing makes bytes
+/// seekable for format checks, verification authorizes the withheld tail.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Phase {
+    #[default]
+    Writing,
+    Sealed,
+    Verified,
+    Failed,
+}
+
+impl Phase {
+    fn sealed(self) -> bool {
+        matches!(self, Self::Sealed | Self::Verified)
+    }
 }
 
 #[derive(Default)]
@@ -559,29 +717,35 @@ struct State {
     pending: BTreeMap<u64, u64>,
     mp4: Option<Mp4StreamTracker>,
     cursor: ReclaimCursor,
-    shared: bool,
-    sealed: bool,
-    verified: bool,
-    failed: bool,
+    phase: Phase,
 }
 impl State {
     fn check(&self, from: u64, to: u64) -> Result<()> {
-        if self.failed
-            || self.sealed
+        if self.phase != Phase::Writing
             || from < self.ready
             || self.expected.is_some_and(|size| to > size)
             || self.expected.is_none() && from != self.ready
-            || self
-                .pending
-                .range(..to)
-                .next_back()
-                .is_some_and(|(_, end)| *end > from)
+            || !self.pending.is_empty()
+                && self
+                    .pending
+                    .range(..to)
+                    .next_back()
+                    .is_some_and(|(_, end)| *end > from)
         {
             return Err(Error::network());
         }
         Ok(())
     }
     fn publish(&mut self, mut from: u64, mut to: u64) -> bool {
+        // Only out-of-order writes can have a preceding pending range.
+        if from == self.ready {
+            self.ready = if self.pending.is_empty() {
+                to
+            } else {
+                self.pending.remove(&to).unwrap_or(to)
+            };
+            return true;
+        }
         if let Some((&start, &end)) = self.pending.range(..from).next_back()
             && end == from
         {
@@ -591,13 +755,8 @@ impl State {
         if let Some(end) = self.pending.remove(&to) {
             to = end;
         }
-        if from == self.ready {
-            self.ready = to;
-            true
-        } else {
-            self.pending.insert(from, to);
-            false
-        }
+        self.pending.insert(from, to);
+        false
     }
 }
 
@@ -612,14 +771,20 @@ pub struct Buffer(Arc<Inner>);
 pub struct Writer {
     pub buffer: Buffer,
 }
+impl Inner {
+    fn abort(&self) {
+        let mut s = self.state.lock();
+        if matches!(s.phase, Phase::Writing | Phase::Sealed) {
+            s.phase = Phase::Failed;
+            drop(s);
+            self.changed.notify_waiters();
+        }
+    }
+}
+
 impl Drop for Writer {
     fn drop(&mut self) {
-        let mut s = self.buffer.0.state.lock();
-        if !s.verified {
-            s.failed = true;
-            drop(s);
-            self.buffer.0.changed.notify_waiters();
-        }
+        self.buffer.0.abort();
     }
 }
 
@@ -669,11 +834,12 @@ impl Writer {
     /// after reclamation has made disk spill impossible.
     pub(crate) fn enable_mp4_streaming(&self) {
         let mut s = self.buffer.0.state.lock();
-        if !s.shared
+        if s.cursor.readers == Readers::Exclusive
+            && s.phase == Phase::Writing
             && let Some(expected) = s.expected
             && let Backing::Writable(m) = &mut s.backing
             && m.reservation
-                .grow(expected.saturating_add(MAX_SEGMENT_META))
+                .grow(expected.saturating_add(MAX_SEGMENT_META), Some(expected))
         {
             s.mp4 = Some(Mp4StreamTracker::default());
         }
@@ -687,13 +853,12 @@ impl Writer {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(Error::network)?;
-        let backing = loop {
+        let (write, data) = loop {
             let wait = {
                 let mut s = inner.state.lock();
                 s.check(offset, end)?;
                 let expected = s.expected;
-                let fixed = expected.is_some();
-                let ready_before = s.ready;
+                let ready = s.ready;
                 let State {
                     backing,
                     mp4,
@@ -702,222 +867,60 @@ impl Writer {
                 } = &mut *s;
                 match backing {
                     Backing::Writable(m) => {
-                        let has_reclaimed = cursor.any_reclaimed;
-                        if has_reclaimed && m.ready.len() >= MAX_MEMORY_SEGMENTS {
-                            if let Some(tracker) = mp4.as_ref()
-                                && !tracker.invalid
-                            {
-                                let clear_until = cursor.taken_until.min(tracker.next_box);
-                                for seg in &mut m.ready {
-                                    if seg.end > clear_until {
-                                        break;
-                                    }
-                                    if !seg.data.is_empty() {
-                                        seg.data = Bytes::new();
-                                    }
-                                }
-                            }
-                            let mut write_idx = 0usize;
-                            for read_idx in 0..m.ready.len() {
-                                if write_idx > 0
-                                    && m.ready[write_idx - 1].data.is_empty()
-                                    && m.ready[read_idx].data.is_empty()
-                                {
-                                    m.ready[write_idx - 1].end = m.ready[read_idx].end;
-                                } else {
-                                    if write_idx != read_idx {
-                                        m.ready.swap(write_idx, read_idx);
-                                    }
-                                    write_idx += 1;
-                                }
-                            }
-                            if write_idx < m.ready.len() {
-                                m.ready.truncate(write_idx);
-                                cursor.hint = 0;
-                                cursor.reclaimed = 0;
-                            }
-                            if m.ready.len() >= MAX_MEMORY_SEGMENTS {
-                                // If the reader stalled after reclaiming a segment
-                                // while thousands of non-empty segments arrived,
-                                // merge consecutive non-empty segments pairwise so
-                                // metadata stays within MAX_MEMORY_SEGMENTS without
-                                // failing the transfer or increasing payload bytes.
-                                let mut merged = Vec::with_capacity(m.ready.len().div_ceil(2) + 1);
-                                let mut iter = std::mem::take(&mut m.ready).into_iter();
-                                while let Some(first) = iter.next() {
-                                    if first.data.is_empty() {
-                                        merged.push(first);
-                                        continue;
-                                    }
-                                    if let Some(second) = iter.next() {
-                                        if second.data.is_empty() {
-                                            merged.push(first);
-                                            merged.push(second);
-                                        } else {
-                                            let mut buf = BytesMut::with_capacity(
-                                                first.data.len() + second.data.len(),
-                                            );
-                                            buf.extend_from_slice(&first.data);
-                                            buf.extend_from_slice(&second.data);
-                                            merged.push(Segment {
-                                                start: first.start,
-                                                end: second.end,
-                                                data: track(buf.freeze(), &m.reservation),
-                                            });
-                                        }
-                                    } else {
-                                        merged.push(first);
-                                    }
-                                }
-                                m.ready = merged;
-                                cursor.hint = 0;
-                                cursor.reclaimed = 0;
-                            }
+                        let reclaimed = cursor.readers.reclaimed();
+                        if reclaimed && m.ready.len() >= MAX_MEMORY_SEGMENTS {
+                            m.compact(cursor, mp4.as_ref());
                         }
-                        let coalesce = offset == ready_before
-                            && data.len() <= COALESCE_LIMIT
-                            && m.ready.last().is_some_and(|last| {
-                                !last.data.is_empty()
-                                    && last.end == offset
-                                    && last.data.len() + data.len() <= COALESCE_TARGET
-                            });
-                        let seg_count = m.ready.len() + m.pending.len() + usize::from(!coalesce);
-                        let meta = seg_count.saturating_sub(16) as u64 * SEGMENT_META_BYTES;
-                        let target = end.max(expected.unwrap_or(0)).saturating_add(meta);
-                        let fits_segs = seg_count <= MAX_MEMORY_SEGMENTS;
-                        let fits_budget = (fixed && meta == 0) || m.reservation.grow(target);
-                        if fits_segs && fits_budget {
-                            m.stored += end - offset;
-                            if offset == ready_before {
-                                if coalesce {
-                                    let last = m.ready.last_mut().unwrap();
-                                    let mut combined =
-                                        BytesMut::with_capacity(last.data.len() + data.len());
-                                    combined.extend_from_slice(&last.data);
-                                    combined.extend_from_slice(&data);
-                                    last.data = track(combined.freeze(), &m.reservation);
-                                    last.end = end;
-                                } else {
-                                    let tracked = track(data, &m.reservation);
-                                    m.ready.push(Segment {
-                                        start: offset,
-                                        end,
-                                        data: tracked,
-                                    });
-                                }
-                                let mut cursor = end;
-                                while let Some(entry) = m.pending.first_entry() {
-                                    if *entry.key() != cursor {
-                                        break;
-                                    }
-                                    let (seg_start, seg_data) = entry.remove_entry();
-                                    let seg_end = seg_start + seg_data.len() as u64;
-                                    m.ready.push(Segment {
-                                        start: seg_start,
-                                        end: seg_end,
-                                        data: seg_data,
-                                    });
-                                    cursor = seg_end;
-                                }
+                        match m.write(ready, expected, offset, end, data) {
+                            MemoryWrite::Extended(through) => {
                                 if let (Some(tracker), Some(total)) = (mp4.as_mut(), expected) {
-                                    tracker.advance(&m.ready, cursor, total);
+                                    tracker.advance(&m.ready, through, total);
                                 }
                                 let published = s.publish(offset, end);
-                                debug_assert!(published && s.ready == cursor);
+                                debug_assert!(published && s.ready == through);
                                 drop(s);
                                 inner.changed.notify_waiters();
-                            } else {
-                                let tracked = track(data, &m.reservation);
-                                m.pending.insert(offset, tracked);
+                                return Ok(());
+                            }
+                            MemoryWrite::Pending => {
                                 let published = s.publish(offset, end);
                                 debug_assert!(!published);
+                                return Ok(());
                             }
-                            return Ok(());
+                            MemoryWrite::Spill(_) if reclaimed => {
+                                // A partial file can no longer be copied to disk.
+                                s.phase = Phase::Failed;
+                                drop(s);
+                                inner.changed.notify_waiters();
+                                return Err(Error::network());
+                            }
+                            MemoryWrite::Spill(bytes) => {
+                                let Backing::Writable(memory) = std::mem::take(backing) else {
+                                    unreachable!()
+                                };
+                                break (DiskWrite::Spill(memory), bytes);
+                            }
                         }
-                        if has_reclaimed {
-                            s.failed = true;
-                            drop(s);
-                            inner.changed.notify_waiters();
-                            return Err(Error::network());
-                        }
-                        break std::mem::take(backing);
                     }
-                    Backing::Disk(file) => break Backing::Disk(file.clone()),
+                    Backing::Disk(disk) => {
+                        break (DiskWrite::Range(disk.reserve(offset, end)?), data);
+                    }
                     Backing::Spilling => inner.changed.notified(),
                     _ => return Err(Error::internal()),
                 }
             };
             wait.await;
         };
-        struct SpillGuard<'a> {
-            inner: &'a Inner,
-            active: bool,
-        }
-        impl Drop for SpillGuard<'_> {
-            fn drop(&mut self) {
-                if self.active {
-                    let mut s = self.inner.state.lock();
-                    s.failed = true;
-                    drop(s);
-                    self.inner.changed.notify_waiters();
-                }
-            }
-        }
-        let mut guard = SpillGuard {
-            inner,
-            active: matches!(backing, Backing::Writable(_)),
-        };
-        let file = blocking(move || {
-            let file = match backing {
-                Backing::Writable(m) => {
-                    let f = m.reservation.store.temp()?;
-                    for seg in &m.ready {
-                        write_file(&f, &seg.data, seg.start)?;
-                    }
-                    for (&seg_start, seg_data) in &m.pending {
-                        write_file(&f, seg_data, seg_start)?;
-                    }
-                    drop(m);
-                    Arc::new(f)
-                }
-                Backing::Disk(f) => f,
-                _ => unreachable!(),
-            };
-            write_file(&file, &data, offset)?;
-            Ok(file)
-        })
-        .await?;
-        let mut s = inner.state.lock();
-        let finished_spill = if matches!(s.backing, Backing::Spilling) {
-            s.backing = Backing::Disk(file);
-            guard.active = false;
-            true
-        } else {
-            false
-        };
-        let checked = s.check(offset, end);
-        if checked.is_err() {
-            drop(s);
-            if finished_spill {
-                inner.changed.notify_waiters();
-            }
-            return checked;
-        }
-        let published = s.publish(offset, end);
-        drop(s);
-        if published || finished_spill {
-            inner.changed.notify_waiters();
-        }
-        Ok(())
+        write.commit(inner, offset, end, data).await
     }
 
     pub fn seal(&self) -> Result<u64> {
         let mut s = self.buffer.0.state.lock();
-        if s.failed
-            || s.sealed
+        if s.phase != Phase::Writing
             || !s.pending.is_empty()
             || s.expected.is_some_and(|n| n != s.ready)
             || matches!(s.backing, Backing::Spilling)
+            || matches!(&s.backing, Backing::Disk(disk) if !disk.writing.is_empty())
         {
             return Err(Error::network());
         }
@@ -926,18 +929,18 @@ impl Writer {
                 unreachable!()
             };
             debug_assert!(m.pending.is_empty());
-            let streamed_mp4 = s.mp4.take().map(|mut tracker| {
-                tracker.advance(&m.ready, s.ready, s.ready);
-                if tracker.invalid { None } else { tracker.dims }
-            });
+            let movie = s
+                .mp4
+                .take()
+                .map_or(Movie::Unparsed, |tracker| tracker.finish(&m.ready, s.ready));
             s.backing = Backing::Ready(Arc::new(ReadyMemory {
                 segments: m.ready,
                 size: s.ready,
                 reservation: Some(m.reservation),
-                streamed_mp4,
+                movie,
             }));
         }
-        s.sealed = true;
+        s.phase = Phase::Sealed;
         s.expected = Some(s.ready);
         let ready = s.ready;
         drop(s);
@@ -948,10 +951,11 @@ impl Writer {
     /// Publish the final byte to Telegram only after all format checks pass.
     pub fn verify(&self) -> Result<()> {
         let mut s = self.buffer.0.state.lock();
-        if !s.sealed || s.failed {
-            return Err(Error::internal());
+        match s.phase {
+            Phase::Sealed => s.phase = Phase::Verified,
+            Phase::Verified => return Ok(()),
+            Phase::Writing | Phase::Failed => return Err(Error::internal()),
         }
-        s.verified = true;
         drop(s);
         self.buffer.0.changed.notify_waiters();
         Ok(())
@@ -979,8 +983,7 @@ impl Buffer {
             state: Mutex::new(State {
                 ready: n,
                 expected: Some(n),
-                sealed: true,
-                verified: true,
+                phase: Phase::Verified,
                 backing: Backing::Ready(Arc::new(ReadyMemory::from_bytes(data))),
                 ..Default::default()
             }),
@@ -994,7 +997,7 @@ impl Buffer {
         Arc::ptr_eq(&self.0, &other.0)
     }
     pub fn failed(&self) -> bool {
-        self.0.state.lock().failed
+        self.0.state.lock().phase == Phase::Failed
     }
     pub fn in_memory(&self) -> bool {
         matches!(
@@ -1004,7 +1007,7 @@ impl Buffer {
     }
     pub(crate) fn memory(&self) -> Result<Option<Arc<ReadyMemory>>> {
         let s = self.0.state.lock();
-        if !s.sealed || s.failed {
+        if !s.phase.sealed() {
             return Err(Error::network());
         }
         match &s.backing {
@@ -1014,25 +1017,12 @@ impl Buffer {
         }
     }
     pub async fn verified(&self) -> Result<()> {
-        {
-            let s = self.0.state.lock();
-            if s.failed {
-                return Err(Error::network());
-            }
-            if s.verified {
-                return Ok(());
-            }
-        }
         loop {
             let ready = self.0.changed.notified();
-            {
-                let s = self.0.state.lock();
-                if s.failed {
-                    return Err(Error::network());
-                }
-                if s.verified {
-                    return Ok(());
-                }
+            match self.0.state.lock().phase {
+                Phase::Failed => return Err(Error::network()),
+                Phase::Verified => return Ok(()),
+                Phase::Writing | Phase::Sealed => {}
             }
             ready.await;
         }
@@ -1044,22 +1034,24 @@ impl Buffer {
     /// reclaimed or the transfer failed.
     pub(crate) fn try_share(&self) -> bool {
         let mut s = self.0.state.lock();
-        if s.cursor.any_reclaimed || s.failed {
+        if s.cursor.readers.reclaimed() || s.phase == Phase::Failed {
             return false;
         }
-        s.shared = true;
+        s.cursor.readers = Readers::Shared;
         s.mp4 = None;
         true
     }
 
     fn try_read_chunk(&self, offset: u64, limit: usize, mode: ReadMode) -> Result<ChunkStep> {
         let mut s = self.0.state.lock();
-        if s.failed {
+        if s.phase == Phase::Failed
+            || matches!(s.cursor.readers, Readers::ReclaimedThrough(end) if offset < end && limit > 0)
+        {
             return Err(Error::network());
         }
         let n = (s.ready.saturating_sub(offset)).min(limit as u64) as usize;
         if n == 0 {
-            if s.sealed || limit == 0 {
+            if s.phase.sealed() || limit == 0 {
                 return Ok(ChunkStep::Ready(Bytes::new()));
             }
             return Ok(ChunkStep::Wait);
@@ -1068,11 +1060,10 @@ impl Buffer {
             backing,
             mp4,
             cursor,
-            shared,
-            verified,
+            phase,
             ..
         } = &mut *s;
-        let effective = if *shared && matches!(mode, ReadMode::Take) {
+        let effective = if cursor.readers == Readers::Shared && matches!(mode, ReadMode::Take) {
             ReadMode::Single
         } else {
             mode
@@ -1080,14 +1071,18 @@ impl Buffer {
         match backing {
             Backing::Ready(mem) => {
                 let bytes = match effective {
-                    ReadMode::Exact => {
-                        read_segments_exact(&mem.segments, offset, n, mem.reservation.as_ref())
-                    }
+                    ReadMode::Exact => read_segments_exact(
+                        &mem.segments,
+                        offset,
+                        n,
+                        mem.reservation.as_ref(),
+                        &mut cursor.hint,
+                    ),
                     ReadMode::Single => {
                         read_segment_one(&mem.segments, offset, n, &mut cursor.hint)
                     }
                     ReadMode::Take => {
-                        if (*verified || mem.streamed_mp4.is_some())
+                        if (*phase == Phase::Verified || mem.movie != Movie::Unparsed)
                             && let Some(owned) = Arc::get_mut(mem)
                         {
                             // MP4 validation already completed and no Reader
@@ -1102,9 +1097,13 @@ impl Buffer {
             }
             Backing::Writable(m) => {
                 let bytes = match effective {
-                    ReadMode::Exact => {
-                        read_segments_exact(&m.ready, offset, n, Some(&m.reservation))
-                    }
+                    ReadMode::Exact => read_segments_exact(
+                        &m.ready,
+                        offset,
+                        n,
+                        Some(&m.reservation),
+                        &mut cursor.hint,
+                    ),
                     ReadMode::Single => read_segment_one(&m.ready, offset, n, &mut cursor.hint),
                     ReadMode::Take => take_segment_one(
                         &mut m.ready,
@@ -1116,7 +1115,7 @@ impl Buffer {
                 };
                 Ok(ChunkStep::Ready(bytes))
             }
-            Backing::Disk(file) => Ok(ChunkStep::Disk(file.clone(), n)),
+            Backing::Disk(disk) => Ok(ChunkStep::Disk(disk.file.clone(), n)),
             Backing::Spilling => Ok(ChunkStep::Wait),
         }
     }
@@ -1160,12 +1159,12 @@ impl Buffer {
     /// Independent cursor for blocking image and container parsers.
     pub fn reader(&self) -> Result<Reader> {
         let s = self.0.state.lock();
-        if !s.sealed || s.failed {
+        if !s.phase.sealed() || s.cursor.readers.reclaimed() {
             return Err(Error::network());
         }
         let source = match &s.backing {
             Backing::Ready(mem) => Contents::Memory(mem.clone()),
-            Backing::Disk(f) => Contents::Disk(f.clone()),
+            Backing::Disk(disk) => Contents::Disk(disk.file.clone()),
             _ => return Err(Error::internal()),
         };
         Ok(Reader {
@@ -1251,516 +1250,4 @@ impl Seek for Reader {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-    #[tokio::test]
-    async fn out_of_order_ranges_publish_only_the_contiguous_prefix() {
-        for disk in [false, true] {
-            let mut cfg = Config::fixture();
-            if disk {
-                cfg.memory_total = 0;
-            }
-            let store = Store::new(&cfg);
-            let writer = store.open(Some(12)).await.unwrap();
-            let b = writer.buffer.clone();
-            assert_eq!(b.in_memory(), !disk);
-            let (left, right) = tokio::join!(
-                writer.write(8, "ijkl".into()),
-                writer.write(4, "efgh".into())
-            );
-            left.unwrap();
-            right.unwrap();
-            assert!(writer.seal().is_err());
-            assert!(
-                tokio::time::timeout(Duration::from_millis(5), b.chunk(0, CHUNK))
-                    .await
-                    .is_err()
-            );
-            writer.write(0, "ab".into()).await.unwrap();
-            assert_eq!(b.chunk(0, CHUNK).await.unwrap(), "ab");
-            assert!(writer.write(0, "overlap".into()).await.is_err());
-            writer.write(2, "cd".into()).await.unwrap();
-            assert_eq!(writer.seal().unwrap(), 12);
-            let part = b.chunk(1, 10).await.unwrap();
-            assert_eq!(part, "bcdefghijk");
-            writer.verify().unwrap();
-            let mut reader = b.reader().unwrap();
-            reader.seek(SeekFrom::End(-3)).unwrap();
-            let mut data = String::new();
-            reader.read_to_string(&mut data).unwrap();
-            assert_eq!(data, "jkl");
-            drop((b, writer, reader));
-            assert_eq!(store.used(), if disk { 0 } else { 12 });
-            drop(part);
-            assert_eq!(store.used(), 0);
-        }
-    }
-    #[tokio::test]
-    async fn sequential_writes_initialize_only_the_received_prefix() {
-        let store = Store::new(&Config::fixture());
-        let size = 8 << 20;
-        let writer = store.open(Some(size)).await.unwrap();
-        let stored = || {
-            let state = writer.buffer.0.state.lock();
-            let Backing::Writable(memory) = &state.backing else {
-                panic!("expected RAM");
-            };
-            assert!(memory.reservation.reserved() >= size);
-            memory.stored
-        };
-        assert_eq!(store.used(), size);
-        assert_eq!(stored(), 0);
-        writer.write(0, Bytes::from_static(b"start")).await.unwrap();
-        assert_eq!(stored(), 5);
-        writer.write(5, Bytes::from_static(b"more")).await.unwrap();
-        assert_eq!(stored(), 9);
-        assert_eq!(writer.buffer.chunk(0, CHUNK).await.unwrap(), "startmore");
-        drop(writer);
-        assert_eq!(store.used(), 0);
-    }
-
-    #[tokio::test]
-    async fn spill_is_anonymous_and_does_not_overcommit() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::fixture();
-        cfg.temp_dir = dir.path().display().to_string();
-        cfg.memory_file = 16;
-        cfg.memory_total = 16;
-        let store = Store::new(&cfg);
-        let w = store.open(None).await.unwrap();
-        w.write(0, "abcdefgh".into()).await.unwrap();
-        assert_eq!(store.used(), 16);
-        let extra = store.open(Some(1)).await.unwrap();
-        assert!(!extra.buffer.in_memory());
-        w.write(8, "ijklmnopq".into()).await.unwrap();
-        assert_eq!(store.used(), 0);
-        assert_eq!(w.seal().unwrap(), 17);
-        w.verify().unwrap();
-        assert_eq!(w.buffer.chunk(0, CHUNK).await.unwrap(), "abcdefghijklmnopq");
-        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
-    }
-    #[tokio::test]
-    async fn interrupted_writer_releases_all_waiters_even_after_seal() {
-        for sealed in [false, true] {
-            let w = Store::new(&Config::fixture()).open(Some(2)).await.unwrap();
-            let b = w.buffer.clone();
-            if sealed {
-                w.write(0, "xx".into()).await.unwrap();
-                w.seal().unwrap();
-            }
-            let task = tokio::spawn(async move { b.verified().await });
-            tokio::task::yield_now().await;
-            drop(w);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(200), task)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .is_err()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn mp4_streaming_reclaims_mdat_and_still_rejects_invalid_mp4() {
-        fn atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
-            [
-                &((body.len() + 8) as u32).to_be_bytes(),
-                kind.as_slice(),
-                body,
-            ]
-            .concat()
-        }
-        let mut sample = vec![0u8; 24];
-        sample.extend(1080u16.to_be_bytes());
-        sample.extend(1920u16.to_be_bytes());
-        let stsd = atom(b"stsd", &[vec![0u8; 8], atom(b"avc1", &sample)].concat());
-        let moov = atom(
-            b"moov",
-            &atom(
-                b"trak",
-                &atom(
-                    b"mdia",
-                    &[
-                        atom(b"hdlr", b"\0\0\0\0\0\0\0\0vide"),
-                        atom(b"minf", &atom(b"stbl", &stsd)),
-                    ]
-                    .concat(),
-                ),
-            ),
-        );
-        let ftyp = atom(b"ftyp", b"isom");
-        let mdat = atom(b"mdat", &vec![42u8; 64 << 10]);
-
-        for faststart in [true, false] {
-            let bytes = if faststart {
-                [ftyp.as_slice(), moov.as_slice(), mdat.as_slice()].concat()
-            } else {
-                [ftyp.as_slice(), mdat.as_slice(), moov.as_slice()].concat()
-            };
-            let store = Store::new(&Config::fixture());
-            let w = store.open(Some(bytes.len() as u64)).await.unwrap();
-            w.enable_mp4_streaming();
-            let b = w.buffer.clone();
-            let mut uploaded = Vec::with_capacity(bytes.len());
-            let mut read_off = 0u64;
-            let mut write_off = 0u64;
-            let hold = bytes.len().saturating_sub(1024) as u64;
-
-            for chunk in bytes.chunks(8192) {
-                w.write(write_off, Bytes::copy_from_slice(chunk))
-                    .await
-                    .unwrap();
-                write_off += chunk.len() as u64;
-                while read_off < write_off.min(hold) {
-                    let take = b
-                        .take_chunk(read_off, (write_off.min(hold) - read_off) as usize)
-                        .await
-                        .unwrap();
-                    read_off += take.len() as u64;
-                    uploaded.extend_from_slice(&take);
-                }
-            }
-            // Before seal(), at least some mdat segments were already cleared in RAM.
-            {
-                let s = b.0.state.lock();
-                let Backing::Writable(m) = &s.backing else {
-                    panic!("expected Writable");
-                };
-                assert!(
-                    m.ready.iter().any(|seg| seg.data.is_empty()),
-                    "expected in-flight mdat reclamation (faststart={faststart})"
-                );
-            }
-            w.seal().unwrap();
-            assert_eq!(
-                crate::media::mp4::dimensions(&b).await.unwrap(),
-                (1080, 1920)
-            );
-            w.verify().unwrap();
-            while read_off < bytes.len() as u64 {
-                let take = b.take_chunk(read_off, 8192).await.unwrap();
-                read_off += take.len() as u64;
-                uploaded.extend_from_slice(&take);
-            }
-            assert_eq!(uploaded, bytes);
-            // Post-seal take_chunk also cleared the remaining segments.
-            {
-                let s = b.0.state.lock();
-                let Backing::Ready(mem) = &s.backing else {
-                    panic!("expected Ready");
-                };
-                assert!(mem.segments.iter().all(|seg| seg.data.is_empty()));
-            }
-            drop((b, w));
-            assert_eq!(store.used(), 0);
-        }
-
-        // Corrupt MP4 (missing moov) must still fail validation cleanly.
-        let bad = [ftyp.as_slice(), mdat.as_slice()].concat();
-        let store = Store::new(&Config::fixture());
-        let w = store.open(Some(bad.len() as u64)).await.unwrap();
-        w.enable_mp4_streaming();
-        w.write(0, Bytes::from(bad)).await.unwrap();
-        w.seal().unwrap();
-        assert!(crate::media::mp4::dimensions(&w.buffer).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn tiny_chunks_coalesce_and_excess_segments_spill_cleanly() {
-        let store = Store::new(&Config::fixture());
-        let w = store.open(None).await.unwrap();
-        let mut expected = Vec::new();
-        for i in 0..3000u64 {
-            let chunk = format!("{i:08}");
-            expected.extend_from_slice(chunk.as_bytes());
-            w.write(i * 8, Bytes::from(chunk)).await.unwrap();
-        }
-        // Coalescing collapses 3000 tiny 8-byte chunks into a handful of segments in RAM.
-        {
-            let s = w.buffer.0.state.lock();
-            let Backing::Writable(m) = &s.backing else {
-                panic!("expected Writable after coalescing");
-            };
-            assert!(
-                m.ready.len() < 16,
-                "expected coalesced segments, got {}",
-                m.ready.len()
-            );
-        }
-        assert_eq!(w.seal().unwrap(), expected.len() as u64);
-        w.verify().unwrap();
-        assert_eq!(
-            w.buffer.chunk(0, expected.len()).await.unwrap().as_ref(),
-            expected.as_slice()
-        );
-    }
-
-    #[tokio::test]
-    async fn concurrent_range_writers_survive_segment_cap_spill() {
-        let mut cfg = Config::fixture();
-        // Force a spill once segment metadata grows past the small budget while
-        // four range writers are actively writing out-of-order chunks.
-        let chunk_size = 16usize;
-        let per_worker = 64usize;
-        let workers = 4usize;
-        let total = (chunk_size * per_worker * workers) as u64;
-        cfg.memory_file = total + 64;
-        cfg.memory_total = total + 64;
-        let store = Store::new(&cfg);
-        let w = Arc::new(store.open(Some(total)).await.unwrap());
-        let mut expected = vec![0u8; total as usize];
-        let mut tasks = Vec::new();
-        for worker in 0..workers {
-            let w = w.clone();
-            let base = worker * per_worker * chunk_size;
-            for i in 0..per_worker {
-                let off = base + i * chunk_size;
-                let fill = ((worker * 67 + i) % 251) as u8;
-                expected[off..off + chunk_size].fill(fill);
-            }
-            tasks.push(tokio::spawn(async move {
-                // Write chunks in reverse order so out-of-order pending entries
-                // trigger the segment-metadata spill concurrently across workers.
-                for i in (0..per_worker).rev() {
-                    let off = (base + i * chunk_size) as u64;
-                    let fill = ((worker * 67 + i) % 251) as u8;
-                    w.write(off, Bytes::from(vec![fill; chunk_size]))
-                        .await
-                        .unwrap();
-                }
-            }));
-        }
-        for t in tasks {
-            t.await.unwrap();
-        }
-        assert!(!w.buffer.in_memory(), "expected spill to disk");
-        assert_eq!(w.seal().unwrap(), total);
-        w.verify().unwrap();
-        assert_eq!(
-            w.buffer.chunk(0, total as usize).await.unwrap().as_ref(),
-            expected.as_slice()
-        );
-    }
-
-    #[tokio::test]
-    async fn shared_buffer_disables_reclaim_for_concurrent_readers_and_rejects_late_share_after_reclaim()
-     {
-        let data = crate::media::mp4::fixture(64 << 10);
-        let total = data.len() as u64;
-        let store = Store::new(&Config::fixture());
-
-        // Case 1: sharing before any chunk is reclaimed lets two concurrent
-        // take_chunk consumers read every byte cleanly and verify MP4 dimensions.
-        let w = store.open(Some(total)).await.unwrap();
-        w.enable_mp4_streaming();
-        assert!(w.buffer.try_share());
-        w.write(0, Bytes::from(data.clone())).await.unwrap();
-        w.seal().unwrap();
-        assert_eq!(
-            crate::media::mp4::dimensions(&w.buffer).await.unwrap(),
-            (1280, 720)
-        );
-        w.verify().unwrap();
-        for _ in 0..2 {
-            let mut out = Vec::new();
-            let mut off = 0u64;
-            while off < total {
-                let chunk = w.buffer.take_chunk(off, 8192).await.unwrap();
-                out.extend_from_slice(&chunk);
-                off += chunk.len() as u64;
-            }
-            assert_eq!(out, data);
-        }
-        drop(w);
-        assert_eq!(store.used(), 0);
-
-        // Case 2: once sole-consumer take_chunk has reclaimed an mdat segment,
-        // try_share must refuse late joiners instead of handing them missing bytes.
-        let w2 = store.open(Some(total)).await.unwrap();
-        w2.enable_mp4_streaming();
-        w2.write(0, Bytes::from(data.clone())).await.unwrap();
-        let mut off = 0u64;
-        while off < total {
-            let chunk = w2.buffer.take_chunk(off, 8192).await.unwrap();
-            off += chunk.len() as u64;
-        }
-        assert!(!w2.buffer.try_share());
-        drop(w2);
-        assert_eq!(store.used(), 0);
-    }
-
-    #[tokio::test]
-    async fn tight_budget_mp4_streaming_spills_instead_of_failing_after_reclamation() {
-        let data = crate::media::mp4::fixture(256 << 10);
-        let total = data.len() as u64;
-        // Budget fits the payload itself, but NOT worst-case segment metadata.
-        let mut cfg = Config::fixture();
-        cfg.memory_file = total + 128;
-        cfg.memory_total = total + 128;
-        let store = Store::new(&cfg);
-        let w = store.open(Some(total)).await.unwrap();
-        // enable_mp4_streaming must decline destructive reclamation when
-        // metadata headroom does not fit in the tight budget.
-        w.enable_mp4_streaming();
-        // Feed >30 distinct chunks (>COALESCE_LIMIT each so they do not coalesce)
-        // while reading concurrently via take_chunk; metadata growth must spill cleanly.
-        let step = COALESCE_LIMIT + 1;
-        let mut off = 0usize;
-        let mut read_off = 0u64;
-        let mut collected = Vec::new();
-        while off < data.len() {
-            let end = (off + step).min(data.len());
-            w.write(off as u64, Bytes::copy_from_slice(&data[off..end]))
-                .await
-                .unwrap();
-            off = end;
-            while read_off < off as u64 {
-                let chunk = w.buffer.take_chunk(read_off, step).await.unwrap();
-                collected.extend_from_slice(&chunk);
-                read_off += chunk.len() as u64;
-            }
-        }
-        assert!(
-            !w.buffer.in_memory(),
-            "expected clean disk spill on tight budget"
-        );
-        assert_eq!(w.seal().unwrap(), total);
-        assert_eq!(
-            crate::media::mp4::dimensions(&w.buffer).await.unwrap(),
-            (1280, 720)
-        );
-        w.verify().unwrap();
-        assert_eq!(collected, data);
-        drop(w);
-        assert_eq!(store.used(), 0);
-    }
-
-    #[tokio::test]
-    async fn mp4_reclamation_compacts_non_empty_segments_when_reader_stalls_past_segment_cap() {
-        let step = COALESCE_LIMIT + 1;
-        // Enough payload for > MAX_MEMORY_SEGMENTS non-coalescing chunks.
-        let payload_len = step * (MAX_MEMORY_SEGMENTS + 32);
-        let data = crate::media::mp4::fixture(payload_len);
-        let total = data.len() as u64;
-        let mut cfg = Config::fixture();
-        cfg.memory_file = total + MAX_SEGMENT_META + (1 << 20);
-        cfg.memory_total = cfg.memory_file;
-        let store = Store::new(&cfg);
-        let w = store.open(Some(total)).await.unwrap();
-        w.enable_mp4_streaming();
-
-        let mut off = 0usize;
-        let mut read_off = 0u64;
-        let mut collected = Vec::new();
-        // Write and consume the first 8 chunks so an early mdat segment is reclaimed.
-        for _ in 0..8 {
-            let end = (off + step).min(data.len());
-            w.write(off as u64, Bytes::copy_from_slice(&data[off..end]))
-                .await
-                .unwrap();
-            off = end;
-            while read_off < off as u64 {
-                let chunk = w.buffer.take_chunk(read_off, step).await.unwrap();
-                collected.extend_from_slice(&chunk);
-                read_off += chunk.len() as u64;
-            }
-        }
-        assert!(w.buffer.0.state.lock().cursor.any_reclaimed);
-
-        // Now stall the reader completely while writing > MAX_MEMORY_SEGMENTS chunks.
-        while off < data.len() {
-            let end = (off + step).min(data.len());
-            w.write(off as u64, Bytes::copy_from_slice(&data[off..end]))
-                .await
-                .unwrap();
-            off = end;
-        }
-        assert_eq!(w.seal().unwrap(), total);
-        assert_eq!(
-            crate::media::mp4::dimensions(&w.buffer).await.unwrap(),
-            (1280, 720)
-        );
-        w.verify().unwrap();
-        while read_off < total {
-            let chunk = w.buffer.take_chunk(read_off, 64 << 10).await.unwrap();
-            collected.extend_from_slice(&chunk);
-            read_off += chunk.len() as u64;
-        }
-        assert_eq!(collected, data);
-        drop(w);
-        assert_eq!(store.used(), 0);
-    }
-
-    #[tokio::test]
-    async fn mp4_reclamation_handles_many_mdat_boxes_split_into_header_and_payload_chunks() {
-        // Construct a valid MP4 with 2,100 mdat boxes (> MAX_MEMORY_SEGMENTS / 2),
-        // writing each box as a separate header chunk + payload chunk while streaming
-        // through take_chunk, followed by the moov box at the end.
-        let base = crate::media::mp4::fixture(64);
-        // Extract ftyp (first box) and moov (last box) from the standard fixture.
-        let ftyp_len = u32::from_be_bytes(base[0..4].try_into().unwrap()) as usize;
-        let ftyp = &base[..ftyp_len];
-        let mut pos = ftyp_len;
-        let mut moov = Vec::new();
-        while pos + 8 <= base.len() {
-            let sz = u32::from_be_bytes(base[pos..pos + 4].try_into().unwrap()) as usize;
-            if &base[pos + 4..pos + 8] == b"moov" {
-                moov.extend_from_slice(&base[pos..pos + sz]);
-            }
-            pos += sz;
-        }
-        assert!(!moov.is_empty());
-
-        let mdat_count = MAX_MEMORY_SEGMENTS / 2 + 64;
-        let payload_len = COALESCE_LIMIT + 1;
-        let box_size = (8 + payload_len) as u32;
-        let mut mdat_hdr = [0u8; 8];
-        mdat_hdr[..4].copy_from_slice(&box_size.to_be_bytes());
-        mdat_hdr[4..8].copy_from_slice(b"mdat");
-        let payload = vec![0xABu8; payload_len];
-
-        let total = ftyp.len() as u64 + (mdat_count as u64) * (box_size as u64) + moov.len() as u64;
-        let mut cfg = Config::fixture();
-        cfg.memory_file = total + MAX_SEGMENT_META + (1 << 20);
-        cfg.memory_total = cfg.memory_file;
-        let store = Store::new(&cfg);
-        let w = store.open(Some(total)).await.unwrap();
-        w.enable_mp4_streaming();
-
-        let mut off = 0u64;
-        let mut read_off = 0u64;
-        w.write(off, Bytes::copy_from_slice(ftyp)).await.unwrap();
-        off += ftyp.len() as u64;
-        for _ in 0..mdat_count {
-            w.write(off, Bytes::copy_from_slice(&mdat_hdr))
-                .await
-                .unwrap();
-            off += 8;
-            w.write(off, Bytes::copy_from_slice(&payload))
-                .await
-                .unwrap();
-            off += payload_len as u64;
-            while read_off < off {
-                let chunk = w.buffer.take_chunk(read_off, 64 << 10).await.unwrap();
-                read_off += chunk.len() as u64;
-            }
-        }
-        w.write(off, Bytes::copy_from_slice(&moov)).await.unwrap();
-        off += moov.len() as u64;
-        assert_eq!(off, total);
-        while read_off < total {
-            let chunk = w.buffer.take_chunk(read_off, 64 << 10).await.unwrap();
-            read_off += chunk.len() as u64;
-        }
-        assert_eq!(w.seal().unwrap(), total);
-        assert_eq!(
-            crate::media::mp4::dimensions(&w.buffer).await.unwrap(),
-            (1280, 720)
-        );
-        w.verify().unwrap();
-        drop(w);
-        assert_eq!(store.used(), 0);
-    }
-}
+mod tests;
