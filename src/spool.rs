@@ -727,6 +727,43 @@ impl Writer {
                                 *read_hint = 0;
                                 *reclaimed = 0;
                             }
+                            if m.ready.len() >= MAX_MEMORY_SEGMENTS {
+                                // If the reader stalled after reclaiming a segment
+                                // while thousands of non-empty segments arrived,
+                                // merge consecutive non-empty segments pairwise so
+                                // metadata stays within MAX_MEMORY_SEGMENTS without
+                                // failing the transfer or increasing payload bytes.
+                                let mut merged = Vec::with_capacity(m.ready.len().div_ceil(2) + 1);
+                                let mut iter = std::mem::take(&mut m.ready).into_iter();
+                                while let Some(first) = iter.next() {
+                                    if first.data.is_empty() {
+                                        merged.push(first);
+                                        continue;
+                                    }
+                                    if let Some(second) = iter.next() {
+                                        if second.data.is_empty() {
+                                            merged.push(first);
+                                            merged.push(second);
+                                        } else {
+                                            let mut buf = BytesMut::with_capacity(
+                                                first.data.len() + second.data.len(),
+                                            );
+                                            buf.extend_from_slice(&first.data);
+                                            buf.extend_from_slice(&second.data);
+                                            merged.push(Segment {
+                                                start: first.start,
+                                                end: second.end,
+                                                data: track(buf.freeze(), &m.reservation),
+                                            });
+                                        }
+                                    } else {
+                                        merged.push(first);
+                                    }
+                                }
+                                m.ready = merged;
+                                *read_hint = 0;
+                                *reclaimed = 0;
+                            }
                         }
                         let coalesce = offset == ready_before
                             && data.len() <= COALESCE_LIMIT
@@ -1557,7 +1594,7 @@ mod tests {
 
     #[tokio::test]
     async fn tight_budget_mp4_streaming_spills_instead_of_failing_after_reclamation() {
-        let data = crate::media::mp4::fixture(64 << 10);
+        let data = crate::media::mp4::fixture(256 << 10);
         let total = data.len() as u64;
         // Budget fits the payload itself, but NOT worst-case segment metadata.
         let mut cfg = Config::fixture();
@@ -1568,8 +1605,8 @@ mod tests {
         // enable_mp4_streaming must decline destructive reclamation when
         // metadata headroom does not fit in the tight budget.
         w.enable_mp4_streaming();
-        // Feed >16 distinct chunks (>COALESCE_LIMIT each so they do not coalesce)
-        // while reading concurrently via take_chunk.
+        // Feed >30 distinct chunks (>COALESCE_LIMIT each so they do not coalesce)
+        // while reading concurrently via take_chunk; metadata growth must spill cleanly.
         let step = COALESCE_LIMIT + 1;
         let mut off = 0usize;
         let mut read_off = 0u64;
@@ -1586,12 +1623,72 @@ mod tests {
                 read_off += chunk.len() as u64;
             }
         }
+        assert!(
+            !w.buffer.in_memory(),
+            "expected clean disk spill on tight budget"
+        );
         assert_eq!(w.seal().unwrap(), total);
         assert_eq!(
             crate::media::mp4::dimensions(&w.buffer).await.unwrap(),
             (1280, 720)
         );
         w.verify().unwrap();
+        assert_eq!(collected, data);
+        drop(w);
+        assert_eq!(store.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn mp4_reclamation_compacts_non_empty_segments_when_reader_stalls_past_segment_cap() {
+        let step = COALESCE_LIMIT + 1;
+        // Enough payload for > MAX_MEMORY_SEGMENTS non-coalescing chunks.
+        let payload_len = step * (MAX_MEMORY_SEGMENTS + 32);
+        let data = crate::media::mp4::fixture(payload_len);
+        let total = data.len() as u64;
+        let mut cfg = Config::fixture();
+        cfg.memory_file = total + MAX_SEGMENT_META + (1 << 20);
+        cfg.memory_total = cfg.memory_file;
+        let store = Store::new(&cfg);
+        let w = store.open(Some(total)).await.unwrap();
+        w.enable_mp4_streaming();
+
+        let mut off = 0usize;
+        let mut read_off = 0u64;
+        let mut collected = Vec::new();
+        // Write and consume the first 8 chunks so an early mdat segment is reclaimed.
+        for _ in 0..8 {
+            let end = (off + step).min(data.len());
+            w.write(off as u64, Bytes::copy_from_slice(&data[off..end]))
+                .await
+                .unwrap();
+            off = end;
+            while read_off < off as u64 {
+                let chunk = w.buffer.take_chunk(read_off, step).await.unwrap();
+                collected.extend_from_slice(&chunk);
+                read_off += chunk.len() as u64;
+            }
+        }
+        assert!(w.buffer.0.state.lock().any_reclaimed);
+
+        // Now stall the reader completely while writing > MAX_MEMORY_SEGMENTS chunks.
+        while off < data.len() {
+            let end = (off + step).min(data.len());
+            w.write(off as u64, Bytes::copy_from_slice(&data[off..end]))
+                .await
+                .unwrap();
+            off = end;
+        }
+        assert_eq!(w.seal().unwrap(), total);
+        assert_eq!(
+            crate::media::mp4::dimensions(&w.buffer).await.unwrap(),
+            (1280, 720)
+        );
+        w.verify().unwrap();
+        while read_off < total {
+            let chunk = w.buffer.take_chunk(read_off, 64 << 10).await.unwrap();
+            collected.extend_from_slice(&chunk);
+            read_off += chunk.len() as u64;
+        }
         assert_eq!(collected, data);
         drop(w);
         assert_eq!(store.used(), 0);

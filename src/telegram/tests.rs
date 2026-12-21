@@ -380,7 +380,11 @@ async fn standalone_thumbnails_coalesce_concurrent_misses_and_account_spool_memo
                 )
                     .into_response(),
                 "/botfixture/sendVideo" => {
-                    let _ = parts(req).await;
+                    let fields = parts(req).await;
+                    assert!(
+                        fields.contains_key("thumbnail_file"),
+                        "expected thumbnail_file in multipart upload"
+                    );
                     (
                         StatusCode::OK,
                         [("content-type", "application/json")],
@@ -404,8 +408,11 @@ async fn standalone_thumbnails_coalesce_concurrent_misses_and_account_spool_memo
         &b,
         "source",
         &json!({
-            "cover": format!("{}/cover", server.url),
-            "media": [{"url": format!("{}/video", server.url), "type": "video"}]
+            "media": [{
+                "url": format!("{}/video", server.url),
+                "type": "video",
+                "thumbnail": format!("{}/cover", server.url)
+            }]
         }),
     )
     .unwrap();

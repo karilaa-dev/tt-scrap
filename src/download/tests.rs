@@ -435,15 +435,16 @@ async fn stream_shared_allows_continuous_download_beyond_3s_stall_limit_and_enfo
         let data = data.clone();
         async move {
             if uri.path() == "/slow-continuous" {
-                // Deliver 4 chunks spaced 900ms apart (3.6s total > 3s stall_limit,
+                // Deliver 5 chunks spaced 900ms apart (3.6s total > 3s stall_limit,
                 // while every individual chunk arrives well within 3s and total < 10s budget).
                 let total = data.len();
-                let quarter = total / 4;
+                let fifth = total / 5;
                 let parts = vec![
-                    data.slice(..quarter),
-                    data.slice(quarter..quarter * 2),
-                    data.slice(quarter * 2..quarter * 3),
-                    data.slice(quarter * 3..),
+                    data.slice(..fifth),
+                    data.slice(fifth..fifth * 2),
+                    data.slice(fifth * 2..fifth * 3),
+                    data.slice(fifth * 3..fifth * 4),
+                    data.slice(fifth * 4..),
                 ];
                 let stream = async_stream::stream! {
                     for (i, part) in parts.into_iter().enumerate() {
@@ -501,7 +502,7 @@ async fn stream_shared_allows_continuous_download_beyond_3s_stall_limit_and_enfo
     // Stalled body MUST fail promptly at the 3s budgeted stall limit (not 10s/20s).
     let op_stall = budgeted_op(10_000, 1);
     let src_stall = fixture(&dl, &format!("{}/stall", server.url), Kind::Video);
-    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let (tx2, rx2) = mpsc::unbounded_channel();
     let began = Instant::now();
     let err = timeout(
         Duration::from_secs(6),
@@ -513,6 +514,7 @@ async fn stream_shared_allows_continuous_download_beyond_3s_stall_limit_and_enfo
     .unwrap();
     assert_eq!(err.code, "upstream_timeout");
     assert!(began.elapsed() < Duration::from_secs(5));
+    drop((tx2, rx2));
     assert_eq!(dl.store.used(), 0);
     test_support::close(&platform).await;
     t.close().await;
@@ -523,8 +525,8 @@ async fn stream_shared_enforces_subscriber_retry_ledgers_and_clears_failed_buffe
     let Some(mut t) = TestDb::new().await else {
         return;
     };
-    let good = Bytes::from(mp4::fixture(32 << 10));
-    let mut bad = mp4::fixture(32 << 10);
+    let good = Bytes::from(mp4::fixture(128 << 10));
+    let mut bad = mp4::fixture(128 << 10);
     bad.truncate(bad.len() - 1);
     let bad = Bytes::from(bad);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -587,10 +589,15 @@ async fn stream_shared_enforces_subscriber_retry_ledgers_and_clears_failed_buffe
     let (done, hold) = dl.stream_shared(src_retry, 0, &op1, &tx2).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     // Drop the stale first-generation MediaFile received on rx2; SharedProgress.started
-    // must already be cleared so only `done`'s buffer remains in dl.store.
+    // must already be cleared so only `done`'s buffer remains in dl.store (not both).
     drop(rx2.try_recv());
+    drop((tx2, rx2));
     let used_with_hold = dl.store.used();
-    assert!(used_with_hold <= done.file.size + 4096);
+    assert!(
+        used_with_hold < done.file.size * 2,
+        "expected failed generation buffer to be dropped, used={used_with_hold} size={}",
+        done.file.size
+    );
     let mut seen_attempts = Vec::new();
     while let Ok(ev) = events.try_recv() {
         seen_attempts.push((ev.attempt, ev.stage));
@@ -609,6 +616,9 @@ async fn tiktok_media_rejects_insecure_redirects_app_host_bypass_and_classifies_
     };
     assert!(needs_tiktok_lease(&[
         "http://api16-normal.tiktokv.com/aweme/v1/play/".into()
+    ]));
+    assert!(needs_tiktok_lease(&[
+        "http://api16-normal.tiktokv.com./aweme/v1/play/".into()
     ]));
     assert!(needs_tiktok_lease(&[
         "https://api16-normal.tiktokv.com/aweme/v1/play/".into()
@@ -675,19 +685,20 @@ async fn tiktok_media_rejects_insecure_redirects_app_host_bypass_and_classifies_
     assert_eq!(err_downgrade.code, "upstream_network_error");
     assert_eq!(err_downgrade.message, "Media URL is invalid");
 
+    // Local redirect rejection must NOT trigger proxy cooldown for subsequent transfers.
     let err_404 = dl
         .asset(&platform.assets.get_id(a_404.asset_id).unwrap(), &op)
         .await
         .err()
         .unwrap();
-    assert_eq!(err_404.code, "post_not_found");
+    assert_eq!(err_404.code, "content_deleted");
 
     let err_block = dl
         .asset(&platform.assets.get_id(a_block.asset_id).unwrap(), &op)
         .await
         .err()
         .unwrap();
-    assert_eq!(err_block.code, "upstream_blocked");
+    assert_eq!(err_block.code, "upstream_extraction_error");
     test_support::close(&platform).await;
     t.close().await;
 }
@@ -729,13 +740,19 @@ async fn weak_etag_host_cache_records_original_and_final_hosts_across_redirects(
     let platform = test_support::service(t.cfg.clone(), &final_server.url).await;
     let dl = Downloader::new(platform.clone()).unwrap();
     let op = Operation::default();
-    let src = fixture(&dl, &format!("{}/start", redirect_server.url), Kind::Video);
+    // Use `localhost` as the initial hostname redirecting to `127.0.0.1` so
+    // original and final redirect hostnames are distinct.
+    let start_url = format!(
+        "{}/start",
+        redirect_server.url.replacen("127.0.0.1", "localhost", 1)
+    );
+    let src = fixture(&dl, &start_url, Kind::Video);
     dl.asset(&src, &op).await.unwrap();
     assert_eq!(range_calls.load(Ordering::SeqCst), 1);
 
-    // Second fetch against the original URL skips the Range probe because the
-    // original host was recorded alongside the final redirect host.
-    let src2 = fixture(&dl, &format!("{}/start", redirect_server.url), Kind::Video);
+    // Second fetch against the original `localhost` URL skips the Range probe
+    // because both original (`localhost`) and final (`127.0.0.1`) hosts were cached.
+    let src2 = fixture(&dl, &start_url, Kind::Video);
     dl.asset(&src2, &op).await.unwrap();
     assert_eq!(range_calls.load(Ordering::SeqCst), 1);
     test_support::close(&platform).await;

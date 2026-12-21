@@ -20,7 +20,14 @@ use reqwest::{
     header::{HeaderMap, HeaderValue},
 };
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     sync::{
         Notify,
@@ -131,6 +138,7 @@ pub struct Batch<'a> {
     route: Arc<Route>,
     binding: Binding,
     recovery: Mutex<Option<Error>>,
+    local_rejection: AtomicBool,
     retried: bool,
 }
 #[derive(Clone)]
@@ -227,6 +235,7 @@ impl Downloader {
             route,
             binding,
             recovery: Mutex::new(None),
+            local_rejection: AtomicBool::new(false),
             retried: false,
         })
     }
@@ -270,6 +279,7 @@ impl Downloader {
             route,
             binding,
             recovery: Mutex::new(None),
+            local_rejection: AtomicBool::new(false),
             retried: false,
         })
     }
@@ -491,11 +501,6 @@ impl Downloader {
         let mut seen_gen = 0u64;
         loop {
             let notified = entry.changed.notified();
-            if let Some(id) = hold.sub_id
-                && let Some(err) = entry.group.evicted_error(id)
-            {
-                return Err(failure::public(err));
-            }
             let (next_file, next_gen, done) = {
                 let p = entry.progress.lock();
                 let f = (p.generation > seen_gen)
@@ -503,6 +508,14 @@ impl Downloader {
                     .flatten();
                 (f, p.generation, p.done.clone())
             };
+            // Check eviction AFTER taking the progress snapshot so a subscriber
+            // evicted before a retry started cannot slip through and receive a
+            // subsequent attempt's result.
+            if let Some(id) = hold.sub_id
+                && let Some(err) = entry.group.evicted_error(id)
+            {
+                return Err(failure::public(err));
+            }
             if let Some(file) = next_file {
                 seen_gen = next_gen;
                 let _ = started.send(file);
@@ -566,10 +579,13 @@ impl Downloader {
             let Ok(mut url) = Url::parse(raw) else {
                 continue;
             };
-            let initial_https = url.scheme() == "https";
+            let mut seen_https = url.scheme() == "https";
             let fetched = timeout(wait, async {
                 for hop in 0..5 {
-                    let https_only = require_https_all || (hop > 0 && (is_tiktok || initial_https));
+                    if url.scheme() == "https" {
+                        seen_https = true;
+                    }
+                    let https_only = require_https_all || (hop > 0 && (is_tiktok || seen_https));
                     if !net::check_media_url(&url, https_only).await
                         || (is_tiktok && is_app_host_name(&url))
                     {
@@ -670,7 +686,7 @@ impl Batch<'_> {
                 identity,
                 proxy_version,
                 ..
-            } => {
+            } if !self.local_rejection.load(Ordering::Relaxed) => {
                 self.dl.service.tt.report_media_outcome(
                     identity,
                     *proxy_version,
@@ -814,6 +830,7 @@ impl Transfer<'_> {
                 for hop in 0..10 {
                     let https_only = hop > 0;
                     if !net::check_media_url(&url, https_only).await || is_app_host_name(&url) {
+                        self.batch.local_rejection.store(true, Ordering::Relaxed);
                         return Err(invalid("Media URL is invalid"));
                     }
                     let res = timeout(
@@ -835,9 +852,12 @@ impl Transfer<'_> {
             Binding::Instagram(lease) => lease.open(url, &h, wait).await,
             Binding::Direct => {
                 h.insert("user-agent", HeaderValue::from_static(net::BROWSER));
-                let initial_https = url.scheme() == "https";
+                let mut seen_https = url.scheme() == "https";
                 for hop in 0..10 {
-                    let https_only = hop > 0 && initial_https;
+                    if url.scheme() == "https" {
+                        seen_https = true;
+                    }
+                    let https_only = hop > 0 && seen_https;
                     if !net::check_media_url(&url, https_only).await {
                         return Err(invalid("Media URL is invalid"));
                     }
@@ -861,6 +881,7 @@ impl Transfer<'_> {
     }
 
     async fn once(&self, source: &str) -> Result<Downloaded> {
+        self.batch.local_rejection.store(false, Ordering::Relaxed);
         let cfg = &self.batch.dl.service.cfg;
         // Streamed Telegram uploads consume bytes sequentially from byte 0;
         // skipping Range probing avoids weak/missing-ETag double fetches and

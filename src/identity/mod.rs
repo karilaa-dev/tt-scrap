@@ -273,6 +273,9 @@ impl Pool {
 
     /// Concurrency-safe proxy health update for lease-free TikTok CDN transfers.
     pub fn report_media_outcome(&self, id: &str, proxy_version: u64, error: Option<&Error>) {
+        if self.shared.cfg.data_only {
+            return;
+        }
         let Ok(uuid) = Uuid::parse_str(id) else {
             return;
         };
