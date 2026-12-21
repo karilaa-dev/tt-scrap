@@ -33,14 +33,10 @@ jobs:
           push: false
           load: true
           tags: tt-scrap:test
-      - name: Verify that the packaged executable runs as an unprivileged user
+      - name: Verify the unprivileged Docker image and embedded schema
         run: |
           test "$(docker image inspect tt-scrap:test --format '{{.Config.User}}')" = '10001:10001'
-          status=0
-          output=$(docker run --rm --network none --env TT_SCRAP_API_KEY= tt-scrap:test 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 1
-          [[ "$output" == *'"error":"invalid configuration: TT_SCRAP_API_KEY"'* ]]
+          .github/check-image.sh tt-scrap:test /usr/local/bin/tt-scrap
   railpack:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -62,10 +58,5 @@ jobs:
             --build-arg BUILDKIT_SYNTAX=ghcr.io/railwayapp/railpack-frontend:v0.15.4 \
             --file "$RUNNER_TEMP/railpack-plan.json" \
             --load --tag tt-scrap:railpack .
-      - name: Verify the image startup reaches application validation
-        run: |
-          status=0
-          output=$(docker run --rm --network none --env TT_SCRAP_API_KEY= tt-scrap:railpack 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 1
-          [[ "$output" == *'"error":"invalid configuration: TT_SCRAP_API_KEY"'* ]]
+      - name: Verify Railpack startup and embedded schema
+        run: .github/check-image.sh tt-scrap:railpack /app/out

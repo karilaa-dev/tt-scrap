@@ -12,6 +12,13 @@ make check
 
 Pull requests run [CI](.github/workflows/ci.yml). You can also run CI manually to verify a branch without publishing. The workflow runs `deploy/dokploy/swarm-settings-test.sh` separately from `make check`. The [publish workflow](.github/workflows/publish.yml) calls those same Rust, Docker and Railpack checks for the release commit on main, version tags and manual runs. Only the publish job can write packages, and it runs after verification succeeds. Keep GitHub Actions database-free.
 
+After packaging, run the [image check](.github/check-image.sh) from the repository root. It checks the actual entrypoint without network access and compares the embedded schema to the checkout.
+
+```sh
+docker build -t tt-scrap:test .
+.github/check-image.sh tt-scrap:test /usr/local/bin/tt-scrap
+```
+
 ## Test with PostgreSQL
 
 The default suite lists PostgreSQL tests as ignored. Run `make test-db` explicitly for schema ownership, checkpointing, account persistence, attempt records and process restarts. It requires `TIKTOK_APP_TEST_DB_URL` and refuses to run in GitHub Actions. Each case creates and drops a random schema. Use a disposable database whose role can create schemas.

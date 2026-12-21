@@ -5,8 +5,11 @@ COPY data/ data/
 COPY src/ src/
 # Buildx may compile both release platforms concurrently on one builder.
 ARG TARGETARCH
+# Checkout timestamps can predate a persistent cache. Refresh the two crate
+# roots so a changed context cannot reuse an older service binary.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=tt-scrap-target-${TARGETARCH},target=/src/target,sharing=locked \
+    touch src/lib.rs src/main.rs && \
     cargo build --locked --release --bin tt-scrap && \
     install -Dm755 target/release/tt-scrap /out/tt-scrap
 

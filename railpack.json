@@ -23,6 +23,7 @@
         { "local": true, "include": ["Cargo.toml", "Cargo.lock", "LICENSE.md", "src", "data", "openapi.json"] }
       ],
       "commands": [
+        { "cmd": "touch src/lib.rs src/main.rs" },
         { "cmd": "cargo build --locked --release --bin tt-scrap" },
         { "cmd": "install -m755 target/release/tt-scrap out" }
       ]

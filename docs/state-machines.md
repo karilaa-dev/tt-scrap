@@ -96,7 +96,7 @@ Only a failed `not_started`, `uncommitted` or `rejected` outcome permits a dupli
 
 ## Verification and release
 
-[CI](../.github/workflows/ci.yml) runs the offline Rust suite, a static deployment settings check and separate Docker and Railpack builds. Smoke tests run the packaged executable with networking disabled and expect the missing-key validation error. [Publishing](../.github/workflows/publish.yml) calls the same verification for its commit. Only the gated publish job receives package-write permission. PostgreSQL tests are explicitly ignored in the default suite and refuse GitHub Actions.
+[CI](../.github/workflows/ci.yml) runs the offline Rust suite, a static deployment settings check and separate Docker and Railpack builds. Both build paths refresh the application crate roots before compiling against cached dependencies. The [image check](../.github/check-image.sh) runs with networking disabled, expects the missing-key validation error and verifies the embedded OpenAPI document against the checkout. [Publishing](../.github/workflows/publish.yml) calls the same verification for its commit. Only the gated publish job receives package-write permission. PostgreSQL tests are explicitly ignored in the default suite and refuse GitHub Actions.
 
 | Change | Fastest useful check |
 | --- | --- |
