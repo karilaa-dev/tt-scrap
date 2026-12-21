@@ -395,7 +395,7 @@ impl Drop for Lease {
 impl Lease {
     pub async fn open(
         &self,
-        mut url: Url,
+        url: Url,
         headers: &HeaderMap,
         wait: Duration,
     ) -> Result<MediaResponse> {
@@ -411,26 +411,8 @@ impl Lease {
             }
         }
         clean.insert("user-agent", ua.parse().unwrap());
-        for _ in 0..10 {
-            if !net::check_media_url(&url, true).await {
-                return Err(Error::upstream("Invalid Instagram media URL"));
-            }
-            let res = tokio::time::timeout(
-                wait,
-                self.account
-                    .media
-                    .send(|c| c.get(url.clone()).headers(clean.clone())),
-            )
-            .await??;
-            if !matches!(res.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-                return Ok(res.into());
-            }
-            let location = net::header(res.headers(), "location");
-            if location.is_empty() {
-                return Err(Error::network());
-            }
-            url = url.join(location).map_err(|_| Error::network())?;
-        }
-        Err(Error::network())
+        crate::media::redirects::Policy::Instagram
+            .fetch(&self.account.media, url, &clean, wait, 10)
+            .await
     }
 }

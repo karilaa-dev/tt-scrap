@@ -11,6 +11,7 @@ use axum::{
 };
 use bytes::Bytes;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::mpsc;
 
 pub fn fixture(dl: &Downloader, url: &str, kind: Kind) -> Arc<Source> {
     let batch = dl.service.assets.batch(Route::Legacy);
@@ -571,6 +572,7 @@ async fn stream_shared_enforces_subscriber_retry_ledgers_and_clears_failed_buffe
     let src_retry = fixture(&dl, &format!("{}/flaky", server.url), Kind::Video);
     let (tx2, mut rx2) = mpsc::unbounded_channel();
     let dl_task = dl.clone();
+    let retry_for_follower = src_retry.clone();
     let op_task = op1.clone();
     let shared_task =
         tokio::spawn(async move { dl_task.stream_shared(src_retry, 0, &op_task, &tx2).await });
@@ -581,6 +583,15 @@ async fn stream_shared_enforces_subscriber_retry_ledgers_and_clears_failed_buffe
         .unwrap()
         .expect("expected first-generation buffer announcement");
     assert!(dl.store.used() >= stale.size);
+
+    // Join on the last attempt. Deliberately don't poll this subscriber again
+    // until after the leader succeeds, so the winning snapshot races eviction.
+    let (follower_tx, mut follower_rx) = mpsc::unbounded_channel();
+    let exhausted = budgeted_op(10_000, 3);
+    let follower = dl.stream_shared(retry_for_follower, 0, &exhausted, &follower_tx);
+    tokio::pin!(follower);
+    assert!(futures_util::poll!(&mut follower).is_pending());
+    assert!(follower_rx.try_recv().unwrap().data.same(&stale.data));
     first_attempt_gate.notify_one();
 
     let (done, hold) = timeout(Duration::from_secs(5), shared_task)
@@ -590,6 +601,8 @@ async fn stream_shared_enforces_subscriber_retry_ledgers_and_clears_failed_buffe
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(stale.data.failed());
+    assert_eq!(follower.await.err().unwrap().code, "upstream_network_error");
+    assert!(follower_rx.try_recv().is_err());
     drop((stale, rx2));
     let used_with_hold = dl.store.used();
     assert!(

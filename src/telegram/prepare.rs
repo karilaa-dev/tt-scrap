@@ -164,7 +164,7 @@ impl Telegram {
                     .buffer_unordered(self.dl.service.cfg.preparation)
                     .try_collect::<Vec<_>>()
                     .await;
-                if let Some(done) = batch.complete(result, op) {
+                if let std::ops::ControlFlow::Break(done) = batch.complete(result, op) {
                     break done?;
                 }
             };

@@ -24,6 +24,7 @@ struct Members {
 
 pub(crate) struct SharedGroup {
     members: Mutex<Members>,
+    budgeted: bool,
     changed: Arc<Notify>,
     on_retry: Box<dyn Fn() + Send + Sync>,
 }
@@ -31,16 +32,19 @@ pub(crate) struct SharedGroup {
 impl SharedGroup {
     pub(crate) fn new(
         changed: Arc<Notify>,
+        budgeted: bool,
         on_retry: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             members: Mutex::default(),
+            budgeted,
             changed,
             on_retry: Box::new(on_retry),
         })
     }
 
     pub(crate) fn join(&self, op: Operation) -> u64 {
+        debug_assert_eq!(op.is_budgeted(), self.budgeted);
         let mut members = self.members.lock();
         members.next_id += 1;
         let id = members.next_id;
@@ -60,11 +64,9 @@ impl SharedGroup {
     }
 
     pub(super) fn has_budgeted(&self) -> bool {
-        self.members
-            .lock()
-            .by_id
-            .values()
-            .any(|sub| matches!(sub, Subscriber::Active(op) if op.is_budgeted()))
+        // Budget class is part of the transfer key. Avoid a group lock on
+        // every header and idle deadline.
+        self.budgeted
     }
 
     pub(super) fn may_retry(&self, err: Option<&Error>) -> bool {

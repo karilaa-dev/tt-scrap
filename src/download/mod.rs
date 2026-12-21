@@ -2,14 +2,15 @@
 //! Additional byte ranges borrow idle slots only, never queuing behind a
 //! download which may itself be waiting for a free connection.
 mod ranges;
+mod shared;
 use crate::{
     Error, Result,
     cache::Gate,
     identity, instagram,
-    media::{self, MediaFile},
+    media::{self, MediaFile, redirects::Policy},
     model::{Kind, Route, Source},
     net::{self, MediaResponse},
-    operation::{Operation, SharedGroup},
+    operation::Operation,
     platform::Service,
     spool::{Store, Writer},
     tiktok::{client::classify_media_response, failure, session::is_app_host_name},
@@ -20,88 +21,35 @@ use reqwest::{
     header::{HeaderMap, HeaderValue},
 };
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+pub use shared::SharedHold;
+use std::{collections::HashMap, ops::ControlFlow, sync::Arc, time::Duration};
 use tokio::{
-    sync::{
-        Notify,
-        mpsc::{self, UnboundedSender},
-    },
-    time::{Instant, sleep, timeout, timeout_at},
+    sync::mpsc::UnboundedSender,
+    time::{Instant, sleep, timeout},
 };
-use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 const FIRST_PART: u64 = 1 << 20;
 const WEAK_ETAG_TTL: Duration = Duration::from_secs(600);
 const WEAK_ETAG_CAP: usize = 128;
 
-type SharedKey = (Uuid, u64, bool);
-
-#[derive(Default)]
-struct SharedProgress {
-    shared: bool,
-    started: Option<MediaFile>,
-    generation: u64,
-    done: Option<Result<Downloaded>>,
+#[derive(Clone, Copy)]
+enum Output<'a> {
+    Buffered,
+    Stream(&'a UnboundedSender<MediaFile>),
+    Shared(&'a shared::SharedDownload),
 }
 
-struct SharedDownload {
-    key: SharedKey,
-    progress: Arc<Mutex<SharedProgress>>,
-    changed: Arc<Notify>,
-    group: Arc<SharedGroup>,
-    cancel: CancellationToken,
-}
-
-impl SharedDownload {
-    fn new(key: SharedKey) -> Arc<Self> {
-        let progress = Arc::new(Mutex::new(SharedProgress::default()));
-        let changed = Arc::new(Notify::new());
-        let progress_retry = progress.clone();
-        let group = SharedGroup::new(changed.clone(), move || {
-            progress_retry.lock().started = None;
-        });
-        Arc::new(Self {
-            key,
-            progress,
-            changed,
-            group,
-            cancel: CancellationToken::new(),
-        })
+impl Output<'_> {
+    fn streamed(self) -> bool {
+        !matches!(self, Self::Buffered)
     }
-}
-
-struct InFlightSlot {
-    shared: Arc<SharedDownload>,
-    subscribers: usize,
-}
-
-/// Keeps a shared download alive in `Downloader::in_flight` while the caller
-/// finishes streaming its Telegram upload. Dropping the final hold removes the
-/// entry and cancels the background download if it is still running.
-pub struct SharedHold {
-    dl: Arc<Downloader>,
-    entry: Option<Arc<SharedDownload>>,
-    sub_id: Option<u64>,
-}
-
-impl Drop for SharedHold {
-    fn drop(&mut self) {
-        let Some(entry) = self.entry.take() else {
-            return;
-        };
-        if let Some(id) = self.sub_id.take() {
-            entry.group.leave(id);
-        }
-        let mut map = self.dl.in_flight.lock();
-        if let Some(slot) = map.get_mut(&entry.key)
-            && Arc::ptr_eq(&slot.shared, &entry)
-        {
-            slot.subscribers = slot.subscribers.saturating_sub(1);
-            if slot.subscribers == 0 {
-                map.remove(&entry.key);
-                entry.cancel.cancel();
+    fn announce(self, file: MediaFile) {
+        match self {
+            Self::Buffered => {}
+            Self::Stream(tx) => {
+                let _ = tx.send(file);
             }
+            Self::Shared(transfer) => transfer.announce(file),
         }
     }
 }
@@ -112,7 +60,7 @@ pub struct Downloader {
     gate: Gate,
     direct: net::Transport,
     weak_etag_hosts: Mutex<HashMap<String, Instant>>,
-    in_flight: Mutex<HashMap<SharedKey, InFlightSlot>>,
+    in_flight: shared::Registry,
 }
 enum Binding {
     TikTok(identity::Lease),
@@ -126,12 +74,19 @@ enum Binding {
     Instagram(instagram::Lease),
     Direct,
 }
+enum Pass {
+    Initial,
+    Recovered,
+}
+
 pub struct Batch<'a> {
     dl: &'a Downloader,
     route: Arc<Route>,
     binding: Binding,
+    pass: Pass,
+    // Concurrent album items report the last required identity failure,
+    // even if another item finishes with a different error.
     recovery: Mutex<Option<Error>>,
-    retried: bool,
 }
 #[derive(Clone)]
 pub struct Downloaded {
@@ -142,9 +97,8 @@ pub struct Downloaded {
 }
 
 fn needs_tiktok_lease(urls: &[String]) -> bool {
-    urls.iter().any(|raw| {
-        Url::parse(raw).is_err_and(|_| true) || Url::parse(raw).is_ok_and(|u| is_app_host_name(&u))
-    })
+    urls.iter()
+        .any(|raw| Url::parse(raw).as_ref().map_or(true, is_app_host_name))
 }
 
 fn limit(a: u64, b: u64) -> u64 {
@@ -215,20 +169,7 @@ impl Downloader {
         }
     }
     pub async fn batch(&self, route: Arc<Route>) -> Result<Batch<'_>> {
-        let binding = match &*route {
-            Route::TikTok { identity, .. } => {
-                Binding::TikTok(self.service.tt.acquire(Some(identity)).await?)
-            }
-            Route::Instagram(id) => Binding::Instagram(self.service.ig.media(id).await?),
-            Route::Legacy => Binding::Direct,
-        };
-        Ok(Batch {
-            dl: self,
-            route,
-            binding,
-            recovery: Mutex::new(None),
-            retried: false,
-        })
+        self.batch_for_sources(route, &[]).await
     }
 
     /// Acquire a transfer batch for a known set of sources. When every TikTok
@@ -269,253 +210,33 @@ impl Downloader {
             dl: self,
             route,
             binding,
+            pass: Pass::Initial,
             recovery: Mutex::new(None),
-            retried: false,
         })
     }
 
     pub async fn asset(&self, source: &Source, op: &Operation) -> Result<Downloaded> {
+        self.download(source, op, 0, true, Output::Buffered).await
+    }
+
+    async fn download(
+        &self,
+        source: &Source,
+        op: &Operation,
+        maximum: u64,
+        checksum: bool,
+        output: Output<'_>,
+    ) -> Result<Downloaded> {
         let mut batch = self
             .batch_for_sources(source.route.clone(), &[source])
             .await?;
         loop {
-            let result = batch.transfer(source, op, 0, true, None).await;
-            if let Some(done) = batch.complete(result, op) {
+            let result = batch
+                .transfer_to(source, op, maximum, checksum, output)
+                .await;
+            if let ControlFlow::Break(done) = batch.complete(result, op) {
                 return done;
             }
-        }
-    }
-
-    /// Coalesce concurrent streamed Telegram downloads of the same asset onto a
-    /// single upstream fetch and shared `spool::Buffer`. If a late caller cannot
-    /// share because sole-consumer MP4 reclamation already discarded chunks, it
-    /// transparently falls back to an independent transfer.
-    pub async fn stream_shared(
-        self: &Arc<Self>,
-        source: Arc<Source>,
-        maximum: u64,
-        op: &Operation,
-        started: &UnboundedSender<MediaFile>,
-    ) -> Result<(Downloaded, SharedHold)> {
-        if op.expired() {
-            return Err(Error::timeout());
-        }
-        let effective_max = limit(maximum, self.service.cfg.max_bytes);
-        let key: SharedKey = (source.asset.asset_id, effective_max, op.is_budgeted());
-        enum Join {
-            Joined(Arc<SharedDownload>, Option<u64>),
-            Leader(Arc<SharedDownload>, u64),
-            Fallback,
-        }
-        let join = {
-            let mut map = self.in_flight.lock();
-            if let Some(slot) = map.get_mut(&key) {
-                let mut p = slot.shared.progress.lock();
-                if matches!(p.done, Some(Err(_))) {
-                    drop(p);
-                    let entry = SharedDownload::new(key);
-                    let sub_id = entry.group.join(op.clone());
-                    *slot = InFlightSlot {
-                        shared: entry.clone(),
-                        subscribers: 1,
-                    };
-                    Join::Leader(entry, sub_id)
-                } else {
-                    let can_share = match (&p.done, &p.started) {
-                        (Some(Ok(done)), _) => done.file.data.try_share(),
-                        (_, Some(file)) => file.data.try_share(),
-                        _ => true,
-                    };
-                    if can_share {
-                        p.shared = true;
-                        slot.subscribers += 1;
-                        let sub_id = p.done.is_none().then(|| slot.shared.group.join(op.clone()));
-                        Join::Joined(slot.shared.clone(), sub_id)
-                    } else {
-                        Join::Fallback
-                    }
-                }
-            } else {
-                let entry = SharedDownload::new(key);
-                let sub_id = entry.group.join(op.clone());
-                map.insert(
-                    key,
-                    InFlightSlot {
-                        shared: entry.clone(),
-                        subscribers: 1,
-                    },
-                );
-                Join::Leader(entry, sub_id)
-            }
-        };
-
-        let (entry, sub_id) = match join {
-            Join::Joined(e, sub_id) => (e, sub_id),
-            Join::Leader(e, sub_id) => {
-                let dl = self.clone();
-                let entry_task = e.clone();
-                let source_task = source.clone();
-                tokio::spawn(async move {
-                    struct TaskCleanup {
-                        dl: Arc<Downloader>,
-                        entry: Arc<SharedDownload>,
-                        finished: bool,
-                    }
-                    impl Drop for TaskCleanup {
-                        fn drop(&mut self) {
-                            if !self.finished {
-                                {
-                                    let mut map = self.dl.in_flight.lock();
-                                    if map
-                                        .get(&self.entry.key)
-                                        .is_some_and(|s| Arc::ptr_eq(&s.shared, &self.entry))
-                                    {
-                                        map.remove(&self.entry.key);
-                                    }
-                                }
-                                let mut p = self.entry.progress.lock();
-                                p.started = None;
-                                if p.done.is_none() {
-                                    p.done = Some(Err(Error::network()));
-                                }
-                                drop(p);
-                                self.entry.changed.notify_waiters();
-                            }
-                        }
-                    }
-                    let mut cleanup = TaskCleanup {
-                        dl: dl.clone(),
-                        entry: entry_task.clone(),
-                        finished: false,
-                    };
-                    let (tx, mut rx) = mpsc::unbounded_channel::<MediaFile>();
-                    let entry_fwd = entry_task.clone();
-                    let forward = async move {
-                        while let Some(file) = rx.recv().await {
-                            let mut p = entry_fwd.progress.lock();
-                            if p.shared {
-                                let _ = file.data.try_share();
-                            }
-                            p.generation += 1;
-                            p.started = Some(file);
-                            drop(p);
-                            entry_fwd.changed.notify_waiters();
-                        }
-                    };
-                    let dl_fetch = dl.clone();
-                    let shared_op = Operation::shared(entry_task.group.clone());
-                    let fetch = async move {
-                        let mut batch = dl_fetch
-                            .batch_for_sources(source_task.route.clone(), &[&source_task])
-                            .await?;
-                        let out = loop {
-                            let result = batch
-                                .transfer(&source_task, &shared_op, maximum, false, Some(&tx))
-                                .await;
-                            if let Some(done) = batch.complete(result, &shared_op) {
-                                break done;
-                            }
-                        };
-                        drop(tx);
-                        out
-                    };
-                    let result = tokio::select! {
-                        biased;
-                        _ = entry_task.cancel.cancelled() => Err(Error::network()),
-                        res = async {
-                            let (res, ()) = tokio::join!(fetch, forward);
-                            res
-                        } => res,
-                    };
-                    // `batch` (identity/account lease and transfer permit) has
-                    // already been dropped above before publishing `done`.
-                    if result.is_err() {
-                        let mut map = dl.in_flight.lock();
-                        if map
-                            .get(&entry_task.key)
-                            .is_some_and(|s| Arc::ptr_eq(&s.shared, &entry_task))
-                        {
-                            map.remove(&entry_task.key);
-                        }
-                    }
-                    {
-                        let mut p = entry_task.progress.lock();
-                        // Clear any earlier generation's buffer before
-                        // publishing completion so failed attempts never stay
-                        // resident through a successful upload.
-                        p.started = None;
-                        if let Ok(ref d) = result
-                            && p.shared
-                        {
-                            let _ = d.file.data.try_share();
-                        }
-                        p.done = Some(result);
-                    }
-                    cleanup.finished = true;
-                    entry_task.changed.notify_waiters();
-                });
-                (e, Some(sub_id))
-            }
-            Join::Fallback => {
-                let mut batch = self
-                    .batch_for_sources(source.route.clone(), &[&source])
-                    .await?;
-                let done = loop {
-                    let result = batch
-                        .transfer(&source, op, maximum, false, Some(started))
-                        .await;
-                    if let Some(done) = batch.complete(result, op) {
-                        break done?;
-                    }
-                };
-                return Ok((
-                    done,
-                    SharedHold {
-                        dl: self.clone(),
-                        entry: None,
-                        sub_id: None,
-                    },
-                ));
-            }
-        };
-
-        let hold = SharedHold {
-            dl: self.clone(),
-            entry: Some(entry.clone()),
-            sub_id,
-        };
-        let default_deadline = Instant::now() + self.service.cfg.download_timeout;
-        let deadline = op
-            .deadline
-            .map_or(default_deadline, |d| d.min(default_deadline));
-        let mut seen_gen = 0u64;
-        loop {
-            let notified = entry.changed.notified();
-            let (next_file, next_gen, done) = {
-                let p = entry.progress.lock();
-                let f = (p.generation > seen_gen)
-                    .then(|| p.started.clone())
-                    .flatten();
-                (f, p.generation, p.done.clone())
-            };
-            // Check eviction AFTER taking the progress snapshot so a subscriber
-            // evicted before a retry started cannot slip through and receive a
-            // subsequent attempt's result.
-            if let Some(id) = hold.sub_id
-                && let Some(err) = entry.group.evicted_error(id)
-            {
-                return Err(failure::public(err));
-            }
-            if let Some(file) = next_file {
-                seen_gen = next_gen;
-                let _ = started.send(file);
-            }
-            if let Some(result) = done {
-                return result.map(|d| (d, hold));
-            }
-            timeout_at(deadline, notified)
-                .await
-                .map_err(|_| Error::timeout())?;
         }
     }
 
@@ -536,7 +257,7 @@ impl Downloader {
         };
         let mut headers = HeaderMap::with_capacity(3);
         headers.insert("accept-encoding", HeaderValue::from_static("identity"));
-        let (transport, is_tiktok, require_https_all) = match &*source.route {
+        let (transport, policy) = match &*source.route {
             Route::TikTok {
                 identity,
                 user_agent,
@@ -553,102 +274,63 @@ impl Downloader {
                     identity::MediaRoute::Proxy(t) => t,
                     identity::MediaRoute::Direct => self.direct.clone(),
                 };
-                (t, true, false)
+                (t, Policy::TikTokCdn)
             }
             Route::Instagram(id) => {
                 headers.insert("user-agent", HeaderValue::from_static(net::BROWSER));
                 let t = self.service.ig.media_transport(id)?;
-                (t, false, true)
+                (t, Policy::Instagram)
             }
             Route::Legacy => {
                 headers.insert("user-agent", HeaderValue::from_static(net::BROWSER));
-                (self.direct.clone(), false, false)
+                (self.direct.clone(), Policy::Legacy)
             }
         };
+        if cap == 0 {
+            return None;
+        }
+        let limits = BodyLimits {
+            maximum: cap as u64,
+            idle: wait,
+        };
         for raw in &source.urls {
-            let Ok(mut url) = Url::parse(raw) else {
+            let Ok(url) = Url::parse(raw) else {
                 continue;
             };
-            let mut seen_https = url.scheme() == "https";
-            let fetched = timeout(wait, async {
-                for hop in 0..5 {
-                    if url.scheme() == "https" {
-                        seen_https = true;
-                    }
-                    let https_only = require_https_all || (hop > 0 && (is_tiktok || seen_https));
-                    if !net::check_media_url(&url, https_only).await
-                        || (is_tiktok && is_app_host_name(&url))
-                    {
-                        return None;
-                    }
-                    let res = transport
-                        .send(|c| c.get(url.clone()).headers(headers.clone()))
-                        .await
-                        .ok()?;
-                    let status = res.status().as_u16();
-                    if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                        let loc = net::header(res.headers(), "location");
-                        if loc.is_empty() {
-                            return None;
-                        }
-                        url = url.join(loc).ok()?;
-                        continue;
-                    }
-                    if status != 200 {
-                        return None;
-                    }
-                    let mut media_res = MediaResponse::from(res);
-                    if media_res.length.is_some_and(|n| n > cap as u64) {
-                        return None;
-                    }
-                    let peek_len = media_res.length.unwrap_or(512).min(512) as usize;
-                    let prefix = media_res.peek(peek_len, wait).await.ok()?;
-                    if prefix.is_empty() {
-                        return None;
-                    }
-                    let mime = media::detect(prefix, Kind::Cover)?;
-                    let writer = self.store.open(media_res.length).await.ok()?;
-                    let mut offset = 0u64;
-                    let mut prefix_chunk =
-                        (!media_res.prefix.is_empty()).then_some(media_res.prefix);
-                    loop {
-                        let bytes = if let Some(b) = prefix_chunk.take() {
-                            b
-                        } else {
-                            let Some(b) = media_res.response.chunk().await.ok()? else {
-                                break;
-                            };
-                            b
-                        };
-                        let next = offset.checked_add(bytes.len() as u64)?;
-                        if next > cap as u64 || media_res.length.is_some_and(|n| next > n) {
-                            return None;
-                        }
-                        writer.write(offset, bytes).await.ok()?;
-                        offset = next;
-                    }
-                    if media_res.length.is_some_and(|n| offset != n) {
-                        return None;
-                    }
-                    let size = writer.seal().ok()?;
-                    if size == 0 {
-                        return None;
-                    }
-                    writer.verify().ok()?;
-                    return Some(MediaFile {
-                        size,
-                        data: writer.buffer.clone(),
-                        filename: media::filename(&source.asset.filename, mime),
-                        mime,
-                    });
+            let fetch = async {
+                let mut response = policy
+                    .fetch(&transport, url, &headers, wait, 5)
+                    .await
+                    .ok()?;
+                let end = response.length;
+                if response.response.status() != 200 || end.is_some_and(|n| n > limits.maximum) {
+                    return None;
                 }
-                None
-            })
-            .await
-            .ok()
-            .flatten();
-            if fetched.is_some() {
-                return fetched;
+                let prefix = response
+                    .peek(end.unwrap_or(512).min(512) as usize, wait)
+                    .await
+                    .ok()?;
+                let mime = media::detect(prefix, Kind::Cover)?;
+                let writer = self.store.open(end).await.ok()?;
+                let mut offset = 0;
+                limits
+                    .copy(&writer, response, &mut offset, end, None)
+                    .await
+                    .ok()?;
+                let size = writer.seal().ok()?;
+                if size == 0 {
+                    return None;
+                }
+                writer.verify().ok()?;
+                Some(MediaFile {
+                    size,
+                    data: writer.buffer.clone(),
+                    filename: media::filename(&source.asset.filename, mime),
+                    mime,
+                })
+            };
+            if let Ok(Some(file)) = timeout(wait, fetch).await {
+                return Some(file);
             }
         }
         None
@@ -656,19 +338,22 @@ impl Downloader {
 }
 
 impl Batch<'_> {
-    /// Release the lease on success or final failure. None asks the caller to
-    /// repeat the entire batch once on the same recovered TikTok identity.
-    pub(crate) fn complete<T>(&mut self, result: Result<T>, op: &Operation) -> Option<Result<T>> {
+    /// Continue repeats the entire batch once on the same recovered identity.
+    pub(crate) fn complete<T>(
+        &mut self,
+        result: Result<T>,
+        op: &Operation,
+    ) -> ControlFlow<Result<T>> {
         match &mut self.binding {
             Binding::TikTok(lease) => {
-                let recovery = self.recovery.lock().take();
+                let recovery = self.recovery.get_mut().take();
                 let error = recovery.as_ref().or_else(|| result.as_ref().err());
-                if !self.retried
+                if matches!(self.pass, Pass::Initial)
                     && let Some(e) = error
                     && lease.recover(e, op)
                 {
-                    self.retried = true;
-                    return None;
+                    self.pass = Pass::Recovered;
+                    return ControlFlow::Continue(());
                 }
                 lease.finish(error);
             }
@@ -685,7 +370,7 @@ impl Batch<'_> {
             }
             _ => {}
         }
-        Some(result.map_err(failure::public))
+        ControlFlow::Break(result.map_err(failure::public))
     }
     pub async fn transfer(
         &self,
@@ -694,6 +379,24 @@ impl Batch<'_> {
         maximum: u64,
         checksum: bool,
         started: Option<&UnboundedSender<MediaFile>>,
+    ) -> Result<Downloaded> {
+        self.transfer_to(
+            source,
+            op,
+            maximum,
+            checksum,
+            started.map_or(Output::Buffered, Output::Stream),
+        )
+        .await
+    }
+
+    async fn transfer_to(
+        &self,
+        source: &Source,
+        op: &Operation,
+        maximum: u64,
+        checksum: bool,
+        output: Output<'_>,
     ) -> Result<Downloaded> {
         if !Arc::ptr_eq(&source.route, &self.route)
             && !matches!(
@@ -711,9 +414,12 @@ impl Batch<'_> {
             batch: self,
             op,
             source,
-            maximum: limit(maximum, cfg.max_bytes),
+            limits: BodyLimits {
+                maximum: limit(maximum, cfg.max_bytes),
+                idle: op.stall_limit(cfg.idle_timeout),
+            },
             checksum,
-            started,
+            output,
         };
         let outcome = timeout(cfg.download_timeout, transfer.run()).await?;
         if op.required()
@@ -729,9 +435,9 @@ struct Transfer<'a> {
     batch: &'a Batch<'a>,
     op: &'a Operation,
     source: &'a Source,
-    maximum: u64,
+    limits: BodyLimits,
     checksum: bool,
-    started: Option<&'a UnboundedSender<MediaFile>>,
+    output: Output<'a>,
 }
 impl Transfer<'_> {
     async fn run(&self) -> Result<Downloaded> {
@@ -797,7 +503,7 @@ impl Transfer<'_> {
         if let Some(tag) = etag {
             h.insert("if-range", tag.parse().map_err(|_| Error::network())?);
         }
-        let mut url = Url::parse(source).map_err(|_| invalid("Media URL is invalid"))?;
+        let url = Url::parse(source).map_err(|_| invalid("Media URL is invalid"))?;
         match &self.batch.binding {
             Binding::TikTok(lease) => {
                 if let Route::TikTok { referer, .. } = &*self.source.route {
@@ -817,54 +523,15 @@ impl Transfer<'_> {
                 if let Ok(v) = referer.parse() {
                     h.insert("referer", v);
                 }
-                for hop in 0..10 {
-                    let https_only = hop > 0;
-                    if !net::check_media_url(&url, https_only).await || is_app_host_name(&url) {
-                        return Err(Error::new("invalid_media_url", "Media URL is invalid", 502));
-                    }
-                    let res = timeout(
-                        wait,
-                        transport.send(|c| c.get(url.clone()).headers(h.clone())),
-                    )
-                    .await??;
-                    if !matches!(res.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-                        return classify_media_response(res.into(), idle).await;
-                    }
-                    let loc = net::header(res.headers(), "location");
-                    if loc.is_empty() {
-                        return Err(Error::network());
-                    }
-                    url = url.join(loc).map_err(|_| Error::network())?;
-                }
-                Err(Error::network())
+                let response = Policy::TikTokCdn
+                    .fetch(transport, url, &h, wait, 10)
+                    .await?;
+                classify_media_response(response, idle).await
             }
             Binding::Instagram(lease) => lease.open(url, &h, wait).await,
             Binding::Direct => {
                 h.insert("user-agent", HeaderValue::from_static(net::BROWSER));
-                let mut seen_https = url.scheme() == "https";
-                for hop in 0..10 {
-                    if url.scheme() == "https" {
-                        seen_https = true;
-                    }
-                    let https_only = hop > 0 && seen_https;
-                    if !net::check_media_url(&url, https_only).await {
-                        return Err(invalid("Media URL is invalid"));
-                    }
-                    let res = timeout(
-                        wait,
-                        dl.direct.send(|c| c.get(url.clone()).headers(h.clone())),
-                    )
-                    .await??;
-                    if !matches!(res.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-                        return Ok(res.into());
-                    }
-                    let loc = net::header(res.headers(), "location");
-                    if loc.is_empty() {
-                        return Err(Error::network());
-                    }
-                    url = url.join(loc).map_err(|_| Error::network())?;
-                }
-                Err(Error::network())
+                Policy::Legacy.fetch(&dl.direct, url, &h, wait, 10).await
             }
         }
     }
@@ -874,50 +541,12 @@ impl Transfer<'_> {
         // Streamed Telegram uploads consume bytes sequentially from byte 0;
         // skipping Range probing avoids weak/missing-ETag double fetches and
         // mid-stream 1 MiB stall gaps on cold connections.
-        let ranged = self.started.is_none()
+        let ranged = !self.output.streamed()
             && cfg.parts > 1
             && !matches!(self.source.asset.kind, Kind::Cover | Kind::Thumbnail)
             && self.batch.dl.ranged_allowed(source);
-        let mut response = self
-            .open(source, ranged.then_some((0, FIRST_PART)), None)
-            .await?;
-        let mut bounds = None;
-        if response.response.status() == 206 && ranged {
-            let (from, end, total) = ranges::bounds(&response)?;
-            if from != 0 {
-                return Err(ranges::invalid_range());
-            }
-            if self.maximum > 0 && total > self.maximum {
-                return Err(too_large());
-            }
-            if total > end {
-                if let Some(tag) = ranges::strong_etag(&response) {
-                    bounds = Some((end, total, tag.to_owned()));
-                } else {
-                    // A weak or missing validator makes parallel assembly unsafe.
-                    self.batch
-                        .dl
-                        .record_weak_etag(source, response.response.url());
-                    drop(response);
-                    response = self.open(source, None, None).await?;
-                    if response.response.status() != 200 {
-                        return Err(invalid("Media download returned an unsuccessful response"));
-                    }
-                }
-            } else {
-                bounds = Some((end, total, String::new()));
-            }
-        }
-        let (end, total) = if let Some((end, total, _)) = bounds.as_ref() {
-            (Some(*end), Some(*total))
-        } else if response.response.status() == 200 {
-            (response.length, response.length)
-        } else {
-            return Err(invalid("Media download returned an unsuccessful response"));
-        };
-        if self.maximum > 0 && total.is_some_and(|n| n > self.maximum) {
-            return Err(too_large());
-        }
+        let (mut response, plan) = self.begin(source, ranged).await?;
+        let (end, total) = plan.lengths();
         let prefix = response
             .peek(
                 end.unwrap_or(512).min(512) as usize,
@@ -934,7 +563,7 @@ impl Transfer<'_> {
             return Err(invalid("Upstream video is not MP4"));
         }
         let writer = self.batch.dl.store.open(total).await?;
-        if asset.kind == Kind::Video && self.started.is_some() && total.is_some() {
+        if asset.kind == Kind::Video && self.output.streamed() && total.is_some() {
             writer.enable_mp4_streaming();
         }
         let file = |size| MediaFile {
@@ -943,20 +572,19 @@ impl Transfer<'_> {
             mime,
             size,
         };
-        if let Some(tx) = self.started
+        if self.output.streamed()
             && let Some(n) = total
         {
-            let _ = tx.send(file(n));
+            self.output.announce(file(n));
         }
-        let digest = if let Some((end, total, tag)) = bounds
-            && end < total
-        {
+        let digest = if let ranges::Plan::Parallel { end, total, tag } = plan {
             self.ranges(&writer, response, source, tag, end, total)
                 .await?
         } else {
             let mut hash = self.checksum.then(Sha256::new);
             let mut offset = 0;
-            self.copy(&writer, response, &mut offset, end, hash.as_mut())
+            self.limits
+                .copy(&writer, response, &mut offset, end, hash.as_mut())
                 .await?;
             hash
         };
@@ -977,7 +605,14 @@ impl Transfer<'_> {
             sha256: digest.map(|d| hex::encode(d.finalize())),
         })
     }
+}
 
+struct BodyLimits {
+    maximum: u64,
+    idle: Duration,
+}
+
+impl BodyLimits {
     async fn copy(
         &self,
         writer: &Writer,
@@ -986,13 +621,12 @@ impl Transfer<'_> {
         end: Option<u64>,
         mut hash: Option<&mut Sha256>,
     ) -> Result<()> {
-        let idle = self.op.stall_limit(self.batch.dl.service.cfg.idle_timeout);
         let mut prefix = (!res.prefix.is_empty()).then_some(res.prefix);
         loop {
             let bytes = if let Some(b) = prefix.take() {
                 b
             } else {
-                let Some(b) = timeout(idle, res.response.chunk()).await?? else {
+                let Some(b) = timeout(self.idle, res.response.chunk()).await?? else {
                     break;
                 };
                 b
