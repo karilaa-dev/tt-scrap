@@ -88,6 +88,31 @@ impl Assets {
     pub fn get_id(&self, id: Uuid) -> Result<Arc<Source>> {
         self.items.get(&id).ok_or_else(Error::missing_asset)
     }
+    fn live<'a>(&self, assets: impl Iterator<Item = &'a Arc<Asset>>) -> bool {
+        self.items.contains_all(assets.map(|asset| &asset.asset_id))
+    }
+
+    pub(crate) fn music_live(&self, music: &Music) -> bool {
+        self.live(music.assets())
+    }
+
+    pub(crate) fn post_live(&self, post: &Post) -> bool {
+        let common = post
+            .cover
+            .iter()
+            .chain(post.music.iter().flat_map(|music| music.assets()));
+        match &post.details {
+            Details::TikTok { media } => self.live(common.chain(media)),
+            Details::Instagram { media, .. } => self.live(
+                common.chain(
+                    media
+                        .iter()
+                        .flat_map(|item| std::iter::once(&item.asset).chain(&item.thumbnail)),
+                ),
+            ),
+        }
+    }
+
     pub fn batch(&self, route: Route) -> Batch<'_> {
         let now = Instant::now();
         Batch {
@@ -165,6 +190,12 @@ pub struct Music {
     pub duration_seconds: i64,
     pub cover: Option<Arc<Asset>>,
     pub audio: Option<Arc<Asset>>,
+}
+
+impl Music {
+    fn assets(&self) -> impl Iterator<Item = &Arc<Asset>> {
+        self.audio.iter().chain(&self.cover)
+    }
 }
 
 #[derive(Serialize, Debug)]

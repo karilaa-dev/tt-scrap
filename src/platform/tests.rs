@@ -31,7 +31,9 @@ async fn tiktok_registration_and_shared_music_metadata() {
             }
         }
     })).await;
-    let s = test_support::service(crate::Config::fixture(), &server.url).await;
+    let mut cfg = crate::Config::fixture();
+    cfg.cache_max = 100;
+    let s = test_support::service(cfg, &server.url).await;
     let op = Operation::default();
     let url = "https://www.tiktok.com/@name/video/1234567890123456789";
     let alias = format!("{url}?alias=1");
@@ -54,6 +56,27 @@ async fn tiktok_registration_and_shared_music_metadata() {
     let refreshed = s.tiktok(url, true, &op).await.unwrap();
     assert_ne!(first.post.extraction_id, refreshed.post.extraction_id);
     assert_eq!(count.load(Ordering::SeqCst), 2);
+
+    // Evict the assets independently of the metadata. Aliases should join
+    // the same refresh and publish only the usable replacement.
+    let unrelated = s.assets.batch(Route::Legacy);
+    for _ in 0..100 {
+        unrelated.register(
+            vec!["https://cdn.example/a".into()],
+            crate::model::Kind::Image,
+            "a.jpg".into(),
+            0,
+            0,
+        );
+    }
+    assert!(!s.assets.post_live(&refreshed.post));
+    let (a, b) = tokio::join!(s.tiktok(url, false, &op), s.tiktok(&alias, false, &op));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(Arc::ptr_eq(&a.post, &b.post));
+    assert!(s.assets.post_live(&a.post));
+    assert_ne!(a.post.extraction_id, refreshed.post.extraction_id);
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert!(s.get(&a.post.extraction_id.to_string(), false).is_ok());
     test_support::close(&s).await;
 }
 
