@@ -77,36 +77,55 @@ fn invalid(name: &str) -> String {
 
 impl Config {
     pub fn load() -> Result<Self, String> {
-        let mut vars = HashMap::new();
+        let mut file = HashMap::new();
         if Path::new(".env").exists() {
             // Avoid modifying process-wide environment in a multithreaded runtime.
             for row in dotenvy::from_path_iter(".env").map_err(|_| "cannot open .env")? {
                 let (k, v) = row.map_err(|_| "cannot parse .env")?;
-                vars.insert(k.to_ascii_uppercase(), v);
+                file.insert(k.to_ascii_uppercase(), v);
             }
         }
-        vars.extend(std::env::vars_os().filter_map(|(k, v)| {
-            Some((
-                k.into_string().ok()?.to_ascii_uppercase(),
-                v.into_string().ok()?,
-            ))
-        }));
-        Self::parse(&vars)
+        let vars = std::env::vars_os()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.into_string().ok()?.to_ascii_uppercase(),
+                    v.into_string().ok()?,
+                ))
+            })
+            .collect();
+        Self::parse_with_defaults(&vars, &file)
     }
 
     pub fn parse(vars: &HashMap<String, String>) -> Result<Self, String> {
-        let get = |name: &str, default: &str| {
-            vars.get(name)
-                .cloned()
-                .unwrap_or_else(|| default.to_owned())
+        Self::parse_with_defaults(vars, &HashMap::new())
+    }
+
+    fn parse_with_defaults(
+        vars: &HashMap<String, String>,
+        file: &HashMap<String, String>,
+    ) -> Result<Self, String> {
+        // An explicit process override (including an empty token) beats either spelling in .env.
+        let lookup = |name: &str| {
+            let legacy = match name {
+                "BOT_TOKEN" => Some("TELEGRAM_BOT_TOKEN"),
+                "SCRAP_DB_SCHEMA" => Some("DB_SCHEMA"),
+                _ => None,
+            };
+            [vars, file].into_iter().find_map(|source| {
+                source
+                    .get(name)
+                    .or_else(|| legacy.and_then(|key| source.get(key)))
+            })
         };
+        let get =
+            |name: &str, default: &str| lookup(name).cloned().unwrap_or_else(|| default.to_owned());
         let flag = |name: &str| match get(name, "").to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Ok(true),
             "false" | "0" | "no" | "off" | "" => Ok(false),
             _ => Err(invalid(name)),
         };
         let count = |name: &str, default: usize, min: usize, max: usize| {
-            let Some(v) = vars.get(name) else {
+            let Some(v) = lookup(name) else {
                 return Ok(default);
             };
             v.parse::<usize>()
@@ -115,8 +134,7 @@ impl Config {
                 .ok_or_else(|| invalid(name))
         };
         let seconds = |name: &str, default: f64, min: f64, max: f64| {
-            let n = vars
-                .get(name)
+            let n = lookup(name)
                 .map(|v| v.parse::<f64>())
                 .transpose()
                 .map_err(|_| invalid(name))?
@@ -135,14 +153,14 @@ impl Config {
         if db_url.trim().is_empty() {
             return Err(invalid("DB_URL"));
         }
-        let schema = get("DB_SCHEMA", "public");
+        let schema = get("SCRAP_DB_SCHEMA", "public");
         if !(1..=63).contains(&schema.len())
             || !schema
                 .bytes()
                 .enumerate()
                 .all(|(i, b)| b == b'_' || b.is_ascii_lowercase() || i > 0 && b.is_ascii_digit())
         {
-            return Err(invalid("DB_SCHEMA"));
+            return Err(invalid("SCRAP_DB_SCHEMA"));
         }
         let session_id = get("TIKTOK_SESSION_ID", "");
         if !session_id
@@ -239,7 +257,7 @@ impl Config {
             ig_attempts: count("INSTAGRAM_MAX_ATTEMPTS", 3, 1, 10)?,
             legacy_timeout: seconds("INSTAGRAM_REQUEST_TIMEOUT_SECONDS", 3., 0.001, 60.)?,
             ig_retry_delay: seconds("INSTAGRAM_RETRY_DELAY_SECONDS", 0.1, 0., 30.)?,
-            bot_token: get("TELEGRAM_BOT_TOKEN", ""),
+            bot_token: get("BOT_TOKEN", "").trim().to_owned(),
             pipelines: count("TELEGRAM_PIPELINE_CONCURRENCY", 32, 1, 1024)?,
             uploads: count("TELEGRAM_UPLOAD_CONCURRENCY", 32, 1, 256)?,
             preparation: count("TELEGRAM_PREPARATION_CONCURRENCY", 32, 1, 64)?,
@@ -272,6 +290,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_names_and_legacy_overrides_respect_source_precedence() {
+        let file = HashMap::from([
+            ("DB_URL".into(), "postgresql://localhost/test".into()),
+            ("TT_SCRAP_API_KEY".into(), "fixture-api-key-only".into()),
+            ("BOT_TOKEN".into(), "123:file".into()),
+            ("SCRAP_DB_SCHEMA".into(), "file_schema".into()),
+            ("PORT".into(), "9000".into()),
+            ("DOWNLOAD_IDLE_TIMEOUT_SECONDS".into(), "5".into()),
+        ]);
+        let mut vars = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN".into(), "123:legacy".into()),
+            ("DB_SCHEMA".into(), "legacy_schema".into()),
+        ]);
+        let cfg = Config::parse_with_defaults(&vars, &file).unwrap();
+        assert_eq!(cfg.bot_token, "123:legacy");
+        assert_eq!(cfg.schema, "legacy_schema");
+        assert_eq!(cfg.port, 9000);
+        assert_eq!(cfg.idle_timeout, Duration::from_secs(5));
+
+        vars.insert("BOT_TOKEN".into(), " 123:shared ".into());
+        vars.insert("SCRAP_DB_SCHEMA".into(), "shared".into());
+        let cfg = Config::parse_with_defaults(&vars, &file).unwrap();
+        assert_eq!(cfg.bot_token, "123:shared");
+        assert_eq!(cfg.schema, "shared");
+        vars.insert("BOT_TOKEN".into(), "".into());
+        assert!(
+            Config::parse_with_defaults(&vars, &file)
+                .unwrap()
+                .bot_token
+                .is_empty()
+        );
+        vars.insert("SCRAP_DB_SCHEMA".into(), "bad-name".into());
+        assert_eq!(
+            Config::parse_with_defaults(&vars, &file).err(),
+            Some(invalid("SCRAP_DB_SCHEMA"))
+        );
+    }
+
+    #[test]
     fn ranges_and_secrets() {
         let mut vars = HashMap::from([
             ("DB_URL".into(), "postgresql://localhost/test".into()),
@@ -280,7 +337,7 @@ mod tests {
         for (name, bad) in [
             ("TIKTOK_SESSION_ID", "secret; sid_tt=value"),
             ("TIKTOK_SESSION_ID", "x\r\ny"),
-            ("DB_SCHEMA", "bad-name"),
+            ("SCRAP_DB_SCHEMA", "bad-name"),
             ("DOWNLOAD_IDLE_TIMEOUT_SECONDS", "NaN"),
             ("DOWNLOAD_HEADER_TIMEOUT_SECONDS", "0"),
             ("TELEGRAM_API_BASE_URL", "https://x/?val=secret"),

@@ -88,7 +88,7 @@ async fn restart_retains_prepared_pool_and_releases_ownership() {
             let mut c = command(tmp.path());
             c.env("PORT", &port)
                 .env("DB_URL", &db_url)
-                .env("DB_SCHEMA", &schema)
+                .env("SCRAP_DB_SCHEMA", &schema)
                 .env("TT_SCRAP_API_KEY", "test-key-never-log")
                 .env("RAPIDAPI_KEY", "test-rapid-never-log")
                 .env("TEMP_DIR", tmp.path().join("media"))
