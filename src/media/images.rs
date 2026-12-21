@@ -2,11 +2,7 @@
 //! Both admission permits move into the job, so cancellation cannot release
 //! capacity while a codec is still holding its working memory.
 use super::{MediaFile, detect, filename};
-use crate::{
-    Config, Error, Result,
-    model::Kind,
-    spool::{Buffer, Reader, ReadyMemory},
-};
+use crate::{Config, Error, Result, model::Kind, spool::Buffer};
 use fast_image_resize::{
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
     images::{Image, ImageRef},
@@ -18,7 +14,7 @@ use image::{
 use std::{
     borrow::Cow,
     cell::RefCell,
-    io::{BufReader, Cursor, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom},
     sync::Arc,
 };
 use tokio::sync::Semaphore;
@@ -86,14 +82,26 @@ impl Processor {
         // For contiguous in-memory non-HEIF images, header inspection is
         // zero-copy and touches only a few hundred bytes; multi-segment and
         // disk-backed inputs stream headers via BufReader without copying.
-        let (slot, file, info) = match file.data.memory()? {
-            Some(mem) if !is_heif_prefix(&mem) && mem.as_single_slice().is_some() => {
-                let slice = mem.as_single_slice().unwrap();
-                let info = Info::read_memory(slice, file.size, mode)?;
-                (slot, file, info)
-            }
-            _ => tokio::task::spawn_blocking(move || {
-                let info = Info::read(&file, mode)?;
+        let in_memory = if let Some(mem) = file.data.memory()?
+            && let Some(bytes) = mem.as_single_slice()
+            && !is_heif(detect(bytes, Kind::Image))
+        {
+            let prefix = &bytes[..bytes.len().min(32)];
+            Some(Info::inspect(Cursor::new(bytes), prefix, file.size, mode)?)
+        } else {
+            None
+        };
+        let (slot, file, info) = match in_memory {
+            Some(info) => (slot, file, info),
+            None => tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(file.data.reader()?);
+                let mut prefix = [0; 32];
+                let n = file.size.min(prefix.len() as u64) as usize;
+                // A spool reader may stop at any segment boundary, even in
+                // the middle of the image signature.
+                reader.read_exact(&mut prefix[..n]).map_err(|_| invalid())?;
+                reader.rewind().map_err(|_| invalid())?;
+                let info = Info::inspect(reader, &prefix[..n], file.size, mode)?;
                 Ok::<_, Error>((slot, file, info))
             })
             .await
@@ -124,69 +132,29 @@ impl Processor {
     }
 }
 
-fn is_heif_prefix(mem: &ReadyMemory) -> bool {
-    let mut prefix = [0u8; 12];
-    let n = mem.len().min(12) as usize;
-    if n < 12 || !mem.read_exact_at(0, &mut prefix) {
-        return false;
-    }
-    &prefix[4..8] == b"ftyp"
-        && matches!(
-            &prefix[8..12],
-            b"avif"
-                | b"avis"
-                | b"heic"
-                | b"heix"
-                | b"hevc"
-                | b"hevx"
-                | b"heim"
-                | b"heis"
-                | b"mif1"
-                | b"msf1"
-        )
+fn is_heif(mime: Option<&str>) -> bool {
+    matches!(mime, Some("image/heic" | "image/heif" | "image/avif"))
+}
+
+#[derive(Clone, Copy)]
+enum Codec {
+    Heif,
+    Raster(ImageFormat),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Output {
+    Original,
+    Jpeg,
 }
 
 struct Info {
     width: u32,
     height: u32,
     mime: &'static str,
-    format: Option<ImageFormat>,
-    pass: bool,
+    codec: Codec,
+    output: Output,
     cost: u64,
-}
-
-fn jpeg_dimensions_slice(data: &[u8]) -> Option<(u32, u32, bool)> {
-    let mut i = 2usize;
-    for _ in 0..1024 {
-        let mut marker = [*data.get(i)?, *data.get(i + 1)?];
-        i += 2;
-        if marker[0] != 255 {
-            return None;
-        }
-        while marker[1] == 255 {
-            marker[1] = *data.get(i)?;
-            i += 1;
-        }
-        if matches!(marker[1], 0xd9 | 0xda) {
-            return None;
-        }
-        let len_bytes = data.get(i..i + 2)?;
-        i += 2;
-        let length = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]).checked_sub(2)?);
-        if matches!(marker[1], 0xc0..=0xc2) {
-            if length < 5 {
-                return None;
-            }
-            let body = data.get(i..i + 5)?;
-            return Some((
-                u16::from_be_bytes([body[3], body[4]]).into(),
-                u16::from_be_bytes([body[1], body[2]]).into(),
-                marker[1] == 0xc2,
-            ));
-        }
-        i = i.checked_add(length)?;
-    }
-    None
 }
 
 fn jpeg_dimensions(input: &mut (impl Read + Seek)) -> Option<(u32, u32, bool)> {
@@ -231,20 +199,10 @@ fn limits(max: u64) -> Limits {
     limits
 }
 
-fn image_reader(reader: Reader, format: ImageFormat, max: u64) -> ImageReader<BufReader<Reader>> {
-    let mut input = ImageReader::with_format(BufReader::new(reader), format);
+fn image_reader<R: BufRead + Seek>(reader: R, format: ImageFormat, max: u64) -> ImageReader<R> {
+    let mut input = ImageReader::with_format(reader, format);
     input.limits(limits(max));
     input
-}
-
-struct HeaderMeta<'a> {
-    width: u32,
-    height: u32,
-    mime: &'static str,
-    format: Option<ImageFormat>,
-    native: bool,
-    progressive: bool,
-    prefix: &'a [u8],
 }
 
 enum Decoded {
@@ -254,16 +212,51 @@ enum Decoded {
 }
 
 impl Info {
-    fn build(meta: HeaderMeta<'_>, size: u64, mode: Mode) -> Result<Self> {
-        let HeaderMeta {
-            width,
-            height,
-            mime,
-            format,
-            native,
-            progressive,
-            prefix,
-        } = meta;
+    fn inspect<R: BufRead + Seek>(
+        mut reader: R,
+        prefix: &[u8],
+        size: u64,
+        mode: Mode,
+    ) -> Result<Self> {
+        let mime = detect(prefix, Kind::Image)
+            .filter(|s| s.starts_with("image/"))
+            .ok_or_else(invalid)?;
+        let codec = if is_heif(Some(mime)) {
+            Codec::Heif
+        } else {
+            Codec::Raster(image::guess_format(prefix).map_err(|_| invalid())?)
+        };
+        let mut native = false;
+        let mut progressive = false;
+        let (width, height) = match codec {
+            Codec::Heif => {
+                let info = heifer::read_info_reader(reader).map_err(|_| invalid())?;
+                if !info.has_primary_image {
+                    return Err(invalid());
+                }
+                (info.width, info.height)
+            }
+            Codec::Raster(ImageFormat::Jpeg) => {
+                let (w, h, p) = jpeg_dimensions(&mut reader).ok_or_else(invalid)?;
+                native = true;
+                progressive = p;
+                (w, h)
+            }
+            Codec::Raster(ImageFormat::Png) => {
+                let decoder = image::codecs::png::PngDecoder::new(reader).map_err(|_| invalid())?;
+                native = !decoder.is_apng().map_err(|_| invalid())?;
+                decoder.dimensions()
+            }
+            Codec::Raster(ImageFormat::WebP) => {
+                let decoder =
+                    image::codecs::webp::WebPDecoder::new(reader).map_err(|_| invalid())?;
+                native = !decoder.has_animation();
+                decoder.dimensions()
+            }
+            Codec::Raster(f) => image_reader(reader, f, MAX_PIXELS * 8)
+                .into_dimensions()
+                .map_err(|_| invalid())?,
+        };
         let pixels = u64::from(width) * u64::from(height);
         if pixels == 0 || pixels > MAX_PIXELS {
             return Err(invalid());
@@ -298,114 +291,10 @@ impl Info {
             width,
             height,
             mime,
-            format,
-            pass,
+            codec,
+            output: if pass { Output::Original } else { Output::Jpeg },
             cost,
         })
-    }
-
-    fn read_memory(slice: &[u8], size: u64, mode: Mode) -> Result<Self> {
-        let n = slice.len().min(32);
-        let prefix = &slice[..n];
-        let mime = detect(prefix, Kind::Image)
-            .filter(|s| s.starts_with("image/"))
-            .ok_or_else(invalid)?;
-        let format = image::guess_format(prefix).map_err(|_| invalid())?;
-        let mut native = matches!(mime, "image/jpeg" | "image/png" | "image/webp");
-        let mut progressive = false;
-        let (width, height) = match format {
-            ImageFormat::Jpeg => {
-                let (w, h, p) = jpeg_dimensions_slice(slice).ok_or_else(invalid)?;
-                progressive = p;
-                (w, h)
-            }
-            ImageFormat::Png => {
-                let decoder = image::codecs::png::PngDecoder::new(Cursor::new(slice))
-                    .map_err(|_| invalid())?;
-                native = !decoder.is_apng().map_err(|_| invalid())?;
-                decoder.dimensions()
-            }
-            ImageFormat::WebP => {
-                let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(slice))
-                    .map_err(|_| invalid())?;
-                native = !decoder.has_animation();
-                decoder.dimensions()
-            }
-            f => {
-                let mut reader = ImageReader::with_format(Cursor::new(slice), f);
-                reader.limits(limits(MAX_PIXELS * 8));
-                reader.into_dimensions().map_err(|_| invalid())?
-            }
-        };
-        Self::build(
-            HeaderMeta {
-                width,
-                height,
-                mime,
-                format: Some(format),
-                native,
-                progressive,
-                prefix,
-            },
-            size,
-            mode,
-        )
-    }
-
-    fn read(file: &MediaFile, mode: Mode) -> Result<Self> {
-        let mut r = BufReader::new(file.data.reader()?);
-        let mut prefix = [0; 32];
-        let n = r.read(&mut prefix).map_err(|_| invalid())?;
-        let mime = detect(&prefix[..n], Kind::Image)
-            .filter(|s| s.starts_with("image/"))
-            .ok_or_else(invalid)?;
-        r.rewind().map_err(|_| invalid())?;
-        let mut native = matches!(mime, "image/jpeg" | "image/png" | "image/webp");
-        let mut progressive = false;
-        let format = match mime {
-            "image/heic" | "image/heif" | "image/avif" => None,
-            _ => Some(image::guess_format(&prefix[..n]).map_err(|_| invalid())?),
-        };
-        let (width, height) = match format {
-            None => {
-                let info = heifer::read_info_reader(r).map_err(|_| invalid())?;
-                if !info.has_primary_image {
-                    return Err(invalid());
-                }
-                (info.width, info.height)
-            }
-            Some(ImageFormat::Jpeg) => {
-                let (w, h, p) = jpeg_dimensions(&mut r).ok_or_else(invalid)?;
-                progressive = p;
-                (w, h)
-            }
-            Some(ImageFormat::Png) => {
-                let decoder = image::codecs::png::PngDecoder::new(r).map_err(|_| invalid())?;
-                native = !decoder.is_apng().map_err(|_| invalid())?;
-                decoder.dimensions()
-            }
-            Some(ImageFormat::WebP) => {
-                let decoder = image::codecs::webp::WebPDecoder::new(r).map_err(|_| invalid())?;
-                native = !decoder.has_animation();
-                decoder.dimensions()
-            }
-            Some(f) => image_reader(file.data.reader()?, f, MAX_PIXELS * 8)
-                .into_dimensions()
-                .map_err(|_| invalid())?,
-        };
-        Self::build(
-            HeaderMeta {
-                width,
-                height,
-                mime,
-                format,
-                native,
-                progressive,
-                prefix: &prefix[..n],
-            },
-            file.size,
-            mode,
-        )
     }
 
     /// Direct zero-copy zune-jpeg path: single header parse, zero read_to_end
@@ -442,7 +331,7 @@ impl Info {
         if decoder.dimensions() != Some((self.width as usize, self.height as usize)) {
             return Err(invalid());
         }
-        if self.pass {
+        if self.output == Output::Original {
             decoder.decode().map_err(|_| invalid())?;
             return Ok(Decoded::VerifiedPass);
         }
@@ -510,10 +399,10 @@ impl Info {
     }
 
     fn decode(&self, data: &Buffer, mode: Mode) -> Result<Decoded> {
-        if self.format == Some(ImageFormat::Jpeg) {
+        if matches!(self.codec, Codec::Raster(ImageFormat::Jpeg)) {
             return self.decode_jpeg(data, mode);
         }
-        let Some(format) = self.format else {
+        let Codec::Raster(format) = self.codec else {
             let reader = data.reader()?;
             let options = heifer::Options::new()
                 .with_max_threads(1)
@@ -532,35 +421,24 @@ impl Info {
         if let Some(mem) = data.memory()?
             && let Some(slice) = mem.as_single_slice()
         {
-            let mut reader = ImageReader::with_format(Cursor::new(slice), format);
-            reader.limits(limits(self.cost.max(1 << 20)));
-            let mut decoder = reader.into_decoder().map_err(|_| invalid())?;
-            if decoder.dimensions() != (self.width, self.height) {
-                return Err(invalid());
-            }
-            let orientation = if self.pass {
-                None
-            } else {
-                decoder.orientation().ok()
-            };
-            let mut image = DynamicImage::from_decoder(decoder).map_err(|_| invalid())?;
-            if let Some(orientation) = orientation {
-                image.apply_orientation(orientation);
-            }
-            return Ok(Decoded::Dynamic(image));
+            return self.decode_raster(Cursor::new(slice), format);
         }
-        let reader = data.reader()?;
+        self.decode_raster(BufReader::new(data.reader()?), format)
+    }
+
+    fn decode_raster<R: BufRead + Seek>(&self, reader: R, format: ImageFormat) -> Result<Decoded> {
         let mut decoder = image_reader(reader, format, self.cost.max(1 << 20))
             .into_decoder()
             .map_err(|_| invalid())?;
         if decoder.dimensions() != (self.width, self.height) {
             return Err(invalid());
         }
-        let orientation = if self.pass {
-            None
-        } else {
-            decoder.orientation().ok()
-        };
+        if self.output == Output::Original {
+            // Still decode the full image before returning the original bytes.
+            DynamicImage::from_decoder(decoder).map_err(|_| invalid())?;
+            return Ok(Decoded::VerifiedPass);
+        }
+        let orientation = decoder.orientation().ok();
         let mut image = DynamicImage::from_decoder(decoder).map_err(|_| invalid())?;
         if let Some(orientation) = orientation {
             image.apply_orientation(orientation);
@@ -671,13 +549,12 @@ fn convert(
     if cancel.is_cancelled() {
         return Err(Error::timeout());
     }
-    if info.pass {
-        file.filename = filename(&file.filename, info.mime);
-        file.mime = info.mime;
-        return Ok(file);
-    }
     let mut rgb = match decoded {
-        Decoded::VerifiedPass => unreachable!(),
+        Decoded::VerifiedPass => {
+            file.filename = filename(&file.filename, info.mime);
+            file.mime = info.mime;
+            return Ok(file);
+        }
         Decoded::Rgb { image, target } => finish_rgb(image, target, mode)?,
         Decoded::Dynamic(image) => {
             let target = output_size(image.width(), image.height(), mode);

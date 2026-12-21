@@ -109,6 +109,48 @@ async fn fitting_photos_keep_exact_bytes_and_documents_retain_full_dimensions() 
 }
 
 #[tokio::test]
+async fn fragmented_signature_and_whole_image_follow_the_same_output_policy() {
+    let cfg = Config::fixture();
+    let store = Store::new(&cfg);
+    let processor = Processor::new(&cfg);
+    let bytes = bytes::Bytes::from(png(16, 12));
+    let writer = store.open(Some(bytes.len() as u64)).await.unwrap();
+    // Out-of-order writes force distinct segments across the PNG signature.
+    writer.write(1, bytes.slice(1..)).await.unwrap();
+    writer.write(0, bytes.slice(..1)).await.unwrap();
+    writer.seal().unwrap();
+    writer.verify().unwrap();
+    let mut split = file(bytes.clone());
+    split.data = writer.buffer.clone();
+    assert!(
+        split
+            .data
+            .memory()
+            .unwrap()
+            .unwrap()
+            .as_single_slice()
+            .is_none()
+    );
+    for mode in [Mode::Photo, Mode::Document, Mode::Thumbnail] {
+        let whole = processor.prepare(file(bytes.clone()), mode).await.unwrap();
+        let segmented = processor.prepare(split.clone(), mode).await.unwrap();
+        assert_eq!((whole.mime, whole.size), (segmented.mime, segmented.size));
+        assert_eq!(
+            whole.data.chunk(0, whole.size as usize).await.unwrap(),
+            segmented
+                .data
+                .chunk(0, segmented.size as usize)
+                .await
+                .unwrap()
+        );
+        if mode == Mode::Photo {
+            assert!(segmented.data.same(&split.data));
+            assert_eq!(segmented.mime, "image/png");
+        }
+    }
+}
+
+#[tokio::test]
 async fn corrupt_images_and_cancelled_waiters_release_permits() {
     let mut cfg = Config::fixture();
     cfg.image_workers = 1;
