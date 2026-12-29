@@ -456,24 +456,51 @@ async fn budgeted_stalled_proxy_leaves_time_for_a_second_route() {
         }
     }))
     .await;
+    assert_budgeted_failover(&[&stalled.url, &good.url], "2500").await;
+
+    // A previous failure must not prevent reserving time for a third, untried route.
+    let bad = Server::new(Router::new().fallback(|| async { StatusCode::BAD_GATEWAY })).await;
+    assert_budgeted_failover(&[&bad.url, &stalled.url, &good.url], "2500").await;
+}
+
+#[tokio::test]
+async fn budgeted_lookup_does_not_interrupt_a_working_route_to_retry_a_failed_one() {
+    let bad = Server::new(Router::new().fallback(|| async { StatusCode::BAD_GATEWAY })).await;
+    let slow = Server::new(Router::new().fallback(|r: Request| async move {
+        if r.method() == "POST" {
+            Json(json!({"guest_token": "22"}))
+        } else {
+            sleep(Duration::from_secs(4)).await;
+            Json(json!({"data": {"tweetResult": {"result": x_post("123")}}}))
+        }
+    }))
+    .await;
+    assert_budgeted_failover(&[&bad.url, &slow.url], "15000").await;
+}
+
+async fn assert_budgeted_failover(routes: &[&str], budget_ms: &str) {
     let mut cfg = Config::fixture();
-    cfg.info_attempts = 2;
+    cfg.info_attempts = 3;
     cfg.x_timeout = Duration::from_secs(15);
     let cfg = Arc::new(cfg);
-    let pool = identity::Pool::fixture_proxies(cfg.clone(), &[&stalled.url, &good.url]);
+    let pool = identity::Pool::fixture_proxies(cfg.clone(), routes);
     let client = Client::new(&pool);
     let mut headers = axum::http::HeaderMap::new();
-    headers.insert("x-tt-operation-budget-ms", "2500".parse().unwrap());
+    headers.insert("x-tt-operation-budget-ms", budget_ms.parse().unwrap());
     let op = Operation::parse(&headers, "/v1/extractions", Instant::now()).unwrap();
     let mut events = op.observe();
     let (route, _) =
         tokio::time::timeout_at(op.deadline.unwrap(), client.detail(&pool, &cfg, "123", &op))
             .await
-            .expect("the first proxy exhausted the entire operation budget")
+            .expect("a proxy exhausted the entire operation budget")
             .unwrap();
-    assert_eq!(route, 1);
+    assert_eq!(route, routes.len() - 1);
     assert_eq!(events.try_recv().unwrap().stage, "admission");
-    assert_eq!(events.try_recv().unwrap().stage, "extraction");
+    for attempt in 2..=routes.len() {
+        let retry = events.try_recv().unwrap();
+        assert_eq!(retry.stage, "extraction");
+        assert_eq!(usize::from(retry.attempt), attempt);
+    }
     assert!(events.try_recv().is_err());
     assert!(pool.close().await);
 }

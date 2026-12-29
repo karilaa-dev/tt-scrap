@@ -192,13 +192,14 @@ impl Client {
         // this request used, even if other requests have since rotated it.
         let mut start = self.next.fetch_add(1, Ordering::Relaxed);
         let (mut index, mut http) = self.select(pool, start)?;
+        let mut failed_routes = Vec::new();
         for attempt in 0..cfg.info_attempts {
             if attempt > 0 && !op.retry_with_error("extraction", Some(&last)) {
                 break;
             }
             let session = &self.sessions[index];
-            // Leave time for failover even on requests with less than the
-            // usual stall limit left. Recheck route health after a failure.
+            // A failed proxy can still be retried if this lookup fails, but
+            // never cut a working lookup short just to revisit that proxy.
             let mut wait = cfg.x_timeout;
             if let Some(deadline) = op.deadline
                 && attempt + 1 < cfg.info_attempts
@@ -206,7 +207,7 @@ impl Client {
                 && op.may_retry()
                 && self
                     .select(pool, index + 1)
-                    .is_ok_and(|(next, _)| next != index)
+                    .is_ok_and(|(next, _)| next != index && !failed_routes.contains(&next))
             {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 wait = op.stall_limit(wait).min(remaining / 2);
@@ -219,6 +220,7 @@ impl Client {
             if attempt + 1 == cfg.info_attempts || !last.retryable() || !op.check_may_retry(&last) {
                 break;
             }
+            failed_routes.push(index);
             start = index + 1;
             let (next_index, next_http) = match self.select(pool, start) {
                 Ok(route) => route,
