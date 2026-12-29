@@ -30,6 +30,34 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## FxEmbed
+
+The X client adapts the anonymous web query, feature flags and post parsing
+from [FxEmbed](https://github.com/FxEmbed/FxEmbed/tree/6ba9076067fa202353bd6168145b7455dc8a0a24).
+The service contacts X and its media CDN directly through its own transports.
+
+The MIT License (MIT)
+
+Copyright (c) 2022-2026 dangered wolf and FxEmbed contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ## Rust dependencies
 
 The [locked dependency list](Cargo.lock) records the exact crate versions. The HTTP stack uses Tokio, Axum, Hyper, reqwest and rustls. Media processing uses image, heifer, fast_image_resize and jpeg-encoder. This software is based in part on the work of the Independent JPEG Group. The WebP test fixture includes its [license](tests/fixtures/media/static.webp.LICENSE).

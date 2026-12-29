@@ -2,7 +2,7 @@ use crate::{
     Error, Result,
     model::{Asset, Details, Kind, Post, Source},
     operation::Operation,
-    platform::Service,
+    platform::{Service, resolve::Platform},
     validation::{self, Delivery, Fields, Selector, TelegramRequest},
 };
 use serde_json::{Value, json};
@@ -15,11 +15,11 @@ pub(super) struct Item {
 pub(super) struct Plan {
     pub items: Vec<Item>,
     pub fields: Fields,
-    pub instagram: bool,
+    pub mixed_media: bool,
     pub document: bool,
 }
 
-fn allowed(key: &str, kind: Kind, document: bool, album: bool, instagram: bool) -> bool {
+fn allowed(key: &str, kind: Kind, document: bool, album: bool, mixed_media: bool) -> bool {
     match key {
         "allow_paid_broadcast"
         | "business_connection_id"
@@ -30,22 +30,22 @@ fn allowed(key: &str, kind: Kind, document: bool, album: bool, instagram: bool) 
         | "message_thread_id"
         | "protect_content"
         | "reply_parameters" => true,
-        "caption" | "caption_entities" | "parse_mode" => !album || instagram,
+        "caption" | "caption_entities" | "parse_mode" => !album || mixed_media,
         "callback_query_id" | "receiver_user_id" | "reply_markup" | "suggested_post_parameters" => {
             !album
         }
-        "disable_content_type_detection" => document && (!album || instagram),
+        "disable_content_type_detection" => document && (!album || mixed_media),
         _ if document => !validation::known(key),
         "has_spoiler" | "show_caption_above_media" => {
             if album {
-                instagram
+                mixed_media
             } else {
                 matches!(kind, Kind::Video | Kind::Image)
             }
         }
         "start_timestamp" | "supports_streaming" => {
             if album {
-                instagram
+                mixed_media
             } else {
                 kind == Kind::Video
             }
@@ -62,12 +62,12 @@ fn parameters(
     kind: Kind,
     document: bool,
     album: bool,
-    instagram: bool,
+    mixed_media: bool,
     defaults: Value,
 ) -> Result<Fields> {
     let invalid = fields
         .iter()
-        .filter(|(key, v)| !v.is_null() && !allowed(key, kind, document, album, instagram))
+        .filter(|(key, v)| !v.is_null() && !allowed(key, kind, document, album, mixed_media))
         .map(|(k, _)| k.as_str())
         .collect::<Vec<_>>();
     if !invalid.is_empty() {
@@ -93,7 +93,7 @@ impl Plan {
     pub async fn resolve(
         s: &Service,
         request: TelegramRequest,
-        instagram: bool,
+        platform: Platform,
         op: &Operation,
     ) -> Result<Self> {
         let TelegramRequest {
@@ -103,9 +103,8 @@ impl Plan {
             parameters: fields,
         } = request;
         let post = match &source {
-            Selector::Url(raw) if instagram => Some(s.instagram(raw, refresh).await?.post),
-            Selector::Url(raw) => Some(s.tiktok(raw, refresh, op).await?.post),
-            Selector::Extraction(id) => Some(s.get(id, instagram)?),
+            Selector::Url(raw) => Some(s.extract(platform, raw, refresh, op).await?.post),
+            Selector::Extraction(id) => Some(s.get(id, platform)?),
             Selector::Video(_) => None,
         };
         if delivery == Delivery::Audio {
@@ -141,7 +140,7 @@ impl Plan {
                     cover: music.cover.clone(),
                 }],
                 fields,
-                instagram,
+                mixed_media: false,
                 document: false,
             });
         }
@@ -159,36 +158,32 @@ impl Plan {
         fields: Fields,
         document: bool,
     ) -> Result<Self> {
-        let instagram = matches!(post.details, Details::Instagram { .. });
+        let mixed_media = matches!(post.details, Details::Instagram { .. } | Details::X { .. });
         let items = match &post.details {
             Details::TikTok { media } => media
                 .iter()
                 .map(|asset| (asset, post.cover.clone()))
                 .collect::<Vec<_>>(),
-            Details::Instagram { media, .. } => media
+            Details::Instagram { media, .. } | Details::X { media, .. } => media
                 .iter()
                 .map(|m| (&m.asset, m.thumbnail.clone()))
                 .collect(),
         };
         let Some((first, _)) = items.first() else {
-            return Err(Error::upstream(if instagram {
-                "Instagram response contained no media"
-            } else {
-                "TikTok response contained no media"
-            }));
+            return Err(Error::upstream("Post contained no media"));
         };
         let album = items.len() > 1;
         let mut defaults = json!({});
-        if document && (!album || instagram) {
+        if document && (!album || mixed_media) {
             defaults["disable_content_type_detection"] = Value::Bool(true);
         }
         if !document && !album && first.kind == Kind::Video {
             defaults["supports_streaming"] = Value::Bool(true);
-            if !instagram {
+            if !mixed_media {
                 defaults["duration"] = json!(post.duration_seconds);
             }
         }
-        let fields = parameters(fields, first.kind, document, album, instagram, defaults)?;
+        let fields = parameters(fields, first.kind, document, album, mixed_media, defaults)?;
         let items = items
             .into_iter()
             .map(|(descriptor, cover)| {
@@ -201,7 +196,7 @@ impl Plan {
         Ok(Self {
             items,
             fields,
-            instagram,
+            mixed_media,
             document,
         })
     }

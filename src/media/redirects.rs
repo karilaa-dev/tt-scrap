@@ -14,6 +14,7 @@ pub(crate) enum Policy {
     Legacy,
     TikTokCdn,
     Instagram,
+    X,
 }
 
 impl Policy {
@@ -22,13 +23,14 @@ impl Policy {
             Self::Legacy => Error::new("upstream_network_error", "Media URL is invalid", 502),
             Self::TikTokCdn => Error::new("invalid_media_url", "Media URL is invalid", 502),
             Self::Instagram => Error::upstream("Invalid Instagram media URL"),
+            Self::X => Error::upstream("Invalid X media URL"),
         }
     }
 
     fn require_https_after(self, url: &Url) -> bool {
         match self {
             Self::Legacy => url.scheme() == "https",
-            Self::TikTokCdn | Self::Instagram => true,
+            Self::TikTokCdn | Self::Instagram | Self::X => true,
         }
     }
 
@@ -40,9 +42,10 @@ impl Policy {
         wait: Duration,
         requests: usize,
     ) -> Result<MediaResponse> {
-        let mut https_only = matches!(self, Self::Instagram);
+        let mut https_only = matches!(self, Self::Instagram | Self::X);
         for _ in 0..requests {
             if matches!(self, Self::TikTokCdn) && is_app_host_name(&url)
+                || matches!(self, Self::X) && !crate::x::media_url(&url)
                 || !net::check_media_url(&url, https_only).await
             {
                 return Err(self.invalid_url());
@@ -71,6 +74,29 @@ mod tests {
     use super::*;
     use crate::test_support::Server;
     use axum::{Router, http::StatusCode, response::Redirect};
+
+    #[tokio::test]
+    async fn x_validates_the_cdn_on_every_hop() {
+        let server = Server::new(Router::new().fallback(|uri: axum::http::Uri| async move {
+            match uri.path() {
+                "/offsite" => Redirect::temporary("https://example.org/a.jpg"),
+                "/downgrade" => Redirect::temporary("http://pbs.twimg.com/a.jpg"),
+                _ => panic!("redirect should be rejected before sending"),
+            }
+        }))
+        .await;
+        let mut proxy = Transport::open_media(&server.url, 1).unwrap();
+        proxy.mock_loopback_proxy();
+        for path in ["offsite", "downgrade"] {
+            let url = Url::parse(&format!("https://pbs.twimg.com/{path}")).unwrap();
+            let error = Policy::X
+                .fetch(&proxy, url, &HeaderMap::new(), Duration::from_secs(1), 3)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.message, "Invalid X media URL");
+        }
+    }
 
     #[tokio::test]
     async fn each_hop_preserves_the_platform_policy_and_request_cap() {

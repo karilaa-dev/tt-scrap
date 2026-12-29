@@ -215,15 +215,104 @@ pub struct InstagramLink {
 pub enum Platform {
     TikTok,
     Instagram,
+    X,
 }
 
-/// Detect whether an HTTPS URL targets TikTok or Instagram using the exact
-/// host rules enforced by each platform resolver.
+impl Platform {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TikTok => "tiktok",
+            Self::Instagram => "instagram",
+            Self::X => "x",
+        }
+    }
+}
+
+fn x_host(url: &Url) -> bool {
+    url.port().is_none()
+        && matches!(
+            host(url),
+            "x.com"
+                | "www.x.com"
+                | "mobile.x.com"
+                | "twitter.com"
+                | "www.twitter.com"
+                | "mobile.twitter.com"
+                | "m.twitter.com"
+        )
+}
+
+pub struct XLink<'a> {
+    pub id: &'a str,
+    pub index: Option<usize>,
+}
+
+fn parse_x_path(path: &str) -> Option<(&str, Option<usize>)> {
+    let trimmed = path.strip_prefix('/')?;
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let mut parts = trimmed.split('/');
+    let first = parts.next()?;
+    let second = parts.next()?;
+    let status = if first == "i" && second == "web" {
+        parts.next()?
+    } else if (1..=15).contains(&first.len())
+        && first
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        second
+    } else {
+        return None;
+    };
+    if !matches!(status, "status" | "statuses") {
+        return None;
+    }
+    let id = parts.next()?;
+    if !(1..=20).contains(&id.len())
+        || !matches!(id.as_bytes()[0], b'1'..=b'9')
+        || !id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let index = match (parts.next(), parts.next(), parts.next()) {
+        (None, None, None) => None,
+        (Some("photo" | "video"), Some(num), None)
+            if (1..=2).contains(&num.len())
+                && matches!(num.as_bytes()[0], b'1'..=b'9')
+                && num.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(num.parse::<usize>().ok()? - 1)
+        }
+        _ => return None,
+    };
+    Some((id, index))
+}
+
+/// X share URLs number attachments from one across the whole mixed album.
+/// The handle is only a hint. The returned post supplies the canonical author.
+pub fn x(raw: &str) -> Result<XLink<'_>> {
+    let raw = raw.trim();
+    let url = Url::parse(raw)
+        .ok()
+        .filter(|u| net::https(u) && x_host(u))
+        .ok_or_else(|| Error::link("Only HTTPS X or Twitter URLs are accepted"))?;
+    let path = input_path(raw);
+    let (id, index) = (path == url.path())
+        .then(|| parse_x_path(path))
+        .flatten()
+        .ok_or_else(|| Error::link("Unsupported X post URL"))?;
+    if id.parse::<u64>().is_err() {
+        return Err(Error::link("Invalid X post ID"));
+    }
+    Ok(XLink { id, index })
+}
+
+/// Detect an HTTPS platform using the host rules enforced by each resolver.
 pub fn detect(raw: &str) -> Result<Platform> {
     let u = Url::parse(raw.trim()).map_err(|_| Error::link("Unsupported URL"))?;
     if !net::https(&u) {
         return Err(Error::link(
-            "Only HTTPS TikTok or Instagram URLs are accepted",
+            "Only HTTPS TikTok, Instagram or X URLs are accepted",
         ));
     }
     let domain = host(&u);
@@ -234,9 +323,11 @@ pub fn detect(raw: &str) -> Result<Platform> {
         Ok(Platform::TikTok)
     } else if matches!(domain, "instagram.com" | "www.instagram.com") {
         Ok(Platform::Instagram)
+    } else if x_host(&u) {
+        Ok(Platform::X)
     } else {
         Err(Error::link(
-            "Only HTTPS TikTok or Instagram URLs are accepted",
+            "Only HTTPS TikTok, Instagram or X URLs are accepted",
         ))
     }
 }

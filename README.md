@@ -1,6 +1,6 @@
 # tt-scrap
 
-tt-scrap is a Rust service that extracts TikTok and Instagram media, serves authenticated downloads, and delivers media to Telegram.
+tt-scrap is a Rust service that extracts TikTok, Instagram and X (Twitter) media, serves authenticated downloads, and delivers media to Telegram.
 
 ## Run
 
@@ -27,11 +27,29 @@ Instagram uses the app backend by default. Mount a private session manifest or d
 
 ## API
 
-Open `/docs` or `/redoc` on the running service for interactive documentation. Send `Authorization: Bearer <TT_SCRAP_API_KEY>` on versioned API requests, including TikTok downloads from `media[].download_url` and Instagram downloads from `media[].asset.download_url`. The complete route and response reference is also available at `/openapi.json`. [OpenAPI schema](openapi.json)
+Open `/docs` or `/redoc` on the running service for interactive documentation. Send `Authorization: Bearer <TT_SCRAP_API_KEY>` on versioned API requests, including downloads. Use `media[].download_url` for TikTok and `media[].asset.download_url` for Instagram and X. The complete [OpenAPI schema](openapi.json) is also available at `/openapi.json`.
 
 Instagram posts can include music metadata and cover art. When that metadata is present, `music.audio` is always `null`. Clients should offer an audio download only when the extraction includes an audio asset. TikTok can supply one.
 
 Telegram albums can return HTTP 207 after partial delivery. A lost response after an upload commits can leave its outcome unknown. Check before resending. Clients that need a shared deadline and NDJSON progress can use the [TikTok operation protocol](docs/tiktok-operation.md).
+
+### X (Twitter)
+
+Use a public `https://x.com/<handle>/status/<id>` or `https://twitter.com/<handle>/status/<id>` URL. Links using `/i/status/<id>` and `/i/web/status/<id>` also work. The auto-detect routes accept X URLs and cached X extraction IDs.
+
+| POST route | Request and result |
+| --- | --- |
+| `/v1/x/extractions` | Send `{"url":"https://x.com/example/status/123"}` with a real post URL. The response includes `platform: "x"`, the post ID as a string, and the full ordered `media` array. Use `refresh: true` for fresh metadata. |
+| `/v1/x/downloads` | Send the URL and an optional zero-based `index`. Without an index, `/photo/2` or `/video/2` selects the second attachment across the whole album. Other links default to the first item. |
+| `/v1/x/telegram-deliveries` | Supply `source.url` or `source.extraction_id` and `telegram.chat_id`. Both `media` and `document` deliver the whole post in order. |
+
+The extractor selects original-size photos and progressive MP4 videos, including animated GIFs that X serves as MP4. It reads the post's own attachments, likes, views and reply count (`comments`). Missing counts are `null`. Views count the post, independently of video plays. Posts without attached media return `no_media`. Private or login-only posts are unavailable.
+
+The [X client](src/x/graphql.rs) uses X's anonymous web query, based on [FxEmbed](THIRD_PARTY_NOTICES.md#fxembed). It needs no third-party API key or X account. X can change this undocumented query. Update its operation ID, feature flags and field toggles together.
+
+X shares the saved proxy pool with TikTok. Each route has its own in-memory X guest session. Media and thumbnails stay on the route that fetched the post unless `PROXY_DATA_ONLY=true` sends CDN requests directly.
+
+`X_REQUEST_TIMEOUT_SECONDS` limits each metadata attempt, including guest activation. The default is 15 seconds. `VIDEO_INFO_MAX_RETRIES` limits the number of attempts. For operations with a deadline, the scraper also accounts for the next eligible proxy. If it is untried, the current attempt uses at most three seconds or half the remaining time, whichever is shorter. If it failed earlier in the same lookup, the scraper reserves a quarter of the remaining time, up to two seconds, for that retry.
 
 ## Identity lifecycle
 

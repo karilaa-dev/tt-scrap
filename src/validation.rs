@@ -1,5 +1,5 @@
 //! Input coercions shared by the HTTP handlers and the Telegram adapter.
-use crate::{Error, Result};
+use crate::{Error, Result, platform::resolve::Platform};
 use serde_json::{Map, Number, Value};
 use url::Url;
 
@@ -280,12 +280,12 @@ fn number(v: &Value) -> Result<Value> {
     ))
 }
 
-pub fn telegram(mut body: Fields, instagram: bool) -> Result<TelegramRequest> {
+pub fn telegram(mut body: Fields, platform: Platform) -> Result<TelegramRequest> {
     let refresh = refresh(&body)?;
     let delivery = match body.get("delivery").map(Value::as_str) {
         None | Some(Some("media")) => Delivery::Media,
         Some(Some("document")) => Delivery::Document,
-        Some(Some("audio")) if !instagram => Delivery::Audio,
+        Some(Some("audio")) if platform == Platform::TikTok => Delivery::Audio,
         _ => return Err(Error::invalid()),
     };
     let source = body
@@ -295,7 +295,7 @@ pub fn telegram(mut body: Fields, instagram: bool) -> Result<TelegramRequest> {
     let selected = match (
         !source["url"].is_null(),
         !source["extraction_id"].is_null(),
-        !instagram && !source["video_id"].is_null(),
+        !source["video_id"].is_null(),
     ) {
         (true, false, false) => Selector::Url(http_url(&source["url"])?),
         (false, true, false) if !refresh => Selector::Extraction(
@@ -396,11 +396,12 @@ mod tests {
     fn source_validation_and_field_coercion() {
         let request = json!({"source":{"video_id":"12345678901234567890"},"delivery":"audio",
             "telegram":{"chat_id":"@test","duration":"5.00","protect_content":"YES","custom":{"value":1}}});
-        let parse = |v: &Value, ig| telegram(v.as_object().unwrap().clone(), ig);
-        let parsed = parse(&request, false).unwrap();
+        let parse = |v: &Value, platform| telegram(v.as_object().unwrap().clone(), platform);
+        let parsed = parse(&request, Platform::TikTok).unwrap();
         assert_eq!(parsed.parameters["duration"], 5);
         assert_eq!(parsed.parameters["protect_content"], true);
-        assert!(parse(&request, true).is_err());
+        assert!(parse(&request, Platform::Instagram).is_err());
+        assert!(parse(&request, Platform::X).is_err());
         for (key, v) in [
             ("photo", Value::Null),
             ("caption", json!(2)),
@@ -410,7 +411,7 @@ mod tests {
         ] {
             let mut bad = request.clone();
             bad["telegram"][key] = v;
-            assert!(parse(&bad, false).is_err());
+            assert!(parse(&bad, Platform::TikTok).is_err());
         }
         assert_eq!(
             http_url(&json!(" HTTPS://WWW.TIKTOK.COM:443 ")).unwrap(),

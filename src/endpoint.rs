@@ -90,9 +90,11 @@ const ROUTES: &[(&str, Route<'static>)] = {
         ("/v1/extractions", Post(Extract(Auto))),
         ("/v1/tiktok/extractions", Post(Extract(Fixed(TikTok)))),
         ("/v1/instagram/extractions", Post(Extract(Fixed(Instagram)))),
+        ("/v1/x/extractions", Post(Extract(Fixed(X)))),
         ("/v1/downloads", Post(Download(Auto))),
         ("/v1/tiktok/downloads", Post(Download(Fixed(TikTok)))),
         ("/v1/instagram/downloads", Post(Download(Fixed(Instagram)))),
+        ("/v1/x/downloads", Post(Download(Fixed(X)))),
         ("/v1/telegram-deliveries", Post(Deliver(Auto))),
         (
             "/v1/tiktok/telegram-deliveries",
@@ -102,6 +104,7 @@ const ROUTES: &[(&str, Route<'static>)] = {
             "/v1/instagram/telegram-deliveries",
             Post(Deliver(Fixed(Instagram))),
         ),
+        ("/v1/x/telegram-deliveries", Post(Deliver(Fixed(X)))),
     ]
 };
 
