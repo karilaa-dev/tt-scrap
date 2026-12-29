@@ -274,6 +274,8 @@ pub type InstagramMedia = MediaItem;
 pub struct MediaItem {
     pub position: usize,
     pub media_type: Kind,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_animated_gif: bool,
     pub quality: Option<String>,
     pub width: Option<i64>,
     pub height: Option<i64>,

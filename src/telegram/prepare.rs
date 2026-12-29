@@ -1,6 +1,6 @@
 use super::{
     Telegram,
-    plan::{Item, Plan},
+    plan::{Item, Mode as DeliveryMode, Plan},
 };
 use crate::{
     Error, Result,
@@ -197,9 +197,14 @@ impl Telegram {
                 let lease = &batch;
                 let result = stream::iter(indices.iter().copied())
                     .map(|i| async move {
-                        self.prepare(lease, &plan.items[i], plan.document, op)
-                            .await
-                            .map(|v| (i, v))
+                        self.prepare(
+                            lease,
+                            &plan.items[i],
+                            plan.mode == DeliveryMode::Document,
+                            op,
+                        )
+                        .await
+                        .map(|v| (i, v))
                     })
                     .buffer_unordered(self.dl.service.cfg.preparation)
                     .try_collect::<Vec<_>>()

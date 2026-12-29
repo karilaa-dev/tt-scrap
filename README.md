@@ -43,7 +43,9 @@ Use a public `https://x.com/<handle>/status/<id>` or `https://twitter.com/<handl
 | `/v1/x/downloads` | Send the URL and an optional zero-based `index`. Without an index, `/photo/2` or `/video/2` selects the second attachment across the whole album. Other links default to the first item. |
 | `/v1/x/telegram-deliveries` | Supply `source.url` or `source.extraction_id` and `telegram.chat_id`. Both `media` and `document` deliver the whole post in order. |
 
-The extractor selects original-size photos and progressive MP4 videos, including animated GIFs that X serves as MP4. It reads the post's own attachments, likes, views and reply count (`comments`). Missing counts are `null`. Views count the post, independently of video plays. Posts without attached media return `no_media`. Private or login-only posts are unavailable.
+The extractor selects original-size photos and progressive MP4 videos, including animated GIFs that X serves as MP4. The extraction marks these videos with `is_animated_gif: true`. Telegram receives a standalone GIF as an animation in media mode and the complete MP4 file in document mode. GIFs in albums stay videos to preserve grouping.
+
+The extractor reads the post's own attachments, likes, views and reply count (`comments`). Missing counts are `null`. Views count the post, independently of video plays. Posts without attached media return `no_media`. Private or login-only posts are unavailable.
 
 The [X client](src/x/graphql.rs) uses X's anonymous web query, based on [FxEmbed](THIRD_PARTY_NOTICES.md#fxembed). It needs no third-party API key or X account. X can change this undocumented query. Update its operation ID, feature flags and field toggles together.
 

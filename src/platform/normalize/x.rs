@@ -266,7 +266,11 @@ fn normalize_tweet<T>(
     let entries = items
         .into_iter()
         .enumerate()
-        .map(|(i, item)| register_item(batch, id, carousel, i, item, &mut cover))
+        .map(|(i, item)| {
+            let mut entry = register_item(batch, id, carousel, i, item, &mut cover);
+            entry.is_animated_gif = media[i].kind == MediaType::AnimatedGif;
+            entry
+        })
         .collect::<Vec<_>>();
     let (content_type, width, height, duration_seconds) = if carousel {
         ("carousel", None, None, None)

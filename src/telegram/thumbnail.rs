@@ -301,6 +301,7 @@ mod tests {
                 media: vec![InstagramMedia {
                     position: 0,
                     media_type: Kind::Video,
+                    is_animated_gif: false,
                     quality: None,
                     width: Some(720),
                     height: Some(1280),

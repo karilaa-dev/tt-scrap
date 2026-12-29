@@ -815,6 +815,7 @@ fn register_item(
     MediaItem {
         position,
         media_type: item.kind,
+        is_animated_gif: false,
         quality: width.zip(height).map(|(w, h)| quality_string(w, h)),
         width,
         height,
@@ -942,6 +943,7 @@ pub fn legacy(batch: &Batch<'_>, id: &str, data: &Value) -> Result<Post> {
             InstagramMedia {
                 position,
                 media_type: kind,
+                is_animated_gif: false,
                 quality: nonempty(text(&item["quality"])),
                 width: None,
                 height: None,
