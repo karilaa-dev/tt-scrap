@@ -15,7 +15,11 @@ async fn post(app: &Router, path: &str, input: Value) -> (u16, HeaderMap, Bytes)
     .await
 }
 
-async fn proxy(r: Request, lookups: Arc<AtomicUsize>) -> Response {
+async fn proxy(
+    r: Request,
+    lookups: Arc<AtomicUsize>,
+    single: Option<Arc<tokio::sync::Notify>>,
+) -> Response {
     let host = r.uri().host().unwrap();
     assert_eq!(r.headers()["user-agent"], crate::net::BROWSER);
     assert!(!r.headers().contains_key("cookie"));
@@ -36,7 +40,14 @@ async fn proxy(r: Request, lookups: Arc<AtomicUsize>) -> Response {
         let features: Value = serde_json::from_str(&params["features"]).unwrap();
         assert_eq!(features["view_counts_everywhere_api_enabled"], true);
         lookups.fetch_add(1, Ordering::SeqCst);
-        return Json(json!({"data":{"tweetResult":{"result":x_post("123")}}})).into_response();
+        let mut tweet = x_post("123");
+        if single.is_some() {
+            tweet["legacy"]["extended_entities"]["media"]
+                .as_array_mut()
+                .unwrap()
+                .remove(0);
+        }
+        return Json(json!({"data":{"tweetResult":{"result":tweet}}})).into_response();
     }
     for header in [
         "authorization",
@@ -54,9 +65,27 @@ async fn proxy(r: Request, lookups: Arc<AtomicUsize>) -> Response {
             ));
             jpeg(320, 180).into_response()
         }
-        ("pbs.twimg.com", "/cover.jpg") => jpeg(320, 180).into_response(),
+        ("pbs.twimg.com", "/cover.jpg") => {
+            if single.is_some() {
+                // The JPEG can arrive after the usual 50 ms streaming grace.
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+            jpeg(320, 180).into_response()
+        }
         ("video.twimg.com", "/vid/avc1/640x360/main.mp4") => {
             assert_eq!(r.uri().query(), Some("tag=12"));
+            if let Some(started) = single {
+                // Keep the trailing movie header unavailable until Telegram
+                // receives the upload. The original upload was 1920x1080.
+                let bytes = Bytes::from(mp4::video_fixture(250_000, 640, 360, false));
+                let length = bytes.len().to_string();
+                let stream = async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(bytes.slice(..150_000));
+                    started.notified().await;
+                    yield Ok(bytes.slice(150_000..));
+                };
+                return ([("content-length", length)], Body::from_stream(stream)).into_response();
+            }
             mp4::video_fixture(140_000, 640, 360, true).into_response()
         }
         _ => panic!("unexpected upstream request"),
@@ -64,11 +93,53 @@ async fn proxy(r: Request, lookups: Arc<AtomicUsize>) -> Response {
 }
 
 #[tokio::test]
+async fn streamed_x_video_sends_rendition_size_and_duration_before_the_movie_header() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let gate = started.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = Server::new(
+        Router::new().fallback(move |r: Request| proxy(r, calls.clone(), Some(gate.clone()))),
+    )
+    .await;
+    let telegram = Server::new(Router::new().fallback(move |r: Request| {
+        let started = started.clone();
+        async move {
+            assert_eq!(r.uri().path(), "/botfixture/sendVideo");
+            started.notify_one();
+            let args = parts(r).await;
+            assert_eq!(args["width"], "640");
+            assert_eq!(args["height"], "360");
+            assert_eq!(args["duration"], "5");
+            assert_eq!(args["thumbnail_file"], jpeg(320, 180));
+            Json(json!({"ok":true,"result":{"message_id":1}}))
+        }
+    }))
+    .await;
+    let mut cfg = crate::Config::fixture();
+    cfg.telegram_url = telegram.url.clone();
+    cfg.bot_token = "fixture".into();
+    let service = test_support::x_service(cfg, &[&transport.url]).await;
+    let app = router(service.clone(), CancellationToken::new()).unwrap();
+    let (status, _, data) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        post(
+            &app,
+            "/v1/x/telegram-deliveries",
+            json!({"source":{"url":POST},"telegram":{"chat_id":123}}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "{data:?}");
+    test_support::close(&service).await;
+}
+
+#[tokio::test]
 async fn auto_and_fixed_routes_download_and_deliver_ordered_x_albums_through_the_shared_proxy() {
     let lookups = Arc::new(AtomicUsize::new(0));
     let calls = lookups.clone();
     let transport =
-        Server::new(Router::new().fallback(move |r: Request| proxy(r, calls.clone()))).await;
+        Server::new(Router::new().fallback(move |r: Request| proxy(r, calls.clone(), None))).await;
     let uploads = Arc::new(AtomicUsize::new(0));
     let sent = uploads.clone();
     let telegram = Server::new(Router::new().fallback(move |r: Request| {
@@ -90,9 +161,14 @@ async fn auto_and_fixed_routes_download_and_deliver_ordered_x_albums_through_the
                 assert_eq!(payload[1]["type"], "video");
                 assert_eq!(payload[1]["width"], 640);
                 assert_eq!(payload[1]["height"], 360);
+                assert_eq!(payload[1]["duration"], 5);
+                assert!(payload[0].get("duration").is_none());
             } else {
                 assert_eq!(payload[0]["type"], "document");
                 assert_eq!(payload[1]["type"], "document");
+                for key in ["width", "height", "duration", "thumbnail", "cover"] {
+                    assert!(payload[1].get(key).is_none());
+                }
             }
             Json(json!({"ok":true,"result":[{"message_id":1},{"message_id":2}]}))
         }

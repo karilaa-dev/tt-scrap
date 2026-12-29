@@ -11,6 +11,8 @@ use std::sync::Arc;
 pub(super) struct Item {
     pub source: Arc<Source>,
     pub cover: Option<Arc<Asset>>,
+    pub rendition_size: Option<(u32, u32)>,
+    pub duration: Option<i64>,
 }
 pub(super) struct Plan {
     pub items: Vec<Item>,
@@ -138,6 +140,8 @@ impl Plan {
                 items: vec![Item {
                     source,
                     cover: music.cover.clone(),
+                    rendition_size: None,
+                    duration: None,
                 }],
                 fields,
                 mixed_media: false,
@@ -159,40 +163,48 @@ impl Plan {
         document: bool,
     ) -> Result<Self> {
         let mixed_media = matches!(post.details, Details::Instagram { .. } | Details::X { .. });
+        let item = |asset: &Asset, cover, rendition_size, duration| -> Result<Item> {
+            Ok(Item {
+                source: s.assets.get_id(asset.asset_id)?,
+                cover,
+                rendition_size,
+                duration,
+            })
+        };
         let items = match &post.details {
             Details::TikTok { media } => media
                 .iter()
-                .map(|asset| (asset, post.cover.clone()))
-                .collect::<Vec<_>>(),
-            Details::Instagram { media, .. } | Details::X { media, .. } => media
+                .map(|asset| item(asset, post.cover.clone(), None, post.duration_seconds))
+                .collect::<Result<Vec<_>>>()?,
+            Details::Instagram { media, .. } => media
                 .iter()
-                .map(|m| (&m.asset, m.thumbnail.clone()))
-                .collect(),
+                .map(|m| item(&m.asset, m.thumbnail.clone(), None, None))
+                .collect::<Result<Vec<_>>>()?,
+            Details::X { media, .. } => media
+                .iter()
+                .map(|m| {
+                    let size = m
+                        .width
+                        .zip(m.height)
+                        .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)));
+                    item(&m.asset, m.thumbnail.clone(), size, m.duration_seconds)
+                })
+                .collect::<Result<Vec<_>>>()?,
         };
-        let Some((first, _)) = items.first() else {
+        let Some(first) = items.first() else {
             return Err(Error::upstream("Post contained no media"));
         };
+        let kind = first.source.asset.kind;
         let album = items.len() > 1;
         let mut defaults = json!({});
         if document && (!album || mixed_media) {
             defaults["disable_content_type_detection"] = Value::Bool(true);
         }
-        if !document && !album && first.kind == Kind::Video {
+        if !document && !album && kind == Kind::Video {
             defaults["supports_streaming"] = Value::Bool(true);
-            if !mixed_media {
-                defaults["duration"] = json!(post.duration_seconds);
-            }
+            defaults["duration"] = json!(first.duration);
         }
-        let fields = parameters(fields, first.kind, document, album, mixed_media, defaults)?;
-        let items = items
-            .into_iter()
-            .map(|(descriptor, cover)| {
-                Ok(Item {
-                    source: s.assets.get_id(descriptor.asset_id)?,
-                    cover,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let fields = parameters(fields, kind, document, album, mixed_media, defaults)?;
         Ok(Self {
             items,
             fields,

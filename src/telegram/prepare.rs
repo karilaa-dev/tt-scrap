@@ -79,7 +79,14 @@ impl Telegram {
                 tokio::select! {
                     thumb = &mut thumbnail => (rx.recv().await, thumb),
                     file = rx.recv() => {
-                        let grace = timeout(Duration::from_millis(50), &mut thumbnail).await;
+                        // X often serves a full-resolution JPEG. Fetching and
+                        // resizing it can take longer than the first MP4 bytes.
+                        let wait = if matches!(*item.source.route, Route::X(_)) {
+                            op.stall_limit(self.dl.service.cfg.thumbnail_wait)
+                        } else {
+                            Duration::from_millis(50)
+                        };
+                        let grace = timeout(wait, &mut thumbnail).await;
                         (file, grace.ok().flatten())
                     }
                 }
@@ -90,10 +97,14 @@ impl Telegram {
                     // Inspect this attempt's own buffer. A retry may serve a
                     // different rendition. Never wait for the full download.
                     let dimensions = if kind == Kind::Video && !document {
+                        // A late movie header needn't delay streaming. X identifies
+                        // the selected MP4 size independently of its cover.
                         timeout(Duration::from_millis(150), file.data.preview_dimensions())
                             .await
                             .ok()
                             .flatten()
+                            .or(item.rendition_size)
+                            .filter(|&(w, h)| w > 0 && h > 0)
                     } else {
                         None
                     };
