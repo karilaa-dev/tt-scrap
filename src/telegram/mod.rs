@@ -19,7 +19,7 @@ use client::{Call, Client, PendingReply, Upload};
 use plan::Plan;
 use prepare::Prepared;
 use serde_json::{Value, json};
-use std::{collections::VecDeque, sync::Arc};
+use std::sync::Arc;
 use thumbnail::Thumbnails;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -303,9 +303,9 @@ impl Telegram {
         let detection = fields
             .remove("disable_content_type_detection")
             .unwrap_or(Value::Bool(true));
-        let mut items = VecDeque::from(prepared);
+        let mut items = prepared.into_iter().zip(plan.items);
         let mut calls = Vec::with_capacity(event.batches);
-        while !items.is_empty() {
+        while items.len() > 0 {
             let batch = calls.len();
             let n = batch_size(items.len());
             let mut uploads = Vec::with_capacity(n * 2);
@@ -313,7 +313,7 @@ impl Telegram {
             if batch != 0 {
                 fields.remove("reply_parameters");
             }
-            for (i, item) in items.drain(..n).enumerate() {
+            for (i, (item, planned)) in items.by_ref().take(n).enumerate() {
                 let field = format!("media_{batch}_{i}");
                 let kind = if plan.document {
                     "document"
@@ -335,6 +335,9 @@ impl Telegram {
                     if item.kind == Kind::Video {
                         value.insert("supports_streaming".into(), Value::Bool(true));
                         value.extend(video.clone());
+                        if let Some(duration) = planned.duration {
+                            value.insert("duration".into(), json!(duration));
+                        }
                         if let Some((width, height)) = item.dimensions {
                             value.insert("width".into(), json!(width));
                             value.insert("height".into(), json!(height));

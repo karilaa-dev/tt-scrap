@@ -72,6 +72,7 @@ impl Telegram {
             drop(tx);
             result
         };
+        let x_video = kind == Kind::Video && !document && matches!(*item.source.route, Route::X(_));
         let announcements = async {
             let (first, thumb) = {
                 let thumbnail = self.thumbnail(item, document, None);
@@ -79,7 +80,14 @@ impl Telegram {
                 tokio::select! {
                     thumb = &mut thumbnail => (rx.recv().await, thumb),
                     file = rx.recv() => {
-                        let grace = timeout(Duration::from_millis(50), &mut thumbnail).await;
+                        // X often serves a full-resolution JPEG. Fetching and
+                        // resizing it can take longer than the first MP4 bytes.
+                        let wait = if x_video {
+                            op.stall_limit(self.dl.service.cfg.thumbnail_wait)
+                        } else {
+                            Duration::from_millis(50)
+                        };
+                        let grace = timeout(wait, &mut thumbnail).await;
                         (file, grace.ok().flatten())
                     }
                 }
@@ -88,7 +96,7 @@ impl Telegram {
             while let Some(file) = next {
                 if !jpeg_document(kind, document, &file) && !file.data.failed() {
                     // Inspect this attempt's own buffer. A retry may serve a
-                    // different rendition. Never wait for the full download.
+                    // different rendition.
                     let dimensions = if kind == Kind::Video && !document {
                         timeout(Duration::from_millis(150), file.data.preview_dimensions())
                             .await
@@ -97,7 +105,11 @@ impl Telegram {
                     } else {
                         None
                     };
-                    let _ = stream.send(Prepared::new(kind, file, thumb.clone(), dimensions));
+                    // A trailing MP4 transform can rotate the encoded X rendition.
+                    // Leave this attempt to finish_item if we cannot measure it yet.
+                    if !x_video || dimensions.is_some() {
+                        let _ = stream.send(Prepared::new(kind, file, thumb.clone(), dimensions));
+                    }
                 }
                 next = rx.recv().await;
             }
