@@ -302,12 +302,34 @@ impl Pool {
 
     #[cfg(test)]
     pub(crate) fn fixture(cfg: Arc<Config>, origin: &str) -> Arc<Self> {
-        let proxies = vec![Proxy::new(1, String::new(), cfg.connections).unwrap()];
-        let states = vec![ProxyState::new(Health::default())];
-        let schedule = Schedule::new(&cfg, &proxies, states, vec![None; SLOTS]).unwrap();
-        let pool = Self::from_schedule(cfg, schedule, proxies);
+        let pool = Self::fixture_proxies(cfg, &[""]);
         pool.set_origin(origin);
         pool
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_proxies(cfg: Arc<Config>, addresses: &[&str]) -> Arc<Self> {
+        let mut proxies = Vec::new();
+        let mut states = Vec::new();
+        for (i, &address) in addresses.iter().enumerate() {
+            let mut proxy = Proxy::new(i as i64 + 1, address.into(), cfg.connections).unwrap();
+            if !address.is_empty() {
+                proxy.http.mock_loopback_proxy();
+                proxy.media.mock_loopback_proxy();
+            }
+            proxies.push(proxy);
+            states.push(ProxyState::new(Health::default()));
+        }
+        let slots = vec![None; SLOTS * proxies.len()];
+        let schedule = Schedule::new(&cfg, &proxies, states, slots).unwrap();
+        Self::from_schedule(cfg, schedule, proxies)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cool_proxy(&self, index: usize, delay: Duration) {
+        self.shared.schedule.lock().proxies[index]
+            .health
+            .cooldown_until = (Utc::now() + delay).timestamp_millis();
     }
 
     fn from_schedule(cfg: Arc<Config>, schedule: Schedule, proxies: Vec<Proxy>) -> Arc<Self> {
@@ -347,6 +369,31 @@ impl Pool {
     }
     pub fn clients(&self) -> Vec<Transport> {
         self.shared.proxies.iter().map(|p| p.http.clone()).collect()
+    }
+    pub(crate) fn proxy_count(&self) -> usize {
+        self.shared.proxies.len()
+    }
+
+    /// Other platforms can use a saved route without borrowing a TikTok
+    /// device, its session or its assignment counter. Route indices are
+    /// stable for the lifetime of the pool and the in-memory asset cache.
+    pub(crate) fn shared_proxy(&self, index: usize) -> Result<(&Transport, &Transport)> {
+        let proxy = self
+            .shared
+            .proxies
+            .get(index)
+            .filter(|_| self.ready())
+            .ok_or_else(|| Error::unavailable("The proxy route is unavailable."))?;
+        let schedule = self.shared.schedule.lock();
+        schedule.access.require_ready()?;
+        if schedule.proxies[index].health.cooldown_until > Utc::now().timestamp_millis() {
+            return Err(Error::new(
+                "upstream_rate_limited",
+                "The proxy is cooling down.",
+                429,
+            ));
+        }
+        Ok((&proxy.http, &proxy.media))
     }
     /// Return the configured media transport for a known identity without
     /// acquiring its lease. Returns `None` when the identity is unknown or

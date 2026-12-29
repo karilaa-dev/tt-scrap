@@ -72,6 +72,7 @@ enum Binding {
         referer: String,
     },
     Instagram(instagram::Lease),
+    X(net::Transport),
     Direct,
 }
 enum Pass {
@@ -172,6 +173,14 @@ impl Downloader {
         self.batch_for_sources(route, &[]).await
     }
 
+    fn x_transport(&self, proxy: usize) -> Result<net::Transport> {
+        let (_, media) = self.service.tt.shared_proxy(proxy)?;
+        if self.service.cfg.data_only {
+            return Ok(self.direct.clone());
+        }
+        Ok(media.clone())
+    }
+
     /// Acquire a transfer batch for a known set of sources. When every TikTok
     /// source points to a non-app CDN host (never needing request signing or
     /// session cookies), route through the identity's dedicated media transport
@@ -204,6 +213,7 @@ impl Downloader {
                 Binding::TikTok(self.service.tt.acquire(Some(identity)).await?)
             }
             Route::Instagram(id) => Binding::Instagram(self.service.ig.media(id).await?),
+            Route::X(proxy) => Binding::X(self.x_transport(*proxy)?),
             Route::Legacy => Binding::Direct,
         };
         Ok(Batch {
@@ -280,6 +290,10 @@ impl Downloader {
                 headers.insert("user-agent", HeaderValue::from_static(net::BROWSER));
                 let t = self.service.ig.media_transport(id)?;
                 (t, Policy::Instagram)
+            }
+            Route::X(proxy) => {
+                headers.insert("user-agent", HeaderValue::from_static(net::BROWSER));
+                (self.x_transport(*proxy).ok()?, Policy::X)
             }
             Route::Legacy => {
                 headers.insert("user-agent", HeaderValue::from_static(net::BROWSER));
@@ -529,6 +543,10 @@ impl Transfer<'_> {
                 classify_media_response(response, idle).await
             }
             Binding::Instagram(lease) => lease.open(url, &h, wait).await,
+            Binding::X(transport) => {
+                h.insert("user-agent", HeaderValue::from_static(net::BROWSER));
+                Policy::X.fetch(transport, url, &h, wait, 10).await
+            }
             Binding::Direct => {
                 h.insert("user-agent", HeaderValue::from_static(net::BROWSER));
                 Policy::Legacy.fetch(&dl.direct, url, &h, wait, 10).await
@@ -561,6 +579,12 @@ impl Transfer<'_> {
             .ok_or_else(|| invalid("Upstream returned unsupported media bytes"))?;
         if asset.kind == Kind::Video && mime != "video/mp4" {
             return Err(invalid("Upstream video is not MP4"));
+        }
+        if matches!(self.batch.binding, Binding::X(_))
+            && asset.kind != Kind::Video
+            && !mime.starts_with("image/")
+        {
+            return Err(invalid("X returned invalid image data"));
         }
         let writer = self.batch.dl.store.open(total).await?;
         if asset.kind == Kind::Video && self.output.streamed() && total.is_some() {

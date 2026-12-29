@@ -57,6 +57,7 @@ pub enum Route {
         referer: String,
     },
     Instagram(String),
+    X(usize),
     Legacy,
 }
 
@@ -75,9 +76,8 @@ pub struct Assets {
 
 impl Assets {
     pub fn new(cfg: &Config) -> Self {
-        // Six independently locked response caches share the other half.
         Self {
-            items: Cache::with_hasher(cfg.cache_max - 6 * (cfg.cache_max / 12), UuidBuildHasher),
+            items: Cache::with_hasher(crate::cache::asset_capacity(cfg.cache_max), UuidBuildHasher),
             ttl: cfg.cache_ttl,
         }
     }
@@ -103,7 +103,7 @@ impl Assets {
             .chain(post.music.iter().flat_map(|music| music.assets()));
         match &post.details {
             Details::TikTok { media } => self.live(common.chain(media)),
-            Details::Instagram { media, .. } => self.live(
+            Details::Instagram { media, .. } | Details::X { media, .. } => self.live(
                 common.chain(
                     media
                         .iter()
@@ -258,12 +258,20 @@ pub enum Details {
         caption: Option<String>,
         created_at: Option<DateTime<Utc>>,
         third_party_download_eligible: Option<bool>,
-        media: Vec<InstagramMedia>,
+        media: Vec<MediaItem>,
+    },
+    X {
+        comments: Option<i64>,
+        caption: Option<String>,
+        created_at: Option<DateTime<Utc>>,
+        media: Vec<MediaItem>,
     },
 }
 
+pub type InstagramMedia = MediaItem;
+
 #[derive(Serialize, Debug)]
-pub struct InstagramMedia {
+pub struct MediaItem {
     pub position: usize,
     pub media_type: Kind,
     pub quality: Option<String>,

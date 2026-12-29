@@ -47,7 +47,7 @@ Start with [architecture and state machines](docs/state-machines.md) to locate t
 | Startup, signals and shutdown | [main](src/main.rs), [configuration](src/config.rs) |
 | HTTP and operation progress | [routes](src/api/mod.rs), [response streaming](src/api/response.rs), [retry state](src/operation.rs) |
 | Resolution and extraction | [service](src/platform/service.rs), [normalization](src/platform/normalize.rs), [caches](src/cache.rs) |
-| Upstream sessions | [TikTok](src/tiktok/client.rs), [identity pool](src/identity/mod.rs), [Instagram](src/instagram/pool.rs) |
+| Upstream sessions | [TikTok](src/tiktok/client.rs), [identity pool](src/identity/mod.rs), [Instagram](src/instagram/pool.rs), [X guests](src/x/mod.rs) |
 | Transfers and processing | [downloads](src/download/mod.rs), [buffers](src/spool.rs), [images](src/media/images.rs), [Telegram](src/telegram/mod.rs) |
 
 Keep the public [OpenAPI document](openapi.json), [operation protocol](docs/tiktok-operation.md) and its [sample traces](docs/fixtures) in sync. Public asset records omit upstream addresses and account routes. Do not add raw upstream error text, request bodies or authentication data to logs or API errors.

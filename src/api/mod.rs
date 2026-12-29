@@ -6,7 +6,7 @@ use crate::{
     cache::fast_uuid,
     download::Downloader,
     endpoint::{Action, Endpoint, Methods, Route, Target},
-    model::{Details, Extraction},
+    model::Details,
     operation::{self, Operation},
     platform::{
         Service,
@@ -202,19 +202,6 @@ impl Api {
         Ok(Admitted::Done(reply))
     }
 
-    async fn extract_for(
-        &self,
-        platform: Platform,
-        url: &str,
-        refresh: bool,
-        op: &Operation,
-    ) -> Result<Extraction> {
-        match platform {
-            Platform::TikTok => self.service.tiktok(url, refresh, op).await,
-            Platform::Instagram => self.service.instagram(url, refresh).await,
-        }
-    }
-
     async fn download_for(
         &self,
         platform: Platform,
@@ -223,20 +210,18 @@ impl Api {
         refresh: bool,
         op: &Operation,
     ) -> Result<Reply> {
-        let extraction = self.extract_for(platform, url, refresh, op).await?;
+        let extraction = self.service.extract(platform, url, refresh, op).await?;
         let asset_id = match &extraction.post.details {
             Details::TikTok { media } => media.get(index).map(|a| a.asset_id),
-            Details::Instagram { media, .. } => media.get(index).map(|m| m.asset.asset_id),
+            Details::Instagram { media, .. } | Details::X { media, .. } => {
+                media.get(index).map(|m| m.asset.asset_id)
+            }
         }
         .ok_or_else(Error::missing_asset)?;
         let source = self.service.assets.get_id(asset_id)?;
         let downloaded = self.downloader.asset(&source, op).await?;
-        let platform_name = match platform {
-            Platform::TikTok => "tiktok",
-            Platform::Instagram => "instagram",
-        };
         Reply::asset(downloaded)?
-            .header("x-platform", platform_name)?
+            .header("x-platform", platform.name())?
             .header("x-source-id", &extraction.post.source_id)
     }
 
@@ -285,7 +270,8 @@ impl Api {
                 let url = url()?;
                 let refresh = validation::refresh(&fields)?;
                 let extraction = self
-                    .extract_for(target.platform(&url)?, &url, refresh, op)
+                    .service
+                    .extract(target.platform(&url)?, &url, refresh, op)
                     .await?;
                 self.telegram
                     .prefetch_cover(&extraction.post, &self.shutdown);
@@ -294,18 +280,22 @@ impl Api {
             Action::Download(target) => {
                 let url = url()?;
                 let refresh = validation::refresh(&fields)?;
-                let index = validation::media_index(&fields)?;
-                self.download_for(target.platform(&url)?, &url, index, refresh, op)
-                    .await
+                let platform = target.platform(&url)?;
+                let index =
+                    if platform == Platform::X && fields.get("index").is_none_or(Value::is_null) {
+                        resolve::x(&url)?.index.unwrap_or(0)
+                    } else {
+                        validation::media_index(&fields)?
+                    };
+                self.download_for(platform, &url, index, refresh, op).await
             }
             Action::Deliver(target) => {
                 let platform = match target {
                     Target::Auto => self.detect_telegram_platform(&fields)?,
                     Target::Fixed(platform) => platform,
                 };
-                let is_ig = platform == Platform::Instagram;
-                let request = validation::telegram(fields, is_ig)?;
-                let result = Box::pin(self.telegram.deliver(request, is_ig, op)).await?;
+                let request = validation::telegram(fields, platform)?;
+                let result = Box::pin(self.telegram.deliver(request, platform, op)).await?;
                 let mut reply = Reply::bytes(result.status, &result.mime, result.body)?;
                 if let Some(method) = result.method {
                     reply = reply.header("x-telegram-method", method)?;

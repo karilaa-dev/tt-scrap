@@ -208,6 +208,8 @@ impl Drop for TransportShardGuard {
 pub struct Transport {
     shards: Arc<[TransportShard]>,
     spec: Option<Arc<ClientSpec>>,
+    #[cfg(test)]
+    mock_proxy: bool,
     limit: usize,
     origins: Arc<Mutex<HashMap<OwnedOrigin, Arc<Semaphore>>>>,
 }
@@ -220,6 +222,8 @@ impl Transport {
                 in_flight: AtomicUsize::new(0),
             }]),
             spec: None,
+            #[cfg(test)]
+            mock_proxy: false,
             limit,
             origins: Arc::default(),
         }
@@ -250,6 +254,8 @@ impl Transport {
                 proxy: proxy.to_owned(),
                 connections: per_shard,
             })),
+            #[cfg(test)]
+            mock_proxy: false,
             limit,
             origins: Arc::default(),
         })
@@ -341,6 +347,17 @@ impl Transport {
         slots
     }
 
+    // A loopback HTTP proxy can inspect the absolute request URI in unit
+    // tests without a TLS test CA. The normal URL and redirect checks run
+    // before this transport-only substitution.
+    #[cfg(test)]
+    pub(crate) fn mock_loopback_proxy(&mut self) {
+        let address = Url::parse(&self.spec.as_ref().unwrap().proxy).unwrap();
+        assert_eq!(address.host_str(), Some("127.0.0.1"));
+        assert_eq!(address.scheme(), "http");
+        self.mock_proxy = true;
+    }
+
     pub async fn send(
         &self,
         build: impl FnOnce(&Client) -> reqwest::RequestBuilder,
@@ -353,6 +370,14 @@ impl Transport {
             .acquire_owned()
             .await
             .expect("transport slots stay open");
+        #[cfg(test)]
+        let request = if self.mock_proxy {
+            let mut request = request;
+            request.url_mut().set_scheme("http").unwrap();
+            request
+        } else {
+            request
+        };
         let mut response = client.execute(request).await?;
         response.extensions_mut().insert(Arc::new((permit, shard)));
         Ok(response)

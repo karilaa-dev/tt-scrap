@@ -1,6 +1,7 @@
 use crate::{
     model::{Details, Route},
     operation::Operation,
+    platform::resolve::Platform,
     test_support::{self, Server, TestDb},
 };
 use axum::{
@@ -50,8 +51,14 @@ async fn tiktok_registration_and_shared_music_metadata() {
         .get(&music.music.audio.as_ref().unwrap().asset_id.to_string())
         .unwrap();
     assert!(matches!(*audio.route, Route::TikTok { .. }));
-    assert!(s.get(&first.post.extraction_id.to_string(), false).is_ok());
-    assert!(s.get(&first.post.extraction_id.to_string(), true).is_err());
+    assert!(
+        s.get(&first.post.extraction_id.to_string(), Platform::TikTok)
+            .is_ok()
+    );
+    assert!(
+        s.get(&first.post.extraction_id.to_string(), Platform::Instagram)
+            .is_err()
+    );
     assert_eq!(s.tt.status().ready, 1);
     let refreshed = s.tiktok(url, true, &op).await.unwrap();
     assert_ne!(first.post.extraction_id, refreshed.post.extraction_id);
@@ -76,7 +83,10 @@ async fn tiktok_registration_and_shared_music_metadata() {
     assert!(s.assets.post_live(&a.post));
     assert_ne!(a.post.extraction_id, refreshed.post.extraction_id);
     assert_eq!(count.load(Ordering::SeqCst), 3);
-    assert!(s.get(&a.post.extraction_id.to_string(), false).is_ok());
+    assert!(
+        s.get(&a.post.extraction_id.to_string(), Platform::TikTok)
+            .is_ok()
+    );
     test_support::close(&s).await;
 }
 

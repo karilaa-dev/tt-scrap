@@ -3,6 +3,10 @@ use serde_json::{Map, Value};
 use std::sync::Arc;
 use url::Url;
 
+mod x;
+pub use x::x;
+pub(crate) use x::x_tweet;
+
 use super::{array, first, integer, text};
 use crate::{
     Error, Result,
@@ -645,13 +649,17 @@ fn rendition(values: &Value, video: bool) -> Option<Rendition<'_>> {
     })
 }
 
-struct Item<'a> {
+// Validate every carousel entry before registering any public asset.
+struct Item {
     kind: Kind,
     duration: i64,
-    main: Rendition<'a>,
-    cover: Option<Rendition<'a>>,
+    width: i64,
+    height: i64,
+    urls: Vec<String>,
+    cover: Option<Vec<String>>,
+    extension: &'static str,
 }
-fn prepare(media: &Value, max: i64) -> Result<Item<'_>> {
+fn prepare(media: &Value, max: i64) -> Result<Item> {
     let cover = media
         .as_object()
         .and_then(|m| m.get("image_versions2"))
@@ -697,9 +705,12 @@ fn prepare(media: &Value, max: i64) -> Result<Item<'_>> {
     }
     Ok(Item {
         kind,
-        main,
+        width: main.width,
+        height: main.height,
+        urls: main.urls(),
         duration,
-        cover,
+        cover: cover.map(Rendition::urls),
+        extension: if kind == Kind::Video { ".mp4" } else { ".jpg" },
     })
 }
 
@@ -767,46 +778,41 @@ fn instagram_music(batch: &Batch<'_>, id: &str, clips: &Value) -> Option<Arc<Mus
     }))
 }
 
-fn register_instagram_item(
+fn register_item(
     batch: &Batch<'_>,
     id: &str,
     carousel: bool,
     position: usize,
-    item: Item<'_>,
+    item: Item,
     cover: &mut Option<Arc<Asset>>,
-) -> InstagramMedia {
-    let ext = if item.kind == Kind::Video {
-        ".mp4"
-    } else {
-        ".jpg"
-    };
-    let width = positive(item.main.width);
-    let height = positive(item.main.height);
+) -> MediaItem {
+    let ext = item.extension;
+    let width = positive(item.width);
+    let height = positive(item.height);
     let filename = if carousel {
         indexed_name(id, position + 1, ext)
     } else {
         suffix_name(id, ext)
     };
-    let asset = batch.register(
-        item.main.urls(),
-        item.kind,
-        filename,
-        position,
-        item.duration,
-    );
-    let thumbnail = item.cover.map(|r| {
+    let asset = batch.register(item.urls, item.kind, filename, position, item.duration);
+    let thumbnail = item.cover.map(|urls| {
         if position == 0 {
-            *cover =
-                Some(batch.register(r.urls(), Kind::Cover, suffix_name(id, "_cover.jpg"), 0, 0));
+            *cover = Some(batch.register(
+                urls.clone(),
+                Kind::Cover,
+                suffix_name(id, "_cover.jpg"),
+                0,
+                0,
+            ));
         }
         let thumb_name = if carousel {
             indexed_name(id, position + 1, "_thumbnail.jpg")
         } else {
             suffix_name(id, "_thumbnail.jpg")
         };
-        batch.register(r.urls(), Kind::Thumbnail, thumb_name, position, 0)
+        batch.register(urls, Kind::Thumbnail, thumb_name, position, 0)
     });
-    InstagramMedia {
+    MediaItem {
         position,
         media_type: item.kind,
         quality: width.zip(height).map(|(w, h)| quality_string(w, h)),
@@ -839,16 +845,12 @@ pub fn instagram(batch: &Batch<'_>, id: &str, data: &Value, max: i64) -> Result<
         }
         let mut media = Vec::with_capacity(items.len());
         for (position, item) in items.into_iter().enumerate() {
-            media.push(register_instagram_item(
-                batch, id, true, position, item, &mut cover,
-            ));
+            media.push(register_item(batch, id, true, position, item, &mut cover));
         }
         media
     } else {
         let item = prepare(data, max)?;
-        vec![register_instagram_item(
-            batch, id, false, 0, item, &mut cover,
-        )]
+        vec![register_item(batch, id, false, 0, item, &mut cover)]
     };
     let (content_type, width, height, duration_seconds) = if carousel {
         ("carousel", None, None, None)

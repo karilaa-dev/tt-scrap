@@ -10,6 +10,7 @@ use crate::{
     media::Processor,
     model::Kind,
     operation::Operation,
+    platform::resolve::Platform,
     spool::Buffer,
     validation::{Fields, TelegramRequest},
 };
@@ -128,7 +129,7 @@ impl Telegram {
     pub async fn deliver(
         &self,
         request: TelegramRequest,
-        instagram: bool,
+        platform: Platform,
         op: &Operation,
     ) -> Result<Response> {
         let mut event = Event::default();
@@ -138,7 +139,7 @@ impl Telegram {
             }
             let _permit = self.pipelines.acquire().await?;
             event.stage = Stage::Extraction;
-            let plan = Plan::resolve(&self.dl.service, request, instagram, op).await?;
+            let plan = Plan::resolve(&self.dl.service, request, platform, op).await?;
             self.send(plan, op, &mut event).await
         }
         .await;
@@ -324,12 +325,12 @@ impl Telegram {
                 let mut value = Fields::new();
                 value.insert("type".into(), json!(kind));
                 value.insert("media".into(), json!(format!("attach://{field}")));
-                if plan.instagram && batch == 0 && i == 0 {
+                if plan.mixed_media && batch == 0 && i == 0 {
                     value.extend(first.clone());
                 }
                 if plan.document {
                     value.insert("disable_content_type_detection".into(), detection.clone());
-                } else if plan.instagram {
+                } else if plan.mixed_media {
                     value.extend(all.clone());
                     if item.kind == Kind::Video {
                         value.insert("supports_streaming".into(), Value::Bool(true));

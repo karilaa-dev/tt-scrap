@@ -6,13 +6,14 @@ use super::{
 };
 use crate::{
     Config, Error, Result,
-    cache::{Cache, Gate, Memo, UuidBuildHasher},
+    cache::{Cache, Gate, Memo, UuidBuildHasher, response_capacity},
     config::InstagramMethod,
     identity, instagram,
     model::{Assets, Extraction, MusicResponse, Post, Route},
     net,
     operation::Operation,
     tiktok::detail::Aweme,
+    x,
 };
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
@@ -27,9 +28,12 @@ pub struct Service {
     pub resolver: Resolver,
     tt_posts: Memo<Post>,
     ig_posts: Memo<Post>,
+    x_client: x::Client,
+    x_posts: Memo<Post>,
     music: Memo<MusicResponse>,
     tt_extractions: Cache<Post, Uuid, UuidBuildHasher>,
     ig_extractions: Cache<Post, Uuid, UuidBuildHasher>,
+    x_extractions: Cache<Post, Uuid, UuidBuildHasher>,
     gate: Gate,
     legacy_gate: Gate,
     legacy: net::Transport,
@@ -67,13 +71,16 @@ impl Service {
         let cap = cfg.cache_max;
         Ok(Arc::new(Self {
             resolver: Resolver::new(&cfg, tt.clients()),
+            x_client: x::Client::new(&tt),
             assets: Assets::new(&cfg),
             tt,
             ig,
             tt_posts: Memo::new(cap, cfg.metadata_ttl),
             ig_posts: Memo::new(cap, cfg.cache_ttl),
-            tt_extractions: Cache::with_hasher(cap / 12, UuidBuildHasher),
-            ig_extractions: Cache::with_hasher(cap / 12, UuidBuildHasher),
+            x_posts: Memo::new(cap, cfg.cache_ttl),
+            tt_extractions: Cache::with_hasher(response_capacity(cap), UuidBuildHasher),
+            ig_extractions: Cache::with_hasher(response_capacity(cap), UuidBuildHasher),
+            x_extractions: Cache::with_hasher(response_capacity(cap), UuidBuildHasher),
             music: Memo::new(cap, cfg.metadata_ttl),
             gate: Gate::new(cfg.extraction_concurrency, cfg.max_queue),
             legacy_gate: Gate::new(
@@ -96,12 +103,12 @@ impl Service {
             InstagramMethod::App => self.ig.ready() || self.cfg.legacy_fallback && legacy,
         }
     }
-    pub fn get(&self, id: &str, instagram: bool) -> Result<Arc<Post>> {
+    pub fn get(&self, id: &str, platform: Platform) -> Result<Arc<Post>> {
         let id = Uuid::parse_str(id).map_err(|_| Error::missing_extraction())?;
-        let cache = if instagram {
-            &self.ig_extractions
-        } else {
-            &self.tt_extractions
+        let cache = match platform {
+            Platform::TikTok => &self.tt_extractions,
+            Platform::Instagram => &self.ig_extractions,
+            Platform::X => &self.x_extractions,
         };
         cache.get(&id).ok_or_else(Error::missing_extraction)
     }
@@ -112,9 +119,51 @@ impl Service {
             Ok(Platform::TikTok)
         } else if self.ig_extractions.get(&id).is_some() {
             Ok(Platform::Instagram)
+        } else if self.x_extractions.get(&id).is_some() {
+            Ok(Platform::X)
         } else {
             Err(Error::missing_extraction())
         }
+    }
+    pub async fn extract(
+        &self,
+        platform: Platform,
+        raw: &str,
+        refresh: bool,
+        op: &Operation,
+    ) -> Result<Extraction> {
+        match platform {
+            Platform::TikTok => self.tiktok(raw, refresh, op).await,
+            Platform::Instagram => self.instagram(raw, refresh).await,
+            Platform::X => self.x(raw, refresh, op).await,
+        }
+    }
+
+    pub async fn x(&self, raw: &str, refresh: bool, op: &Operation) -> Result<Extraction> {
+        let id = resolve::x(raw)?.id;
+        let fetch = |force: bool| {
+            self.x_posts.lookup(id, force, || async {
+                let _permit = self.gate.acquire().await?;
+                let (proxy, data) = self.x_client.detail(&self.tt, &self.cfg, id, op).await?;
+                let post = normalize::x_tweet(
+                    &self.assets.batch(Route::X(proxy)),
+                    id,
+                    *data,
+                    self.cfg.max_duration,
+                )?;
+                let until = post.expiry;
+                Ok((Arc::new(post), until))
+            })
+        };
+        let post = live_metadata(refresh, fetch, |p| self.assets.post_live(p)).await?;
+        self.x_extractions
+            .insert_key(post.extraction_id, post.clone(), post.expiry);
+        let handle = post.creator_username.as_deref().unwrap_or("i");
+        Ok(Extraction {
+            source_url: raw.into(),
+            resolved_url: format!("https://x.com/{handle}/status/{id}"),
+            post,
+        })
     }
     async fn tiktok_detail<T>(
         &self,

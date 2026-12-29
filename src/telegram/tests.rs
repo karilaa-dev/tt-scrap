@@ -4,7 +4,7 @@ use crate::{
     model::Route,
     operation::Delivery,
     platform::normalize,
-    test_support::{self, Server},
+    test_support::{self, Server, jpeg, parts},
 };
 use axum::{
     Router,
@@ -15,7 +15,6 @@ use axum::{
 };
 use futures_util::StreamExt;
 use std::{
-    collections::HashMap,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -30,27 +29,6 @@ fn budget() -> Operation {
         tokio::time::Instant::now(),
     )
     .unwrap()
-}
-
-async fn parts(req: Request) -> HashMap<String, Bytes> {
-    let boundary = multer::parse_boundary(req.headers()["content-type"].to_str().unwrap()).unwrap();
-    let size = req.headers()["content-length"]
-        .to_str()
-        .unwrap()
-        .parse::<usize>()
-        .unwrap();
-    let bytes = axum::body::to_bytes(req.into_body(), size).await.unwrap();
-    assert_eq!(bytes.len(), size);
-    let mut parser = multer::Multipart::new(
-        futures_util::stream::once(async move { Ok::<_, std::io::Error>(bytes) }),
-        boundary,
-    );
-    let mut values = HashMap::new();
-    while let Some(field) = parser.next_field().await.unwrap() {
-        let name = field.name().unwrap().to_string();
-        assert!(values.insert(name, field.bytes().await.unwrap()).is_none());
-    }
-    values
 }
 
 fn plan(dl: &Downloader, media: Value, fields: Value, document: bool) -> Plan {
@@ -356,19 +334,6 @@ async fn single_permit_upload_does_not_deadlock_after_failed_streamed_attempt_an
     assert_eq!(tg_calls.load(Ordering::SeqCst), 2);
     assert_eq!(dl.store.used(), 0);
     test_support::close(&s).await;
-}
-
-fn jpeg(w: u16, h: u16) -> Bytes {
-    let mut out = Vec::new();
-    jpeg_encoder::Encoder::new(&mut out, 85)
-        .encode(
-            &vec![180; usize::from(w) * usize::from(h) * 3],
-            w,
-            h,
-            jpeg_encoder::ColorType::Rgb,
-        )
-        .unwrap();
-    Bytes::from(out)
 }
 
 #[tokio::test]

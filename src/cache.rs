@@ -25,6 +25,19 @@ use uuid::Uuid;
 
 use crate::{Error, Result};
 
+// Half the entry budget is shared by five memo tables (three platforms,
+// TikTok resolution and music) and three extraction-ID tables. Assets get
+// the remaining half, including the remainder from integer division.
+const RESPONSE_CACHES: usize = 8;
+
+pub(crate) fn response_capacity(total: usize) -> usize {
+    total / (2 * RESPONSE_CACHES)
+}
+
+pub(crate) fn asset_capacity(total: usize) -> usize {
+    total - RESPONSE_CACHES * response_capacity(total)
+}
+
 /// Fast CSPRNG-backed RFC-4122 v4 UUID using thread-local ChaCha12 instead of
 /// issuing a kernel `getrandom` syscall on every identifier.
 #[inline]
@@ -397,7 +410,7 @@ impl<T> Drop for Leader<'_, T> {
 impl<T> Memo<T> {
     pub fn new(total: usize, ttl: Duration) -> Self {
         Self {
-            cache: Cache::new(total / 12),
+            cache: Cache::new(response_capacity(total)),
             pending: Mutex::default(),
             max: total,
             ttl,
