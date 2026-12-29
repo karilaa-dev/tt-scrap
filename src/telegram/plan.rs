@@ -11,7 +11,6 @@ use std::sync::Arc;
 pub(super) struct Item {
     pub source: Arc<Source>,
     pub cover: Option<Arc<Asset>>,
-    pub rendition_size: Option<(u32, u32)>,
     pub duration: Option<i64>,
 }
 pub(super) struct Plan {
@@ -140,7 +139,6 @@ impl Plan {
                 items: vec![Item {
                     source,
                     cover: music.cover.clone(),
-                    rendition_size: None,
                     duration: None,
                 }],
                 fields,
@@ -163,32 +161,25 @@ impl Plan {
         document: bool,
     ) -> Result<Self> {
         let mixed_media = matches!(post.details, Details::Instagram { .. } | Details::X { .. });
-        let item = |asset: &Asset, cover, rendition_size, duration| -> Result<Item> {
+        let item = |asset: &Asset, cover, duration| -> Result<Item> {
             Ok(Item {
                 source: s.assets.get_id(asset.asset_id)?,
                 cover,
-                rendition_size,
                 duration,
             })
         };
         let items = match &post.details {
             Details::TikTok { media } => media
                 .iter()
-                .map(|asset| item(asset, post.cover.clone(), None, post.duration_seconds))
+                .map(|asset| item(asset, post.cover.clone(), post.duration_seconds))
                 .collect::<Result<Vec<_>>>()?,
             Details::Instagram { media, .. } => media
                 .iter()
-                .map(|m| item(&m.asset, m.thumbnail.clone(), None, None))
+                .map(|m| item(&m.asset, m.thumbnail.clone(), None))
                 .collect::<Result<Vec<_>>>()?,
             Details::X { media, .. } => media
                 .iter()
-                .map(|m| {
-                    let size = m
-                        .width
-                        .zip(m.height)
-                        .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)));
-                    item(&m.asset, m.thumbnail.clone(), size, m.duration_seconds)
-                })
+                .map(|m| item(&m.asset, m.thumbnail.clone(), m.duration_seconds))
                 .collect::<Result<Vec<_>>>()?,
         };
         let Some(first) = items.first() else {

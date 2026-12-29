@@ -312,16 +312,35 @@ pub fn fixture(extra: usize) -> Vec<u8> {
 
 #[cfg(test)]
 pub fn video_fixture(extra: usize, width: u16, height: u16, faststart: bool) -> Vec<u8> {
+    video_with_track_header(extra, width, height, faststart, Vec::new())
+}
+
+#[cfg(test)]
+pub fn rotated_fixture(extra: usize) -> Vec<u8> {
+    let one = 1_i32 << 16;
+    let mut header = vec![0; 40];
+    for value in [0, one, 0, -one, 0, 0, 0, 0, 1 << 30, 640 << 16, 360 << 16] {
+        header.extend(value.to_be_bytes());
+    }
+    video_with_track_header(extra, 640, 360, false, atom(b"tkhd", &header))
+}
+
+#[cfg(test)]
+fn video_with_track_header(
+    extra: usize,
+    width: u16,
+    height: u16,
+    faststart: bool,
+    mut track: Vec<u8>,
+) -> Vec<u8> {
     let mut sample = vec![0; 24];
     sample.extend(width.to_be_bytes());
     sample.extend(height.to_be_bytes());
     let description = atom(b"stsd", &[vec![0; 8], atom(b"avc1", &sample)].concat());
     let info = atom(b"minf", &atom(b"stbl", &description));
     let handler = atom(b"hdlr", b"\0\0\0\0\0\0\0\0vide");
-    let movie = atom(
-        b"moov",
-        &atom(b"trak", &atom(b"mdia", &[handler, info].concat())),
-    );
+    track.extend(atom(b"mdia", &[handler, info].concat()));
+    let movie = atom(b"moov", &atom(b"trak", &track));
     let mut atoms = [
         atom(b"ftyp", b"isom"),
         atom(b"mdat", &vec![17; extra]),

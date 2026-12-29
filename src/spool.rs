@@ -1019,7 +1019,6 @@ impl Buffer {
     /// Wait only for leading MP4 metadata. A disk spill, a failed attempt or
     /// a trailing movie leaves the preview unspecified. Final validation still
     /// runs on the complete transfer before Telegram can receive the tail.
-    /// A parsed (0, 0) means the display size is ambiguous, unlike a missing header.
     pub(crate) async fn preview_dimensions(&self) -> Option<(u32, u32)> {
         loop {
             let changed = self.0.changed.notified();
@@ -1034,7 +1033,7 @@ impl Buffer {
                 };
                 match movie {
                     Movie::Unparsed if state.phase == Phase::Writing => {}
-                    Movie::Dimensions(w, h) => return Some((w, h)),
+                    Movie::Dimensions(w, h) if w > 0 && h > 0 => return Some((w, h)),
                     _ => return None,
                 }
             }
