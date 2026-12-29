@@ -172,7 +172,7 @@ impl Client {
                 continue;
             }
             match pool.shared_proxy(index) {
-                Ok((http, _)) => return Ok((index, http)),
+                Ok(http) => return Ok((index, http)),
                 Err(e) if e.status == 429 => continue,
                 Err(e) => return Err(e),
             }
@@ -197,7 +197,21 @@ impl Client {
                 break;
             }
             let session = &self.sessions[index];
-            last = match timeout(cfg.x_timeout, session.lookup(http, id)).await {
+            // Leave time for failover even on requests with less than the
+            // usual stall limit left. Recheck route health after a failure.
+            let mut wait = cfg.x_timeout;
+            if let Some(deadline) = op.deadline
+                && attempt + 1 < cfg.info_attempts
+                && self.sessions.len() > 1
+                && op.may_retry()
+                && self
+                    .select(pool, index + 1)
+                    .is_ok_and(|(next, _)| next != index)
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                wait = op.stall_limit(wait).min(remaining / 2);
+            }
+            last = match timeout(wait, session.lookup(http, id)).await {
                 Ok(Ok(value)) => return Ok((index, value)),
                 Ok(Err(error)) => error,
                 Err(_) => Error::timeout(),

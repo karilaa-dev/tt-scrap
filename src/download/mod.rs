@@ -174,11 +174,10 @@ impl Downloader {
     }
 
     fn x_transport(&self, proxy: usize) -> Result<net::Transport> {
-        let (_, media) = self.service.tt.shared_proxy(proxy)?;
-        if self.service.cfg.data_only {
-            return Ok(self.direct.clone());
-        }
-        Ok(media.clone())
+        Ok(match self.service.tt.shared_media_route(proxy)? {
+            identity::MediaRoute::Direct => self.direct.clone(),
+            identity::MediaRoute::Proxy(media) => media,
+        })
     }
 
     /// Acquire a transfer batch for a known set of sources. When every TikTok

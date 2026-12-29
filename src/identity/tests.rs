@@ -181,6 +181,7 @@ async fn database_access_gates_both_api_and_cdn_without_losing_pool_ownership() 
         assert_eq!(api.status, 503);
         assert_eq!(api.message, media.message);
         assert_eq!(p.shared_proxy(0).err().unwrap().status, 503);
+        assert_eq!(p.shared_media_route(0).err().unwrap().status, 503);
         assert!(p.media_transport(&id).is_none());
     }
     p.shared.schedule.lock().access = Access::Ready;
@@ -207,6 +208,7 @@ async fn late_proxy_success_never_overwrites_new_failures_and_cancellation_is_ne
     drop(lease);
     assert_eq!(p.media_route(&id).err().unwrap().status, 429);
     assert_eq!(p.shared_proxy(0).err().unwrap().status, 429);
+    assert_eq!(p.shared_media_route(0).err().unwrap().status, 429);
     assert_eq!(p.acquire(None).await.err().unwrap().status, 429);
     // Simulate expiry without a wall-clock delay.
     {

@@ -446,6 +446,39 @@ async fn cold_start_rejected_proxy_fails_over_immediately_without_reactivating_o
 }
 
 #[tokio::test]
+async fn budgeted_stalled_proxy_leaves_time_for_a_second_route() {
+    let stalled = Server::new(Router::new().fallback(std::future::pending::<StatusCode>)).await;
+    let good = Server::new(Router::new().fallback(|r: Request| async move {
+        if r.method() == "POST" {
+            Json(json!({"guest_token": "22"}))
+        } else {
+            Json(json!({"data": {"tweetResult": {"result": x_post("123")}}}))
+        }
+    }))
+    .await;
+    let mut cfg = Config::fixture();
+    cfg.info_attempts = 2;
+    cfg.x_timeout = Duration::from_secs(15);
+    let cfg = Arc::new(cfg);
+    let pool = identity::Pool::fixture_proxies(cfg.clone(), &[&stalled.url, &good.url]);
+    let client = Client::new(&pool);
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-tt-operation-budget-ms", "2500".parse().unwrap());
+    let op = Operation::parse(&headers, "/v1/extractions", Instant::now()).unwrap();
+    let mut events = op.observe();
+    let (route, _) =
+        tokio::time::timeout_at(op.deadline.unwrap(), client.detail(&pool, &cfg, "123", &op))
+            .await
+            .expect("the first proxy exhausted the entire operation budget")
+            .unwrap();
+    assert_eq!(route, 1);
+    assert_eq!(events.try_recv().unwrap().stage, "admission");
+    assert_eq!(events.try_recv().unwrap().stage, "extraction");
+    assert!(events.try_recv().is_err());
+    assert!(pool.close().await);
+}
+
+#[tokio::test]
 async fn mixed_x_and_tiktok_cooldown_breaks_immediately_preserving_x_cooldown() {
     let proxy0 = Server::new(Router::new().fallback(|| async {
         let reset = chrono::Utc::now().timestamp() + 300;

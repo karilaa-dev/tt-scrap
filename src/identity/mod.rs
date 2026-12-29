@@ -377,7 +377,23 @@ impl Pool {
     /// Other platforms can use a saved route without borrowing a TikTok
     /// device, its session or its assignment counter. Route indices are
     /// stable for the lifetime of the pool and the in-memory asset cache.
-    pub(crate) fn shared_proxy(&self, index: usize) -> Result<(&Transport, &Transport)> {
+    pub(crate) fn shared_proxy(&self, index: usize) -> Result<&Transport> {
+        Ok(&self.shared_route(index, true)?.http)
+    }
+
+    pub(crate) fn shared_media_route(&self, index: usize) -> Result<MediaRoute> {
+        // Direct CDN requests still require a live pool, but don't use the
+        // metadata proxy and shouldn't inherit its network cooldown.
+        let direct = self.shared.cfg.data_only;
+        let proxy = self.shared_route(index, !direct)?;
+        Ok(if direct {
+            MediaRoute::Direct
+        } else {
+            MediaRoute::Proxy(proxy.media.clone())
+        })
+    }
+
+    fn shared_route(&self, index: usize, via_proxy: bool) -> Result<&Proxy> {
         let proxy = self
             .shared
             .proxies
@@ -386,14 +402,16 @@ impl Pool {
             .ok_or_else(|| Error::unavailable("The proxy route is unavailable."))?;
         let schedule = self.shared.schedule.lock();
         schedule.access.require_ready()?;
-        if schedule.proxies[index].health.cooldown_until > Utc::now().timestamp_millis() {
+        if via_proxy
+            && schedule.proxies[index].health.cooldown_until > Utc::now().timestamp_millis()
+        {
             return Err(Error::new(
                 "upstream_rate_limited",
                 "The proxy is cooling down.",
                 429,
             ));
         }
-        Ok((&proxy.http, &proxy.media))
+        Ok(proxy)
     }
     /// Return the configured media transport for a known identity without
     /// acquiring its lease. Returns `None` when the identity is unknown or

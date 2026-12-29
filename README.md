@@ -47,7 +47,7 @@ The extractor selects original-size photos and progressive MP4 videos, including
 
 The [X client](src/x/graphql.rs) uses X's anonymous web query, based on [FxEmbed](THIRD_PARTY_NOTICES.md#fxembed). It needs no third-party API key or X account. X can change this undocumented query. Update its operation ID, feature flags and field toggles together.
 
-X shares the saved proxy pool with TikTok. Each route has its own in-memory X guest session. Media and thumbnails stay on the route that fetched the post unless `PROXY_DATA_ONLY=true` sends CDN requests directly. `X_REQUEST_TIMEOUT_SECONDS` limits each metadata attempt, including guest activation. The default is 15 seconds. `VIDEO_INFO_MAX_RETRIES` limits the number of attempts.
+X shares the saved proxy pool with TikTok. Each route has its own in-memory X guest session. Media and thumbnails stay on the route that fetched the post unless `PROXY_DATA_ONLY=true` sends CDN requests directly. `X_REQUEST_TIMEOUT_SECONDS` limits each metadata attempt, including guest activation. The default is 15 seconds. When an operation has a deadline and can retry on another healthy route, each attempt uses at most three seconds or half the remaining time, whichever is shorter. `VIDEO_INFO_MAX_RETRIES` limits the number of attempts.
 
 ## Identity lifecycle
 
