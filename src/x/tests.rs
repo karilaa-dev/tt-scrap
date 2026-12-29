@@ -456,11 +456,11 @@ async fn budgeted_stalled_proxy_leaves_time_for_a_second_route() {
         }
     }))
     .await;
-    assert_budgeted_failover(&[&stalled.url, &good.url], "2500").await;
+    assert_budgeted_failover(&[&stalled.url, &good.url], "2500", 1, 2).await;
 
     // A previous failure must not prevent reserving time for a third, untried route.
     let bad = Server::new(Router::new().fallback(|| async { StatusCode::BAD_GATEWAY })).await;
-    assert_budgeted_failover(&[&bad.url, &stalled.url, &good.url], "2500").await;
+    assert_budgeted_failover(&[&bad.url, &stalled.url, &good.url], "2500", 2, 3).await;
 }
 
 #[tokio::test]
@@ -475,10 +475,37 @@ async fn budgeted_lookup_does_not_interrupt_a_working_route_to_retry_a_failed_on
         }
     }))
     .await;
-    assert_budgeted_failover(&[&bad.url, &slow.url], "15000").await;
+    assert_budgeted_failover(&[&bad.url, &slow.url], "15000", 1, 2).await;
 }
 
-async fn assert_budgeted_failover(routes: &[&str], budget_ms: &str) {
+#[tokio::test]
+async fn budgeted_lookup_can_retry_a_recovered_route_after_the_second_stalls() {
+    let activations = Arc::new(AtomicUsize::new(0));
+    let count = activations.clone();
+    let transient = Server::new(Router::new().fallback(move |r: Request| {
+        let count = count.clone();
+        async move {
+            if r.method() == "POST" {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+                return Json(json!({"guest_token": "22"})).into_response();
+            }
+            Json(json!({"data": {"tweetResult": {"result": x_post("123")}}})).into_response()
+        }
+    }))
+    .await;
+    let stalled = Server::new(Router::new().fallback(std::future::pending::<StatusCode>)).await;
+    assert_budgeted_failover(&[&transient.url, &stalled.url], "2500", 0, 3).await;
+    assert_eq!(activations.load(Ordering::SeqCst), 2);
+}
+
+async fn assert_budgeted_failover(
+    routes: &[&str],
+    budget_ms: &str,
+    expected_route: usize,
+    attempts: usize,
+) {
     let mut cfg = Config::fixture();
     cfg.info_attempts = 3;
     cfg.x_timeout = Duration::from_secs(15);
@@ -494,9 +521,9 @@ async fn assert_budgeted_failover(routes: &[&str], budget_ms: &str) {
             .await
             .expect("a proxy exhausted the entire operation budget")
             .unwrap();
-    assert_eq!(route, routes.len() - 1);
+    assert_eq!(route, expected_route);
     assert_eq!(events.try_recv().unwrap().stage, "admission");
-    for attempt in 2..=routes.len() {
+    for attempt in 2..=attempts {
         let retry = events.try_recv().unwrap();
         assert_eq!(retry.stage, "extraction");
         assert_eq!(usize::from(retry.attempt), attempt);

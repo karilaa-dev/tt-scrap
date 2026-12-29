@@ -198,19 +198,23 @@ impl Client {
                 break;
             }
             let session = &self.sessions[index];
-            // A failed proxy can still be retried if this lookup fails, but
-            // never cut a working lookup short just to revisit that proxy.
             let mut wait = cfg.x_timeout;
             if let Some(deadline) = op.deadline
                 && attempt + 1 < cfg.info_attempts
                 && self.sessions.len() > 1
                 && op.may_retry()
-                && self
-                    .select(pool, index + 1)
-                    .is_ok_and(|(next, _)| next != index && !failed_routes.contains(&next))
+                && let Ok((next, _)) = self.select(pool, index + 1)
+                && next != index
             {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                wait = op.stall_limit(wait).min(remaining / 2);
+                wait = if failed_routes.contains(&next) {
+                    // Prefer the current route, but keep a small retry window
+                    // in case the previous failure was transient.
+                    let reserve = (remaining / 4).min(Duration::from_secs(2));
+                    wait.min(remaining - reserve)
+                } else {
+                    op.stall_limit(wait).min(remaining / 2)
+                };
             }
             last = match timeout(wait, session.lookup(http, id)).await {
                 Ok(Ok(value)) => return Ok((index, value)),
