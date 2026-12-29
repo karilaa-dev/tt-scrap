@@ -16,7 +16,7 @@ use crate::{
 };
 pub use client::Response;
 use client::{Call, Client, PendingReply, Upload};
-use plan::Plan;
+use plan::{Mode, Plan};
 use prepare::Prepared;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -150,7 +150,7 @@ impl Telegram {
         event.stage = Stage::Preparation;
         event.batches = plan.items.len().div_ceil(10);
         if plan.items.len() == 1
-            && (plan.document || plan.items[0].source.asset.kind != Kind::Image)
+            && (plan.mode == Mode::Document || plan.items[0].source.asset.kind != Kind::Image)
         {
             return self.streamed(plan, op, event).await;
         }
@@ -163,13 +163,7 @@ impl Telegram {
         if prepared.len() == 1 {
             event.attempts += 1;
             let call = self
-                .single(
-                    op,
-                    prepared.pop().unwrap(),
-                    plan.fields,
-                    plan.document,
-                    None,
-                )
+                .single(op, prepared.pop().unwrap(), plan.fields, plan.mode, None)
                 .await?
                 .accept();
             event.record(&call);
@@ -183,13 +177,14 @@ impl Telegram {
         op: &'op Operation,
         item: Prepared,
         mut fields: Fields,
-        document: bool,
+        mode: Mode,
         hold: Option<oneshot::Receiver<()>>,
     ) -> Result<PendingReply<'op>> {
-        let (field, method) = match (document, item.kind) {
-            (true, _) => ("document", "sendDocument"),
-            (false, Kind::Video) => ("video", "sendVideo"),
-            (false, Kind::Audio) => ("audio", "sendAudio"),
+        let (field, method) = match (mode, item.kind) {
+            (Mode::Document, _) => ("document", "sendDocument"),
+            (Mode::Animation, _) => ("animation", "sendAnimation"),
+            (Mode::Media, Kind::Video) => ("video", "sendVideo"),
+            (Mode::Media, Kind::Audio) => ("audio", "sendAudio"),
             _ => ("photo", "sendPhoto"),
         };
         let name = format!("{field}_file");
@@ -198,7 +193,7 @@ impl Telegram {
             field: name,
             file: item.file,
         }];
-        if field == "video"
+        if matches!(field, "video" | "animation")
             && let Some((width, height)) = item.dimensions
             && !fields.contains_key("width")
             && !fields.contains_key("height")
@@ -222,7 +217,7 @@ impl Telegram {
     async fn streamed(&self, plan: Plan, op: &Operation, event: &mut Event) -> Result<Response> {
         let item = &plan.items[0];
         let (tx, mut rx) = mpsc::unbounded_channel::<Prepared>();
-        let download = self.prepare_streamed(item, plan.document, op, &tx);
+        let download = self.prepare_streamed(item, plan.mode == Mode::Document, op, &tx);
         tokio::pin!(download);
         let mut upload = None;
         let (prepared, _shared_hold) = loop {
@@ -240,7 +235,7 @@ impl Telegram {
                         buffer: start.file.data.clone(),
                         release,
                         request: Box::pin(self.single(
-                            op, start, plan.fields.clone(), plan.document, Some(hold),
+                            op, start, plan.fields.clone(), plan.mode, Some(hold),
                         )),
                     });
                 }
@@ -272,7 +267,7 @@ impl Telegram {
                 active.request.await?
             }
             None => {
-                self.single(op, prepared, plan.fields, plan.document, None)
+                self.single(op, prepared, plan.fields, plan.mode, None)
                     .await?
             }
         }
@@ -315,7 +310,7 @@ impl Telegram {
             }
             for (i, (item, planned)) in items.by_ref().take(n).enumerate() {
                 let field = format!("media_{batch}_{i}");
-                let kind = if plan.document {
+                let kind = if plan.mode == Mode::Document {
                     "document"
                 } else if item.kind == Kind::Image {
                     "photo"
@@ -328,7 +323,7 @@ impl Telegram {
                 if plan.mixed_media && batch == 0 && i == 0 {
                     value.extend(first.clone());
                 }
-                if plan.document {
+                if plan.mode == Mode::Document {
                     value.insert("disable_content_type_detection".into(), detection.clone());
                 } else if plan.mixed_media {
                     value.extend(all.clone());
@@ -348,7 +343,7 @@ impl Telegram {
                     field,
                     file: item.file,
                 });
-                if !plan.document
+                if plan.mode != Mode::Document
                     && let Some(file) = item.thumbnail
                 {
                     let name = format!("thumbnail_{batch}_{i}");

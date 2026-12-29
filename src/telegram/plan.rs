@@ -13,11 +13,18 @@ pub(super) struct Item {
     pub cover: Option<Arc<Asset>>,
     pub duration: Option<i64>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Media,
+    Animation,
+    Document,
+}
+
 pub(super) struct Plan {
     pub items: Vec<Item>,
     pub fields: Fields,
     pub mixed_media: bool,
-    pub document: bool,
+    pub mode: Mode,
 }
 
 fn allowed(key: &str, kind: Kind, document: bool, album: bool, mixed_media: bool) -> bool {
@@ -143,7 +150,7 @@ impl Plan {
                 }],
                 fields,
                 mixed_media: false,
-                document: false,
+                mode: Mode::Media,
             });
         }
         Self::from_post(
@@ -187,6 +194,14 @@ impl Plan {
         };
         let kind = first.source.asset.kind;
         let album = items.len() > 1;
+        let mode = if document {
+            Mode::Document
+        } else if matches!(&post.details, Details::X { media, .. } if !album && media[0].is_animated_gif)
+        {
+            Mode::Animation
+        } else {
+            Mode::Media
+        };
         let mut defaults = json!({});
         if document && (!album || mixed_media) {
             defaults["disable_content_type_detection"] = Value::Bool(true);
@@ -195,12 +210,18 @@ impl Plan {
             defaults["supports_streaming"] = Value::Bool(true);
             defaults["duration"] = json!(first.duration);
         }
-        let fields = parameters(fields, kind, document, album, mixed_media, defaults)?;
+        let mut fields = parameters(fields, kind, document, album, mixed_media, defaults)?;
+        if mode == Mode::Animation {
+            // Older clients request streaming for every MP4. Telegram only
+            // accepts these options for sendVideo.
+            fields.remove("supports_streaming");
+            fields.remove("start_timestamp");
+        }
         Ok(Self {
             items,
             fields,
             mixed_media,
-            document,
+            mode,
         })
     }
 }

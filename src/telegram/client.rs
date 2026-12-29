@@ -32,6 +32,7 @@ const WARM_IDLE_SECS: u64 = 45;
 
 struct StandardUrls {
     send_video: Url,
+    send_animation: Url,
     send_photo: Url,
     send_document: Url,
     send_audio: Url,
@@ -255,6 +256,7 @@ impl Client {
         let urls = (!cfg.bot_token.is_empty())
             .then(|| {
                 Some(StandardUrls {
+                    send_animation: Url::parse(&format!("{base_url}sendAnimation")).ok()?,
                     send_video: Url::parse(&format!("{base_url}sendVideo")).ok()?,
                     send_photo: Url::parse(&format!("{base_url}sendPhoto")).ok()?,
                     send_document: Url::parse(&format!("{base_url}sendDocument")).ok()?,
@@ -344,6 +346,7 @@ impl Client {
     fn endpoint_url(&self, method: &str) -> Result<Url> {
         if let Some(urls) = &self.urls {
             match method {
+                "sendAnimation" => return Ok(urls.send_animation.clone()),
                 "sendVideo" => return Ok(urls.send_video.clone()),
                 "sendPhoto" => return Ok(urls.send_photo.clone()),
                 "sendDocument" => return Ok(urls.send_document.clone()),

@@ -1979,7 +1979,7 @@
           "x"
         ],
         "summary": "Deliver X post to Telegram",
-        "description": "Deliver an X post by public URL or cached extraction_id. Single items use sendPhoto or sendVideo. Albums use sendMediaGroup in source order with a caption on the first item. Document mode sends every attachment as a file. Do not automatically retry an ambiguous or partial delivery.",
+        "description": "Deliver an X post by public URL or cached extraction_id. Single items use sendPhoto, sendVideo or sendAnimation for an animated GIF. Document mode preserves the full MP4 supplied by X for GIFs. Albums use sendMediaGroup in source order with a caption on the first item. Document mode sends every attachment as a file. Do not automatically retry an ambiguous or partial delivery.",
         "operationId": "deliverXToTelegram",
         "requestBody": {
           "content": {
@@ -3833,7 +3833,11 @@
               "image"
             ],
             "title": "Media Type",
-            "description": "Telegram media type selected for this item"
+            "description": "Media type of the selected asset"
+          },
+          "is_animated_gif": {
+            "type": "boolean",
+            "description": "True for an X animated GIF served as MP4. Single GIFs use sendAnimation in media mode. Albums retain video items."
           },
           "quality": {
             "anyOf": [

@@ -224,7 +224,7 @@ fn is_object_field(key: &str) -> bool {
 fn is_reserved_field(key: &str) -> bool {
     matches!(
         key,
-        "audio" | "cover" | "document" | "media" | "photo" | "thumbnail" | "video"
+        "animation" | "audio" | "cover" | "document" | "media" | "photo" | "thumbnail" | "video"
     )
 }
 

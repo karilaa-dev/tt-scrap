@@ -15,7 +15,14 @@ async fn post(app: &Router, path: &str, input: Value) -> (u16, HeaderMap, Bytes)
     .await
 }
 
-async fn proxy(r: Request, lookups: Arc<AtomicUsize>, single: bool) -> Response {
+#[derive(Clone, Copy, PartialEq)]
+enum Fixture {
+    Album,
+    RotatedVideo,
+    Gif,
+}
+
+async fn proxy(r: Request, lookups: Arc<AtomicUsize>, fixture: Fixture) -> Response {
     let host = r.uri().host().unwrap();
     assert_eq!(r.headers()["user-agent"], crate::net::BROWSER);
     assert!(!r.headers().contains_key("cookie"));
@@ -37,11 +44,19 @@ async fn proxy(r: Request, lookups: Arc<AtomicUsize>, single: bool) -> Response 
         assert_eq!(features["view_counts_everywhere_api_enabled"], true);
         lookups.fetch_add(1, Ordering::SeqCst);
         let mut tweet = x_post("123");
-        if single {
+        if fixture != Fixture::Album {
             tweet["legacy"]["extended_entities"]["media"]
                 .as_array_mut()
                 .unwrap()
                 .remove(0);
+        }
+        if fixture == Fixture::Gif {
+            let gif = &mut tweet["legacy"]["extended_entities"]["media"][0];
+            gif["type"] = json!("animated_gif");
+            gif["video_info"]
+                .as_object_mut()
+                .unwrap()
+                .remove("duration_millis");
         }
         return Json(json!({"data":{"tweetResult":{"result":tweet}}})).into_response();
     }
@@ -62,7 +77,7 @@ async fn proxy(r: Request, lookups: Arc<AtomicUsize>, single: bool) -> Response 
             jpeg(320, 180).into_response()
         }
         ("pbs.twimg.com", "/cover.jpg") => {
-            if single {
+            if fixture == Fixture::RotatedVideo {
                 // The JPEG can arrive after the usual 50 ms streaming grace.
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                 return jpeg(180, 320).into_response();
@@ -71,7 +86,7 @@ async fn proxy(r: Request, lookups: Arc<AtomicUsize>, single: bool) -> Response 
         }
         ("video.twimg.com", "/vid/avc1/640x360/main.mp4") => {
             assert_eq!(r.uri().query(), Some("tag=12"));
-            if single {
+            if fixture == Fixture::RotatedVideo {
                 // The trailing transform rotates the 640x360 rendition to portrait.
                 let bytes = Bytes::from(mp4::rotated_fixture(250_000));
                 let length = bytes.len().to_string();
@@ -89,10 +104,74 @@ async fn proxy(r: Request, lookups: Arc<AtomicUsize>, single: bool) -> Response 
 }
 
 #[tokio::test]
+async fn x_gif_sends_an_animation_or_the_complete_mp4_document() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = Server::new(
+        Router::new().fallback(move |r: Request| proxy(r, calls.clone(), Fixture::Gif)),
+    )
+    .await;
+    let telegram = Server::new(Router::new().fallback(move |r: Request| async move {
+        let method = r.uri().path().to_owned();
+        let args = parts(r).await;
+        assert_eq!(args["caption"], "source");
+        for key in [
+            "supports_streaming",
+            "start_timestamp",
+            "cover",
+            "video",
+            "duration",
+        ] {
+            assert!(!args.contains_key(key));
+        }
+        let expected = mp4::video_fixture(140_000, 640, 360, true);
+        match method.as_str() {
+            "/botfixture/sendAnimation" => {
+                assert_eq!(args["animation"], "attach://animation_file");
+                assert_eq!(args["animation_file"], expected);
+                assert_eq!(args["width"], "640");
+                assert_eq!(args["height"], "360");
+            }
+            "/botfixture/sendDocument" => {
+                assert_eq!(args["document"], "attach://document_file");
+                assert_eq!(args["document_file"], expected);
+                assert_eq!(args["disable_content_type_detection"], "true");
+                assert!(!args.contains_key("animation"));
+            }
+            _ => panic!("unexpected method {method}"),
+        }
+        Json(json!({"ok":true,"result":{"message_id":1}}))
+    }))
+    .await;
+    let mut cfg = crate::Config::fixture();
+    cfg.telegram_url = telegram.url.clone();
+    cfg.bot_token = "fixture".into();
+    let service = test_support::x_service(cfg, &[&transport.url]).await;
+    let app = router(service.clone(), CancellationToken::new()).unwrap();
+    let (status, _, data) = post(&app, "/v1/x/extractions", json!({"url":POST})).await;
+    assert_eq!(status, 200, "{data:?}");
+    let body: Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(body["media"][0]["is_animated_gif"], true);
+    assert_eq!(body["media"][0]["asset"]["filename"], "123.mp4");
+    for (mode, method) in [("media", "sendAnimation"), ("document", "sendDocument")] {
+        let mut telegram = json!({"chat_id":123,"caption":"source"});
+        if mode == "media" {
+            telegram["supports_streaming"] = json!(true);
+        }
+        let (status, headers, data) = post(&app, "/v1/x/telegram-deliveries",
+            json!({"source":{"extraction_id":body["extraction_id"]},"delivery":mode,"telegram":telegram})).await;
+        assert_eq!(status, 200, "{data:?}");
+        assert_eq!(headers["x-telegram-method"], method);
+    }
+    test_support::close(&service).await;
+}
+
+#[tokio::test]
 async fn x_video_uses_trailing_rotation_for_dimensions_and_cover() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let transport =
-        Server::new(Router::new().fallback(move |r: Request| proxy(r, calls.clone(), true))).await;
+    let transport = Server::new(
+        Router::new().fallback(move |r: Request| proxy(r, calls.clone(), Fixture::RotatedVideo)),
+    )
+    .await;
     let telegram = Server::new(Router::new().fallback(move |r: Request| async move {
         assert_eq!(r.uri().path(), "/botfixture/sendVideo");
         let args = parts(r).await;
@@ -126,8 +205,10 @@ async fn x_video_uses_trailing_rotation_for_dimensions_and_cover() {
 async fn auto_and_fixed_routes_download_and_deliver_ordered_x_albums_through_the_shared_proxy() {
     let lookups = Arc::new(AtomicUsize::new(0));
     let calls = lookups.clone();
-    let transport =
-        Server::new(Router::new().fallback(move |r: Request| proxy(r, calls.clone(), false))).await;
+    let transport = Server::new(
+        Router::new().fallback(move |r: Request| proxy(r, calls.clone(), Fixture::Album)),
+    )
+    .await;
     let uploads = Arc::new(AtomicUsize::new(0));
     let sent = uploads.clone();
     let telegram = Server::new(Router::new().fallback(move |r: Request| {
