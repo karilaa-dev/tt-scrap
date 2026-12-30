@@ -225,6 +225,7 @@ pub fn tiktok(batch: &Batch<'_>, id: &str, data: &Value, max_duration: i64) -> R
     let (content_type, media, width, height, duration_seconds, cover) = if populated(images) {
         let slides = array(&images["images"])
             .iter()
+            .take(MAX_POST_MEDIA)
             .enumerate()
             .filter_map(|(i, item)| {
                 let candidates = urls(first([
@@ -839,7 +840,8 @@ pub fn instagram(batch: &Batch<'_>, id: &str, data: &Value, max: i64) -> Result<
         {
             return Err(Error::upstream("Instagram carousel response is incomplete"));
         }
-        // Validate the whole carousel before publishing even one asset.
+        // Check the upstream count before selecting the items we will deliver.
+        let children = &children[..children.len().min(MAX_POST_MEDIA)];
         let mut items = Vec::with_capacity(children.len());
         for v in children {
             items.push(prepare(v, max)?);
@@ -908,6 +910,7 @@ pub fn legacy(batch: &Batch<'_>, id: &str, data: &Value) -> Result<Post> {
     let usable = array(&data["media"])
         .iter()
         .filter(|v| v["url"].as_str().is_some_and(|s| !s.is_empty()))
+        .take(MAX_POST_MEDIA)
         .collect::<Vec<_>>();
     if usable.is_empty() {
         return Err(Error::new(

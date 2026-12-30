@@ -786,22 +786,10 @@ fn streaming_parser_matches_value_normalization_across_edge_cases() {
         ["https://pbs.twimg.com/media/def?format=webp&name=orig"]
     );
 
-    // Error parity: invalid media list, oversized album, unavailable/restricted.
-    let too_many: Vec<Value> = (0..21)
-        .map(|i| {
-            json!({
-                "type": "photo",
-                "media_url_https": format!("https://pbs.twimg.com/media/p{i}.jpg")
-            })
-        })
-        .collect();
+    // Error parity: invalid media list and unavailable/restricted posts.
     let cases = [
         (
             json!({"__typename": "Tweet", "rest_id": "123", "legacy": {"id_str": "123", "extended_entities": {"media": null}, "entities": {"media": [{"type": "photo", "media_url_https": "https://pbs.twimg.com/media/a.jpg"}]}}}),
-            "upstream_extraction_error",
-        ),
-        (
-            json!({"__typename": "Tweet", "rest_id": "123", "legacy": {"id_str": "123", "extended_entities": {"media": too_many}}}),
             "upstream_extraction_error",
         ),
         (

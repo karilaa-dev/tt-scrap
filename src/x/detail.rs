@@ -1,13 +1,13 @@
 //! Deserialize X's guest and post responses directly from the body. Serde
 //! skips arbitrary fields (including quoted posts, users' bios and palettes).
 //! Only the requested post and its optional visibility wrapper are decoded.
+use crate::model::MAX_POST_MEDIA;
 use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 use std::fmt;
 
-const MAX_ATTACHMENTS: usize = 20;
 const MAX_VIDEO_VARIANTS: usize = 64;
 
 fn nullable<'de, D, T>(de: D) -> Result<T, D::Error>
@@ -329,13 +329,12 @@ impl XMedia {
 }
 
 // Only an absent extended media list permits the legacy entities fallback.
-// Never silently truncate an album or publish just its preview.
+// Apply the post limit to the extended list, never substitute its preview.
 #[derive(Default, Debug)]
 pub(crate) enum MediaList {
     #[default]
     Absent,
     Invalid,
-    TooMany,
     Items(Vec<XMedia>),
 }
 
@@ -352,16 +351,13 @@ impl<'de> Deserialize<'de> for MediaList {
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut items = Vec::new();
-                while items.len() < MAX_ATTACHMENTS {
+                while items.len() < MAX_POST_MEDIA {
                     match seq.next_element()? {
                         Some(item) => items.push(item),
                         None => return Ok(MediaList::Items(items)),
                     }
                 }
-                if seq.next_element::<IgnoredAny>()?.is_some() {
-                    while seq.next_element::<IgnoredAny>()?.is_some() {}
-                    return Ok(MediaList::TooMany);
-                }
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(MediaList::Items(items))
             }
         }

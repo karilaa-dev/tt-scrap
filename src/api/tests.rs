@@ -581,6 +581,18 @@ async fn extraction_download_and_confirmed_delivery_over_http() {
 }
 
 #[test]
+fn extraction_schemas_share_the_post_media_limit() {
+    let spec: Value = serde_json::from_str(include_str!("../../openapi.json")).unwrap();
+    for platform in ["TikTok", "Instagram", "X"] {
+        let schema = &spec["components"]["schemas"][format!("{platform}ExtractionResponse")];
+        assert_eq!(
+            schema["properties"]["media"]["maxItems"],
+            crate::model::MAX_POST_MEDIA
+        );
+    }
+}
+
+#[test]
 fn openapi_auto_telegram_source_one_of_is_mutually_exclusive() {
     let spec: Value = serde_json::from_str(include_str!("../../openapi.json")).unwrap();
     let branches = spec["components"]["schemas"]["AutoTelegramSource"]["oneOf"]

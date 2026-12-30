@@ -8,7 +8,7 @@
 //! This module streams directly over the raw JSON bytes, borrowing keys
 //! zero-copy when unescaped, skipping every unused field with `IgnoredAny`,
 //! and preserving exact type-coercion parity with `platform::normalize::tiktok`.
-use crate::platform::fast_i64_str;
+use crate::{model::MAX_POST_MEDIA, platform::fast_i64_str};
 use serde::{
     Deserialize, Deserializer,
     de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
@@ -20,7 +20,6 @@ const NUMBER_TOKEN: &str = "$serde_json::private::Number";
 const MAX_DIRECT_URLS: usize = 32;
 const MAX_PLAY_ADDRS: usize = 32;
 const MAX_BIT_RATES: usize = 64;
-const MAX_SLIDES: usize = 128;
 const MAX_AWEME_DETAILS: usize = 64;
 
 // Optional object and list fields ignore unexpected JSON scalars. Keep the
@@ -799,7 +798,7 @@ impl<'de> Deserialize<'de> for SlideVec {
                 let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(32));
                 while let Some(item) = seq.next_element::<SlideItem>()? {
                     out.push(item);
-                    if out.len() >= MAX_SLIDES {
+                    if out.len() >= MAX_POST_MEDIA {
                         while seq.next_element::<IgnoredAny>()?.is_some() {}
                         break;
                     }

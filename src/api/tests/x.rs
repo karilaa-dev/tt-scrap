@@ -18,7 +18,7 @@ async fn post(app: &Router, path: &str, input: Value) -> (u16, HeaderMap, Bytes)
 #[derive(Clone, Copy, PartialEq)]
 enum Fixture {
     Album,
-    TwentyPhotos,
+    OversizedAlbum,
     RotatedVideo,
     Gif,
 }
@@ -45,9 +45,9 @@ async fn proxy(r: Request, lookups: Arc<AtomicUsize>, fixture: Fixture) -> Respo
         assert_eq!(features["view_counts_everywhere_api_enabled"], true);
         lookups.fetch_add(1, Ordering::SeqCst);
         let mut tweet = x_post("123");
-        if fixture == Fixture::TwentyPhotos {
+        if fixture == Fixture::OversizedAlbum {
             tweet["legacy"]["extended_entities"]["media"] = Value::Array(
-                (0..20)
+                (0..51)
                     .map(|i| {
                         json!({
                             "type": "photo",
@@ -81,7 +81,7 @@ async fn proxy(r: Request, lookups: Arc<AtomicUsize>, fixture: Fixture) -> Respo
         assert!(!r.headers().contains_key(header));
     }
     match (host, r.uri().path()) {
-        ("pbs.twimg.com", path) if fixture == Fixture::TwentyPhotos => {
+        ("pbs.twimg.com", path) if fixture == Fixture::OversizedAlbum => {
             let index: u16 = path.strip_prefix("/media/").unwrap().parse().unwrap();
             jpeg(100 + index, 100).into_response()
         }
@@ -120,10 +120,10 @@ async fn proxy(r: Request, lookups: Arc<AtomicUsize>, fixture: Fixture) -> Respo
 }
 
 #[tokio::test]
-async fn twenty_x_photos_arrive_in_two_ordered_telegram_albums() {
+async fn oversized_x_album_delivers_the_first_fifty_photos_in_order() {
     let calls = Arc::new(AtomicUsize::new(0));
     let transport = Server::new(
-        Router::new().fallback(move |r: Request| proxy(r, calls.clone(), Fixture::TwentyPhotos)),
+        Router::new().fallback(move |r: Request| proxy(r, calls.clone(), Fixture::OversizedAlbum)),
     )
     .await;
     let uploads = Arc::new(AtomicUsize::new(0));
@@ -157,7 +157,7 @@ async fn twenty_x_photos_arrive_in_two_ordered_telegram_albums() {
     )
     .await;
     assert_eq!(status, 200, "{data:?}");
-    assert_eq!(uploads.load(Ordering::SeqCst), 2);
+    assert_eq!(uploads.load(Ordering::SeqCst), 5);
     test_support::close(&service).await;
 }
 

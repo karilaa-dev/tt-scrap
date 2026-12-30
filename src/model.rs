@@ -9,6 +9,9 @@ use crate::{
     cache::{Cache, UuidBuildHasher, fast_uuid},
 };
 
+/// Keep the same ordered prefix for extraction, downloads and Telegram delivery.
+pub(crate) const MAX_POST_MEDIA: usize = 50;
+
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {

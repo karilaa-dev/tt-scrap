@@ -92,6 +92,51 @@ fn ordered_carousel_is_all_or_nothing() {
 }
 
 #[test]
+fn slides_and_carousels_keep_the_same_ordered_prefix_across_providers() {
+    let assets = Assets::new(&Config::fixture());
+    let tt = assets.batch(Route::TikTok {
+        identity: "i".into(),
+        user_agent: "ua".into(),
+        referer: "url".into(),
+    });
+    let ig = assets.batch(Route::Instagram("one".into()));
+    let items: Vec<_> = (0..51)
+        .map(|i| {
+            let url = format!("https://cdn/{i}.jpg");
+            json!({
+                "display_image":{"url_list":[url]},
+                "media_type":1, "image_versions2":{"candidates":[{"url":url}]},
+                "url":url
+            })
+        })
+        .collect();
+    let data = json!({"aweme_id":"123","image_post_info":{"images":items}});
+    let parsed = crate::tiktok::detail::parse_aweme(&serde_json::to_vec(&data).unwrap()).unwrap();
+    let carousel = json!({"carousel_media_count":51,"carousel_media":items});
+    for post in [
+        tiktok(&tt, "123", &data, 0).unwrap(),
+        tiktok_aweme(&tt, "123", parsed, 0).unwrap(),
+        instagram(&ig, "code", &carousel, 0).unwrap(),
+        legacy(
+            &assets.batch(Route::Legacy),
+            "code",
+            &json!({"media":items}),
+        )
+        .unwrap(),
+    ] {
+        let value = serde_json::to_value(post).unwrap();
+        let media = value["media"].as_array().unwrap();
+        assert_eq!(media.len(), 50);
+        for (i, item) in media.iter().enumerate() {
+            let asset = item.get("asset").unwrap_or(item);
+            assert_eq!(asset["position"], i);
+            let source = assets.get(asset["asset_id"].as_str().unwrap()).unwrap();
+            assert_eq!(source.urls[0], format!("https://cdn/{i}.jpg"));
+        }
+    }
+}
+
+#[test]
 fn tiktok_slides_music_and_large_numeric_id() {
     let a = Assets::new(&Config::fixture());
     let batch = a.batch(Route::TikTok {

@@ -231,9 +231,6 @@ fn normalize_tweet<T>(
         (MediaList::Invalid, _) | (MediaList::Absent, MediaList::Invalid) => {
             return Err(Error::upstream("Invalid X media list"));
         }
-        (MediaList::TooMany, _) | (MediaList::Absent, MediaList::TooMany) => {
-            return Err(Error::upstream("X post contains too many attachments"));
-        }
         (MediaList::Items(list), _) | (MediaList::Absent, MediaList::Items(list)) => {
             list.as_slice()
         }

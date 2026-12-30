@@ -31,6 +31,8 @@ Open `/docs` or `/redoc` on the running service for interactive documentation. S
 
 Instagram posts can include music metadata and cover art. When that metadata is present, `music.audio` is always `null`. Clients should offer an audio download only when the extraction includes an audio asset. TikTok can supply one.
 
+For TikTok, Instagram and X, extraction and delivery include up to the first 50 photos and videos in source order. Telegram receives batches of up to 10 items.
+
 Telegram albums can return HTTP 207 after partial delivery. A lost response after an upload commits can leave its outcome unknown. Check before resending. Clients that need a shared deadline and NDJSON progress can use the [TikTok operation protocol](docs/tiktok-operation.md).
 
 ### X (Twitter)
@@ -39,9 +41,9 @@ Use a public `https://x.com/<handle>/status/<id>` or `https://twitter.com/<handl
 
 | POST route | Request and result |
 | --- | --- |
-| `/v1/x/extractions` | Send `{"url":"https://x.com/example/status/123"}` with a real post URL. The response includes `platform: "x"`, the post ID as a string, and the full ordered `media` array. Use `refresh: true` for fresh metadata. |
+| `/v1/x/extractions` | Send `{"url":"https://x.com/example/status/123"}` with a real post URL. The response includes `platform: "x"`, the post ID as a string, and the ordered `media` array. Use `refresh: true` for fresh metadata. |
 | `/v1/x/downloads` | Send the URL and an optional zero-based `index`. Without an index, `/photo/2` or `/video/2` selects the second attachment across the whole album. Other links default to the first item. |
-| `/v1/x/telegram-deliveries` | Supply `source.url` or `source.extraction_id` and `telegram.chat_id`. Both `media` and `document` deliver the whole post in order. |
+| `/v1/x/telegram-deliveries` | Supply `source.url` or `source.extraction_id` and `telegram.chat_id`. Both `media` and `document` deliver the extracted items in order. |
 
 The extractor selects original-size photos and progressive MP4 videos, including animated GIFs that X serves as MP4. The extraction marks these videos with `is_animated_gif: true`. Telegram receives a standalone GIF as an animation in media mode and the complete MP4 file in document mode. GIFs in albums stay videos to preserve grouping.
 
