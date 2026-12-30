@@ -46,7 +46,7 @@ rand = "0.8"
 rc4 = "0.1"
 regex = "1"
 reqwest = { version = "0.12.28", default-features = false, features = ["http2", "rustls-tls-webpki-roots-no-provider", "cookies", "gzip", "deflate", "brotli", "json", "socks", "stream"] }
-rsa = "0.9"
+rsa = "0.10"
 rustls = { version = "0.23", features = ["prefer-post-quantum"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
