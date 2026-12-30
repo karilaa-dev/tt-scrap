@@ -18,6 +18,7 @@ async fn post(app: &Router, path: &str, input: Value) -> (u16, HeaderMap, Bytes)
 #[derive(Clone, Copy, PartialEq)]
 enum Fixture {
     Album,
+    TwentyPhotos,
     RotatedVideo,
     Gif,
 }
@@ -44,7 +45,18 @@ async fn proxy(r: Request, lookups: Arc<AtomicUsize>, fixture: Fixture) -> Respo
         assert_eq!(features["view_counts_everywhere_api_enabled"], true);
         lookups.fetch_add(1, Ordering::SeqCst);
         let mut tweet = x_post("123");
-        if fixture != Fixture::Album {
+        if fixture == Fixture::TwentyPhotos {
+            tweet["legacy"]["extended_entities"]["media"] = Value::Array(
+                (0..20)
+                    .map(|i| {
+                        json!({
+                            "type": "photo",
+                            "media_url_https": format!("https://pbs.twimg.com/media/{i}.jpg")
+                        })
+                    })
+                    .collect(),
+            );
+        } else if fixture != Fixture::Album {
             tweet["legacy"]["extended_entities"]["media"]
                 .as_array_mut()
                 .unwrap()
@@ -69,6 +81,10 @@ async fn proxy(r: Request, lookups: Arc<AtomicUsize>, fixture: Fixture) -> Respo
         assert!(!r.headers().contains_key(header));
     }
     match (host, r.uri().path()) {
+        ("pbs.twimg.com", path) if fixture == Fixture::TwentyPhotos => {
+            let index: u16 = path.strip_prefix("/media/").unwrap().parse().unwrap();
+            jpeg(100 + index, 100).into_response()
+        }
         ("pbs.twimg.com", "/media/example") => {
             assert!(matches!(
                 r.uri().query(),
@@ -101,6 +117,48 @@ async fn proxy(r: Request, lookups: Arc<AtomicUsize>, fixture: Fixture) -> Respo
         }
         _ => panic!("unexpected upstream request"),
     }
+}
+
+#[tokio::test]
+async fn twenty_x_photos_arrive_in_two_ordered_telegram_albums() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = Server::new(
+        Router::new().fallback(move |r: Request| proxy(r, calls.clone(), Fixture::TwentyPhotos)),
+    )
+    .await;
+    let uploads = Arc::new(AtomicUsize::new(0));
+    let sent = uploads.clone();
+    let telegram = Server::new(Router::new().fallback(move |r: Request| {
+        let batch = sent.fetch_add(1, Ordering::SeqCst);
+        async move {
+            assert_eq!(r.uri().path(), "/botfixture/sendMediaGroup");
+            let args = parts(r).await;
+            let media: Vec<Value> = serde_json::from_slice(&args["media"]).unwrap();
+            assert_eq!(media.len(), 10);
+            for (i, item) in media.iter().enumerate() {
+                let field = format!("media_{batch}_{i}");
+                assert_eq!(item["type"], "photo");
+                assert_eq!(item["media"], format!("attach://{field}"));
+                assert_eq!(args[&field], jpeg(100 + (batch * 10 + i) as u16, 100));
+            }
+            Json(json!({"ok":true,"result":[]}))
+        }
+    }))
+    .await;
+    let mut cfg = crate::Config::fixture();
+    cfg.telegram_url = telegram.url.clone();
+    cfg.bot_token = "fixture".into();
+    let service = test_support::x_service(cfg, &[&transport.url]).await;
+    let app = router(service.clone(), CancellationToken::new()).unwrap();
+    let (status, _, data) = post(
+        &app,
+        "/v1/x/telegram-deliveries",
+        json!({"source":{"url":POST},"telegram":{"chat_id":123}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{data:?}");
+    assert_eq!(uploads.load(Ordering::SeqCst), 2);
+    test_support::close(&service).await;
 }
 
 #[tokio::test]

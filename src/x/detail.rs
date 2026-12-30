@@ -7,7 +7,7 @@ use serde::{
 };
 use std::fmt;
 
-const MAX_ATTACHMENTS: usize = 16;
+const MAX_ATTACHMENTS: usize = 20;
 const MAX_VIDEO_VARIANTS: usize = 64;
 
 fn nullable<'de, D, T>(de: D) -> Result<T, D::Error>

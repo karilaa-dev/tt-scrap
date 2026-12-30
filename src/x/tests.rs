@@ -786,8 +786,8 @@ fn streaming_parser_matches_value_normalization_across_edge_cases() {
         ["https://pbs.twimg.com/media/def?format=webp&name=orig"]
     );
 
-    // Error parity: invalid media list, >16 attachments, unavailable/restricted.
-    let too_many: Vec<Value> = (0..17)
+    // Error parity: invalid media list, oversized album, unavailable/restricted.
+    let too_many: Vec<Value> = (0..21)
         .map(|i| {
             json!({
                 "type": "photo",
