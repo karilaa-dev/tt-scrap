@@ -42,7 +42,7 @@ parking_lot = "0.12"
 percent-encoding = "2"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 psl = "2"
-rand = "0.8"
+rand = "0.10"
 rc4 = "0.1"
 regex = "1"
 reqwest = { version = "0.12.28", default-features = false, features = ["http2", "rustls-tls-webpki-roots-no-provider", "cookies", "gzip", "deflate", "brotli", "json", "socks", "stream"] }
