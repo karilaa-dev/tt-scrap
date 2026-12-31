@@ -8,7 +8,7 @@ license-file = "LICENSE.md"
 
 [dependencies]
 aes = "0.8"
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 async-stream = "0.3"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 base64 = "0.22"
