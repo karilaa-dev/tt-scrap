@@ -290,6 +290,15 @@ pub enum MediaRoute {
     Direct,
 }
 
+impl MediaRoute {
+    pub(crate) fn transport(self, direct: &Transport) -> Transport {
+        match self {
+            Self::Proxy(media) => media,
+            Self::Direct => direct.clone(),
+        }
+    }
+}
+
 impl Pool {
     pub async fn open(cfg: Arc<Config>) -> std::result::Result<Arc<Self>, &'static str> {
         let (db, schedule, proxies) = timeout(Duration::from_secs(15), Store::open(&cfg))

@@ -117,7 +117,9 @@ async fn wait_for_cover(mut rx: watch::Receiver<Progress>) -> Option<Arc<Prepare
 fn prefetch_cover_asset(post: &Post) -> Option<&Arc<Asset>> {
     match &post.details {
         Details::TikTok { .. } => post.cover.as_ref(),
-        Details::Instagram { media, .. } | Details::X { media, .. } => media
+        Details::Instagram { media, .. }
+        | Details::X { media, .. }
+        | Details::Pinterest { media, .. } => media
             .first()
             .and_then(|m| m.thumbnail.as_ref())
             .or(post.cover.as_ref()),

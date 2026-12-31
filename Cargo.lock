@@ -2910,6 +2910,7 @@ dependencies = [
  "jpeg-encoder",
  "lru",
  "md-5",
+ "memchr",
  "mime",
  "multer",
  "ofb",

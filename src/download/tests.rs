@@ -20,8 +20,13 @@ pub fn fixture(dl: &Downloader, url: &str, kind: Kind) -> Arc<Source> {
 }
 
 #[tokio::test]
-async fn x_data_only_keeps_metadata_proxied_and_sends_assets_and_covers_directly() {
+async fn public_post_data_only_keeps_metadata_proxied_and_sends_assets_and_covers_directly() {
     let proxy = Server::new(Router::new().fallback(|uri: Uri| async move {
+        if uri.host() == Some("www.pinterest.com") {
+            return axum::Json(serde_json::json!({"resource_response":{"data":{
+                "id":"123","images":{"orig":{"url":"https://i.pinimg.com/originals/1.jpg"}}
+            }}}));
+        }
         assert_eq!(uri.host(), Some("api.x.com"));
         if uri.path().ends_with("activate.json") {
             axum::Json(serde_json::json!({"guest_token":"123456"}))
@@ -33,20 +38,25 @@ async fn x_data_only_keeps_metadata_proxied_and_sends_assets_and_covers_directly
     }))
     .await;
     let direct = Server::new(Router::new().fallback(|uri: Uri| async move {
-        assert_eq!(uri.host(), Some("pbs.twimg.com"));
+        assert!(matches!(uri.host(), Some("pbs.twimg.com" | "i.pinimg.com")));
         test_support::jpeg(320, 180)
     }))
     .await;
     let mut cfg = crate::Config::fixture();
     cfg.data_only = true;
-    let s = test_support::x_service(cfg, &[&proxy.url]).await;
+    let s = test_support::proxy_service(cfg, &[&proxy.url]).await;
     let op = Operation::default();
     let post = s
         .x("https://x.com/i/status/123", false, &op)
         .await
         .unwrap()
         .post;
-    // A TikTok request can cool this route after X extraction. Neither
+    let pin = s
+        .pinterest("https://pinterest.com/pin/123", false, &op)
+        .await
+        .unwrap()
+        .post;
+    // A TikTok request can cool this route after public extraction. Neither
     // the direct photo nor its cover needs that proxy to stay available.
     s.tt.cool_proxy(0, Duration::from_secs(60));
     assert_eq!(s.tt.shared_proxy(0).err().unwrap().status, 429);
@@ -55,20 +65,24 @@ async fn x_data_only_keeps_metadata_proxied_and_sends_assets_and_covers_directly
     let dl = Arc::get_mut(&mut dl).unwrap();
     dl.direct = net::Transport::open_media(&direct.url, 1).unwrap();
     dl.direct.mock_loopback_proxy();
-    let cover = s
-        .assets
-        .get_id(post.cover.as_ref().unwrap().asset_id)
-        .unwrap();
-    assert!(
-        dl.fetch_cover(&cover, 64 << 10, Duration::from_secs(1))
-            .await
-            .is_some()
-    );
-    let crate::model::Details::X { media, .. } = &post.details else {
-        panic!()
-    };
-    let photo = s.assets.get_id(media[0].asset.asset_id).unwrap();
-    assert_eq!(dl.asset(&photo, &op).await.unwrap().file.mime, "image/jpeg");
+    for post in [post, pin] {
+        let cover = s
+            .assets
+            .get_id(post.cover.as_ref().unwrap().asset_id)
+            .unwrap();
+        assert!(
+            dl.fetch_cover(&cover, 64 << 10, Duration::from_secs(1))
+                .await
+                .is_some()
+        );
+        let (crate::model::Details::X { media, .. }
+        | crate::model::Details::Pinterest { media, .. }) = &post.details
+        else {
+            panic!()
+        };
+        let photo = s.assets.get_id(media[0].asset.asset_id).unwrap();
+        assert_eq!(dl.asset(&photo, &op).await.unwrap().file.mime, "image/jpeg");
+    }
     test_support::close(&s).await;
 }
 

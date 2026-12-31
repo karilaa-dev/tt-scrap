@@ -148,7 +148,7 @@ async fn oversized_x_album_delivers_the_first_fifty_photos_in_order() {
     let mut cfg = crate::Config::fixture();
     cfg.telegram_url = telegram.url.clone();
     cfg.bot_token = "fixture".into();
-    let service = test_support::x_service(cfg, &[&transport.url]).await;
+    let service = test_support::proxy_service(cfg, &[&transport.url]).await;
     let app = router(service.clone(), CancellationToken::new()).unwrap();
     let (status, _, data) = post(
         &app,
@@ -203,7 +203,7 @@ async fn x_gif_sends_an_animation_or_the_complete_mp4_document() {
     let mut cfg = crate::Config::fixture();
     cfg.telegram_url = telegram.url.clone();
     cfg.bot_token = "fixture".into();
-    let service = test_support::x_service(cfg, &[&transport.url]).await;
+    let service = test_support::proxy_service(cfg, &[&transport.url]).await;
     let app = router(service.clone(), CancellationToken::new()).unwrap();
     let (status, _, data) = post(&app, "/v1/x/extractions", json!({"url":POST})).await;
     assert_eq!(status, 200, "{data:?}");
@@ -243,7 +243,7 @@ async fn x_video_uses_trailing_rotation_for_dimensions_and_cover() {
     let mut cfg = crate::Config::fixture();
     cfg.telegram_url = telegram.url.clone();
     cfg.bot_token = "fixture".into();
-    let service = test_support::x_service(cfg, &[&transport.url]).await;
+    let service = test_support::proxy_service(cfg, &[&transport.url]).await;
     let app = router(service.clone(), CancellationToken::new()).unwrap();
     let (status, _, data) = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -304,7 +304,7 @@ async fn auto_and_fixed_routes_download_and_deliver_ordered_x_albums_through_the
     let mut cfg = crate::Config::fixture();
     cfg.telegram_url = telegram.url.clone();
     cfg.bot_token = "fixture".into();
-    let service = test_support::x_service(cfg, &[&transport.url]).await;
+    let service = test_support::proxy_service(cfg, &[&transport.url]).await;
     let app = router(service.clone(), CancellationToken::new()).unwrap();
     let (code, _, data) = post(&app, AUTO_EXTRACT, json!({"url":ALIAS})).await;
     assert_eq!(code, 200, "{data:?}");

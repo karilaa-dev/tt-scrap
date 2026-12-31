@@ -167,7 +167,7 @@ impl Plan {
         fields: Fields,
         document: bool,
     ) -> Result<Self> {
-        let mixed_media = matches!(post.details, Details::Instagram { .. } | Details::X { .. });
+        let mixed_media = !matches!(post.details, Details::TikTok { .. });
         let item = |asset: &Asset, cover, duration| -> Result<Item> {
             Ok(Item {
                 source: s.assets.get_id(asset.asset_id)?,
@@ -184,7 +184,7 @@ impl Plan {
                 .iter()
                 .map(|m| item(&m.asset, m.thumbnail.clone(), None))
                 .collect::<Result<Vec<_>>>()?,
-            Details::X { media, .. } => media
+            Details::X { media, .. } | Details::Pinterest { media, .. } => media
                 .iter()
                 .map(|m| item(&m.asset, m.thumbnail.clone(), m.duration_seconds))
                 .collect::<Result<Vec<_>>>()?,

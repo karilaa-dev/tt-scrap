@@ -12,6 +12,7 @@ use crate::{
     model::{Assets, Extraction, MusicResponse, Post, Route},
     net,
     operation::Operation,
+    pinterest,
     tiktok::detail::Aweme,
     x,
 };
@@ -24,12 +25,17 @@ pub struct Service {
     pub cfg: Arc<Config>,
     pub assets: Assets,
     pub tt: Arc<identity::Pool>,
+    pub(crate) direct_media: net::Transport,
     pub ig: Arc<instagram::Pool>,
     pub resolver: Resolver,
     tt_posts: Memo<Post>,
     ig_posts: Memo<Post>,
     x_client: x::Client,
     x_posts: Memo<Post>,
+    pinterest_client: pinterest::Client,
+    pinterest_codes: Memo<String>,
+    pinterest_posts: Memo<Post>,
+    pinterest_extractions: Cache<Post, Uuid, UuidBuildHasher>,
     music: Memo<MusicResponse>,
     tt_extractions: Cache<Post, Uuid, UuidBuildHasher>,
     ig_extractions: Cache<Post, Uuid, UuidBuildHasher>,
@@ -71,7 +77,12 @@ impl Service {
         let cap = cfg.cache_max;
         Ok(Arc::new(Self {
             resolver: Resolver::new(&cfg, tt.clients()),
+            direct_media: net::Transport::open_media("", cfg.connections)?,
             x_client: x::Client::new(&tt),
+            pinterest_client: pinterest::Client::new(&tt),
+            pinterest_codes: Memo::new(cap, cfg.resolution_ttl),
+            pinterest_posts: Memo::new(cap, cfg.cache_ttl),
+            pinterest_extractions: Cache::with_hasher(response_capacity(cap), UuidBuildHasher),
             assets: Assets::new(&cfg),
             tt,
             ig,
@@ -109,6 +120,7 @@ impl Service {
             Platform::TikTok => &self.tt_extractions,
             Platform::Instagram => &self.ig_extractions,
             Platform::X => &self.x_extractions,
+            Platform::Pinterest => &self.pinterest_extractions,
         };
         cache.get(&id).ok_or_else(Error::missing_extraction)
     }
@@ -121,6 +133,8 @@ impl Service {
             Ok(Platform::Instagram)
         } else if self.x_extractions.get(&id).is_some() {
             Ok(Platform::X)
+        } else if self.pinterest_extractions.get(&id).is_some() {
+            Ok(Platform::Pinterest)
         } else {
             Err(Error::missing_extraction())
         }
@@ -136,7 +150,59 @@ impl Service {
             Platform::TikTok => self.tiktok(raw, refresh, op).await,
             Platform::Instagram => self.instagram(raw, refresh).await,
             Platform::X => self.x(raw, refresh, op).await,
+            Platform::Pinterest => self.pinterest(raw, refresh, op).await,
         }
+    }
+
+    pub async fn pinterest(&self, raw: &str, refresh: bool, op: &Operation) -> Result<Extraction> {
+        let url = url::Url::parse(raw).map_err(|_| Error::link("Invalid Pinterest URL"))?;
+        let resolved;
+        let id = match pinterest::link(raw.trim(), &url)
+            .ok_or_else(|| Error::link("Unsupported Pinterest Pin URL"))?
+        {
+            pinterest::Link::Id(id) => id,
+            pinterest::Link::Short(code) => {
+                resolved = self
+                    .pinterest_codes
+                    .lookup(code, refresh, || async {
+                        let _permit = self.gate.acquire().await?;
+                        let id = self
+                            .pinterest_client
+                            .resolve(&self.tt, &self.cfg, code, op)
+                            .await?;
+                        Ok((Arc::new(id), Instant::now() + self.cfg.resolution_ttl))
+                    })
+                    .await?;
+                &resolved
+            }
+        };
+        let fetch = |force| {
+            self.pinterest_posts.lookup(id, force, || async {
+                let _permit = self.gate.acquire().await?;
+                let (proxy, mut data) = self
+                    .pinterest_client
+                    .detail(&self.tt, &self.cfg, id, op)
+                    .await?;
+                if let Some(url) = data.video_to_measure()
+                    && let Ok(route) = self.tt.shared_media_route(proxy)
+                    && let Some(info) =
+                        pinterest::video_info(&route.transport(&self.direct_media), url, op).await
+                {
+                    data.apply_video_info(info, self.cfg.max_duration)?;
+                }
+                let post = data.register(&self.assets.batch(Route::Pinterest(proxy)), id);
+                let until = post.expiry;
+                Ok((Arc::new(post), until))
+            })
+        };
+        let post = live_metadata(refresh, fetch, |p| self.assets.post_live(p)).await?;
+        self.pinterest_extractions
+            .insert_key(post.extraction_id, post.clone(), post.expiry);
+        Ok(Extraction {
+            source_url: raw.into(),
+            resolved_url: format!("https://www.pinterest.com/pin/{id}/"),
+            post,
+        })
     }
 
     pub async fn x(&self, raw: &str, refresh: bool, op: &Operation) -> Result<Extraction> {

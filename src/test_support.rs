@@ -73,7 +73,10 @@ pub async fn close(service: &crate::platform::Service) {
     assert!(service.tt.close().await);
 }
 
-pub async fn x_service(cfg: Config, proxies: &[&str]) -> std::sync::Arc<crate::platform::Service> {
+pub async fn proxy_service(
+    cfg: Config,
+    proxies: &[&str],
+) -> std::sync::Arc<crate::platform::Service> {
     let cfg = std::sync::Arc::new(cfg);
     let tt = crate::identity::Pool::fixture_proxies(cfg.clone(), proxies);
     let ig = crate::instagram::Pool::fixture(cfg.clone(), "http://127.0.0.1:1").await;

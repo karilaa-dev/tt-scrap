@@ -9,6 +9,8 @@ use crate::{
 };
 use axum::{Json, Router, extract::Request, http::StatusCode, response::IntoResponse};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::time::{sleep, timeout};
 
 #[test]
 fn status_links_are_strict_and_attachment_indices_are_one_based() {
@@ -212,7 +214,7 @@ async fn concurrent_posts_share_a_guest_and_rejections_refresh_it() {
     .await;
     let mut cfg = Config::fixture();
     cfg.retry_delay = Duration::ZERO;
-    let s = test_support::x_service(cfg, &[&server.url]).await;
+    let s = test_support::proxy_service(cfg, &[&server.url]).await;
     let op = Operation::default();
     let (a, b, alias) = tokio::join!(
         s.x("https://x.com/i/status/1", false, &op),
@@ -295,7 +297,7 @@ async fn x_reset_time_applies_to_one_route_and_does_not_consume_a_spurious_retry
     assert_eq!(err.status, 429);
     assert!((290..=300).contains(&err.cooldown.unwrap().as_secs()));
     assert!(events.try_recv().is_err());
-    assert!(client.sessions[0].cooling());
+    assert!(client.routes.sessions[0].cooling());
     assert!(pool.shared_proxy(0).is_ok());
     assert!(pool.close().await);
 }
@@ -319,7 +321,7 @@ async fn rate_limited_guest_skips_its_route_without_disabling_tiktok() {
     .await;
     let mut cfg = Config::fixture();
     cfg.retry_delay = Duration::ZERO;
-    let s = test_support::x_service(cfg, &[&first.url, &second.url]).await;
+    let s = test_support::proxy_service(cfg, &[&first.url, &second.url]).await;
     let op = Operation::default();
     let url = "https://twitter.com/i/status/123";
     let a = s.x(url, false, &op).await.unwrap();
@@ -369,7 +371,7 @@ async fn concurrent_stale_guest_rejection_coalesces_refresh_without_sleeping_or_
     // not sleep or spend a route retry.
     cfg.retry_delay = Duration::from_secs(5);
     cfg.info_attempts = 1;
-    let s = test_support::x_service(cfg, &[&server.url]).await;
+    let s = test_support::proxy_service(cfg, &[&server.url]).await;
     let warmup = Operation::default();
     s.x("https://x.com/i/status/1", false, &warmup)
         .await

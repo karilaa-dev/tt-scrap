@@ -35,6 +35,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 lru = "0.18"
 md-5 = "0.10"
+memchr = "2"
 mime = "0.3"
 multer = "3"
 ofb = "0.6"

@@ -72,7 +72,7 @@ enum Binding {
         referer: String,
     },
     Instagram(instagram::Lease),
-    X(net::Transport),
+    Public(net::Transport, Policy),
     Direct,
 }
 enum Pass {
@@ -124,7 +124,7 @@ impl Downloader {
         let cfg = &service.cfg;
         Ok(Arc::new(Self {
             store: Store::new(cfg),
-            direct: net::Transport::open_media("", cfg.connections)?,
+            direct: service.direct_media.clone(),
             gate: Gate::new(cfg.download_concurrency, cfg.max_queue),
             weak_etag_hosts: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
@@ -173,11 +173,12 @@ impl Downloader {
         self.batch_for_sources(route, &[]).await
     }
 
-    fn x_transport(&self, proxy: usize) -> Result<net::Transport> {
-        Ok(match self.service.tt.shared_media_route(proxy)? {
-            identity::MediaRoute::Direct => self.direct.clone(),
-            identity::MediaRoute::Proxy(media) => media,
-        })
+    fn shared_transport(&self, proxy: usize) -> Result<net::Transport> {
+        Ok(self
+            .service
+            .tt
+            .shared_media_route(proxy)?
+            .transport(&self.direct))
     }
 
     /// Acquire a transfer batch for a known set of sources. When every TikTok
@@ -196,10 +197,7 @@ impl Downloader {
                 referer,
             } if !sources.is_empty() && sources.iter().all(|s| !needs_tiktok_lease(&s.urls)) => {
                 let (route, proxy_version) = self.service.tt.media_route(identity)?;
-                let transport = match route {
-                    identity::MediaRoute::Proxy(t) => t,
-                    identity::MediaRoute::Direct => self.direct.clone(),
-                };
+                let transport = route.transport(&self.direct);
                 Binding::TikTokMedia {
                     identity: identity.clone(),
                     proxy_version,
@@ -212,7 +210,10 @@ impl Downloader {
                 Binding::TikTok(self.service.tt.acquire(Some(identity)).await?)
             }
             Route::Instagram(id) => Binding::Instagram(self.service.ig.media(id).await?),
-            Route::X(proxy) => Binding::X(self.x_transport(*proxy)?),
+            Route::X(proxy) => Binding::Public(self.shared_transport(*proxy)?, Policy::X),
+            Route::Pinterest(proxy) => {
+                Binding::Public(self.shared_transport(*proxy)?, Policy::Pinterest)
+            }
             Route::Legacy => Binding::Direct,
         };
         Ok(Batch {
@@ -279,10 +280,7 @@ impl Downloader {
                     headers.insert("referer", v);
                 }
                 let (route, _) = self.service.tt.media_route(identity).ok()?;
-                let t = match route {
-                    identity::MediaRoute::Proxy(t) => t,
-                    identity::MediaRoute::Direct => self.direct.clone(),
-                };
+                let t = route.transport(&self.direct);
                 (t, Policy::TikTokCdn)
             }
             Route::Instagram(id) => {
@@ -290,9 +288,13 @@ impl Downloader {
                 let t = self.service.ig.media_transport(id)?;
                 (t, Policy::Instagram)
             }
+            Route::Pinterest(proxy) => {
+                headers.insert("user-agent", HeaderValue::from_static(net::BROWSER));
+                (self.shared_transport(*proxy).ok()?, Policy::Pinterest)
+            }
             Route::X(proxy) => {
                 headers.insert("user-agent", HeaderValue::from_static(net::BROWSER));
-                (self.x_transport(*proxy).ok()?, Policy::X)
+                (self.shared_transport(*proxy).ok()?, Policy::X)
             }
             Route::Legacy => {
                 headers.insert("user-agent", HeaderValue::from_static(net::BROWSER));
@@ -482,7 +484,11 @@ impl Transfer<'_> {
             {
                 break;
             }
-            if i + 1 < attempts {
+            // A different Pinterest rendition can be immediately usable
+            // when the CDN declines the original. Back off on repeat attempts.
+            let alternate = i + 1 < urls.len()
+                && matches!(self.batch.binding, Binding::Public(_, Policy::Pinterest));
+            if i + 1 < attempts && !alternate {
                 sleep(self.delay(i)).await;
             }
         }
@@ -542,9 +548,9 @@ impl Transfer<'_> {
                 classify_media_response(response, idle).await
             }
             Binding::Instagram(lease) => lease.open(url, &h, wait).await,
-            Binding::X(transport) => {
+            Binding::Public(transport, policy) => {
                 h.insert("user-agent", HeaderValue::from_static(net::BROWSER));
-                Policy::X.fetch(transport, url, &h, wait, 10).await
+                policy.fetch(transport, url, &h, wait, 10).await
             }
             Binding::Direct => {
                 h.insert("user-agent", HeaderValue::from_static(net::BROWSER));
@@ -579,11 +585,11 @@ impl Transfer<'_> {
         if asset.kind == Kind::Video && mime != "video/mp4" {
             return Err(invalid("Upstream video is not MP4"));
         }
-        if matches!(self.batch.binding, Binding::X(_))
+        if matches!(self.batch.binding, Binding::Public(..))
             && asset.kind != Kind::Video
             && !mime.starts_with("image/")
         {
-            return Err(invalid("X returned invalid image data"));
+            return Err(invalid("Upstream returned invalid image data"));
         }
         let writer = self.batch.dl.store.open(total).await?;
         if asset.kind == Kind::Video && self.output.streamed() && total.is_some() {
