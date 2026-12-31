@@ -264,7 +264,7 @@ impl Api {
         match action {
             Action::Resolve => {
                 let url = url()?;
-                Reply::json(200, &self.service.resolver.resolve(&url, false, op).await?)
+                Reply::json(200, &self.service.resolver.resolve_share(&url, op).await?)
             }
             Action::Extract(target) => {
                 let url = url()?;

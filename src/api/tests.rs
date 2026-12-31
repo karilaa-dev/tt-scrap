@@ -644,3 +644,62 @@ fn openapi_auto_telegram_source_one_of_is_mutually_exclusive() {
             .is_object()
     );
 }
+
+#[tokio::test]
+async fn shared_comment_resolution_matches_both_ids_and_survives_missing_text() {
+    const DIRECT: &str =
+        "https://www.tiktok.com/@user/video/123?share_comment_id=9223372036854775809";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let proxy = Server::new(Router::new().fallback(move |r: Request| {
+        let seen = seen.clone();
+        async move {
+            assert_eq!(r.uri().host(), Some("www.tiktok.com"));
+            if r.uri().path() == "/t/example" {
+                return axum::response::Redirect::temporary(DIRECT).into_response();
+            }
+            assert_eq!(r.uri().path(), "/api/comment/list/");
+            assert!(!r.headers().contains_key("cookie"));
+            assert_eq!(r.uri().query(), Some("aweme_id=123&count=1&cursor=0&aid=1988&insert_ids=9223372036854775809"));
+            if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+            axum::Json(json!({"status_code":0,"comments":[
+                {"cid":"456","aweme_id":"123","text":"unrelated"},
+                {"cid":"9223372036854775809","aweme_id":"456","text":"wrong post"},
+                {"cid":"9223372036854775809","aweme_id":"123","text":"A & B","user":{"nickname":"private"}}
+            ]})).into_response()
+        }
+    })).await;
+    let service = test_support::proxy_service(crate::Config::fixture(), &[&proxy.url]).await;
+    let app = router(service.clone(), CancellationToken::new()).unwrap();
+    for (url, expected) in [
+        ("https://www.tiktok.com/t/example", Some("A & B")),
+        (DIRECT, None),
+        (DIRECT, Some("A & B")),
+        ("https://www.tiktok.com/@user/video/123", None),
+        (
+            "https://www.tiktok.com/@user/video/123?share_comment_id=bad",
+            None,
+        ),
+    ] {
+        let (status, _, data) = execute(
+            &app,
+            request("POST", RESOLVE, true)
+                .body(Body::from(json!({"url":url}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let response: Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(response["source_id"], "123");
+        assert_eq!(response["source_url"], url);
+        assert_eq!(
+            response.get("comment_text"),
+            expected.map(Value::from).as_ref()
+        );
+        assert!(!response.to_string().contains("private"));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    test_support::close(&service).await;
+}

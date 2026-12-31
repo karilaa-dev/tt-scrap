@@ -29,6 +29,8 @@ Instagram uses the app backend by default. Mount a private session manifest or d
 
 Open `/docs` or `/redoc` on the running service for interactive documentation. Send `Authorization: Bearer <TT_SCRAP_API_KEY>` on versioned API requests, including downloads. Use `media[].download_url` for TikTok and `media[].asset.download_url` for Instagram, X and Pinterest. The complete [OpenAPI schema](openapi.json) is also available at `/openapi.json`.
 
+`POST /v1/tiktok/resolutions` also returns `comment_text` when the share identifies a public comment and TikTok returns its text. The field contains no author attribution. Missing comments do not prevent resolution or media extraction.
+
 Instagram posts can include music metadata and cover art. When that metadata is present, `music.audio` is always `null`. Clients should offer an audio download only when the extraction includes an audio asset. TikTok can supply one.
 
 For TikTok, Instagram, X and Pinterest, extraction and delivery include up to the first 50 photos and videos in source order. Telegram receives batches of up to 10 items.

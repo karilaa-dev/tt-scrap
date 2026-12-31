@@ -3665,6 +3665,11 @@
             "type": "string",
             "title": "Resolved Url",
             "description": "Full TikTok video or photo URL after following share-link redirects"
+          },
+          "comment_text": {
+            "type": "string",
+            "title": "Comment Text",
+            "description": "Plain text of the shared TikTok comment without author metadata. Omitted for ordinary posts and unavailable comments."
           }
         },
         "type": "object",
