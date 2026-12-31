@@ -43,6 +43,7 @@ async fn upstream(req: Request, calls: Arc<AtomicUsize>) -> Response {
             assert_eq!(options["options"]["field_set_key"], "unauth_react_main_pin");
             Json(json!({"resource_response":{"data":{
                 "id":"1098245059138853643","privacy":"public","reaction_counts":{"1":175,"5":100},
+                "description":"Caption from PinResource",
                 "story_pin_data":{"page_count":1,"pages":[{"blocks":[{"video":{"video_list":{"V_HLSV3_MOBILE":{"url":"https://v1.pinimg.com/videos/stream.m3u8","duration":14201}}}}]}]}
             }}})).into_response()
         }
@@ -51,7 +52,10 @@ async fn upstream(req: Request, calls: Arc<AtomicUsize>) -> Response {
                 "seoViewCount":"184353",
                 "videoList720P":{"v720P":{"url":"https://v1.pinimg.com/videos/clip.mp4","thumbnail":"https://i.pinimg.com/cover.jpg","duration":14201,"width":360,"height":640}}
             }}]}]}});
-            format!(r#"<script>window.__PWS_RELAY_REGISTER_COMPLETED_REQUEST__("q", {{"data":{{"v3GetPinQueryv2":{{"data":{data}}}}}}});</script>"#).into_response()
+            let props = json!({"initialReduxState":{"pins":{"1098245059138853643":{
+                "id":"1098245059138853643","images":{"orig":{"url":"https://i.pinimg.com/poster.jpg"}}
+            }}}});
+            format!(r#"<script id="__PWS_INITIAL_PROPS__">{props}</script><script>window.__PWS_RELAY_REGISTER_COMPLETED_REQUEST__("q", {{"data":{{"v3GetPinQueryv2":{{"data":{data}}}}}}});</script>"#).into_response()
         }
         ("v1.pinimg.com", "/videos/clip.mp4") => {
             mp4::video_fixture(160_000, 360, 640, true).into_response()
@@ -105,6 +109,7 @@ async fn pinterest_shares_use_the_proxy_for_resolution_post_fallback_cdn_and_cov
     assert_eq!(body["resolved_url"], CANONICAL);
     assert_eq!(body["source_id"], "1098245059138853643");
     assert_eq!(body["likes"], 175);
+    assert_eq!(body["caption"], "Caption from PinResource");
     assert_eq!(body["views"], 184353);
     assert_eq!(body["duration_seconds"], 15);
     assert_eq!(body["media"][0]["quality"], "360x640");

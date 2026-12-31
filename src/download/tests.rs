@@ -20,6 +20,68 @@ pub fn fixture(dl: &Downloader, url: &str, kind: Kind) -> Arc<Source> {
 }
 
 #[tokio::test]
+async fn pinterest_size_limit_tries_unseen_renditions_before_returning_413() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let proxy = Server::new(Router::new().fallback(move |uri: Uri| {
+        count.fetch_add(1, Ordering::Relaxed);
+        async move {
+            match uri.path() {
+                "/large.mp4" => mp4::video_fixture(4096, 1080, 1920, true).into_response(),
+                "/small.mp4" => mp4::video_fixture(100, 360, 640, true).into_response(),
+                "/missing.mp4" => StatusCode::FORBIDDEN.into_response(),
+                _ => panic!("unexpected request"),
+            }
+        }
+    }))
+    .await;
+    let mut cfg = crate::Config::fixture();
+    cfg.download_attempts = 5;
+    cfg.retry_delay = Duration::ZERO;
+    let service = test_support::proxy_service(cfg, &[&proxy.url]).await;
+    let dl = Downloader::new(service.clone()).unwrap();
+    for (names, op, succeeds, expected_requests) in [
+        (vec!["large", "small"], budgeted_op(10_000, 2), true, 2),
+        (vec!["large", "small"], budgeted_op(10_000, 3), false, 1),
+        (
+            vec!["large", "missing", "small"],
+            Operation::default(),
+            true,
+            3,
+        ),
+        (vec!["large", "large"], Operation::default(), false, 2),
+        (vec!["large", "missing"], Operation::default(), false, 2),
+    ] {
+        requests.store(0, Ordering::Relaxed);
+        let batch = service.assets.batch(Route::Pinterest(0));
+        let urls = names
+            .iter()
+            .map(|name| format!("https://v1.pinimg.com/{name}.mp4"))
+            .collect();
+        let asset = batch.register(urls, Kind::Video, "pin.mp4".into(), 0, 5);
+        let source = service.assets.get_id(asset.asset_id).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let result = dl
+            .batch(source.route.clone())
+            .await
+            .unwrap()
+            .transfer(&source, &op, 1024, false, Some(&tx))
+            .await;
+        if succeeds {
+            let downloaded = result.unwrap();
+            assert_eq!((downloaded.width, downloaded.height), (360, 640));
+            assert!(rx.try_recv().unwrap().size <= 1024);
+        } else {
+            let error = result.err().unwrap();
+            assert_eq!((error.status, error.code), (413, "asset_too_large"));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(requests.load(Ordering::Relaxed), expected_requests);
+    }
+    test_support::close(&service).await;
+}
+
+#[tokio::test]
 async fn public_post_data_only_keeps_metadata_proxied_and_sends_assets_and_covers_directly() {
     let proxy = Server::new(Router::new().fallback(|uri: Uri| async move {
         if uri.host() == Some("www.pinterest.com") {

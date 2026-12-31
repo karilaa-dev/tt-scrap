@@ -237,7 +237,7 @@ fn photo(data: &Value, relay: &Value) -> Result<Item> {
     if let Some(large) = large {
         images.insert(1, large);
     }
-    let urls = distinct(images.into_iter());
+    let urls = distinct(images.into_iter(), 3);
     Ok(Item {
         kind: Kind::Image,
         duration: 0,
@@ -253,13 +253,13 @@ fn dimension(value: &Value) -> i64 {
     count(value).filter(|v| *v <= 65535).unwrap_or_default()
 }
 
-fn distinct<'a>(urls: impl Iterator<Item = Cow<'a, str>>) -> Vec<String> {
-    let mut out = Vec::with_capacity(3);
+fn distinct<'a>(urls: impl Iterator<Item = Cow<'a, str>>, limit: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(limit.min(urls.size_hint().0));
     for url in urls {
         if !out.iter().any(|s: &String| s == url.as_ref()) {
             out.push(url.into_owned());
         }
-        if out.len() == 3 {
+        if out.len() == limit {
             break;
         }
     }
@@ -341,13 +341,17 @@ fn video(sources: &[&Value], poster: &Value, max: i64, views: &mut Option<i64>) 
             .or(fallback_thumb)
             .into_iter()
             .chain(image_url(poster)),
+        2,
     );
     Ok(Item {
         kind: Kind::Video,
         duration: seconds,
         width,
         height,
-        urls: distinct(variants.into_iter().map(|(_, url, _, _, _)| url)),
+        // A normal Pin can offer the original plus four or five smaller
+        // MP4s. Keep the low tiers for byte limits. Transfers still respect
+        // the caller's attempt and time budgets.
+        urls: distinct(variants.into_iter().map(|(_, url, _, _, _)| url), 6),
         cover: (!cover.is_empty()).then_some(cover),
         extension: ".mp4",
     })
@@ -374,11 +378,17 @@ fn pages(data: &Value, relay: &Value, max: i64, views: &mut Option<i64>) -> Resu
             let extra = relay_slots.get(i).unwrap_or(&Value::Null);
             items.push(attachment(slot, extra, max, views)?);
         }
-    } else if !pages.is_empty() || !more.is_empty() {
-        let len = pages.len().max(more.len());
-        if count(&data["story_pin_data"]["page_count"]).is_some_and(|n| n != len as i64) {
-            return Err(Error::upstream("Incomplete Pinterest story"));
-        }
+        return Ok(items);
+    }
+    // A story with no returned pages can still have a top-level cover.
+    // Check the declared count before treating that cover as a standalone Pin.
+    let len = pages.len().max(more.len());
+    let declared = count(&data["story_pin_data"]["page_count"])
+        .max(count(&relay["storyPinData"]["pageCount"]));
+    if declared.is_some_and(|n| n != len as i64) {
+        return Err(Error::upstream("Incomplete Pinterest story"));
+    }
+    if len > 0 {
         for i in 0..len {
             let page = pages.get(i).unwrap_or(&Value::Null);
             let other = more.get(i).unwrap_or(&Value::Null);

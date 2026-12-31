@@ -461,6 +461,8 @@ impl Transfer<'_> {
             return Err(Error::missing_asset());
         }
         let attempts = urls.len().max(self.batch.dl.service.cfg.download_attempts);
+        let pinterest = matches!(self.batch.binding, Binding::Public(_, Policy::Pinterest));
+        let mut oversized = None;
         let mut last = Error::network();
         for i in 0..attempts {
             if i > 0 && !self.op.retry_with_error("media", Some(&last)) {
@@ -478,21 +480,28 @@ impl Transfer<'_> {
                 error_code = last.code,
                 "Media attempt failed"
             );
+            // Pinterest alternatives are distinct encodes. A smaller one can
+            // fit the same upload budget. Never cycle back to a known oversize
+            // file, and keep the 413 if the remaining variants are unavailable.
+            let alternate = pinterest && i + 1 < urls.len();
+            if last.code == "asset_too_large" {
+                if !alternate {
+                    break;
+                }
+                oversized = Some(last.clone());
+            }
             if failure::recoverable(&last)
-                || matches!(last.code, "asset_too_large" | "service_not_configured")
+                || last.code == "service_not_configured"
+                || (oversized.is_some() && !alternate)
                 || !self.op.check_may_retry(&last)
             {
                 break;
             }
-            // A different Pinterest rendition can be immediately usable
-            // when the CDN declines the original. Back off on repeat attempts.
-            let alternate = i + 1 < urls.len()
-                && matches!(self.batch.binding, Binding::Public(_, Policy::Pinterest));
             if i + 1 < attempts && !alternate {
                 sleep(self.delay(i)).await;
             }
         }
-        Err(last)
+        Err(oversized.unwrap_or(last))
     }
     fn delay(&self, i: usize) -> Duration {
         let cfg = &self.batch.dl.service.cfg;

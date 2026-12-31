@@ -78,7 +78,9 @@ fn video() -> Value {
     json!({"video_list":{
         "hls":rendition("main.m3u8",3840,2160),
         "tier":rendition("expMp4/best_t2.mp4",1080,1920),
+        "tier1":rendition("expMp4/best_t1.mp4",1080,1920),
         "small":rendition("low.mp4",720,1280),
+        "smallest":rendition("low_t1.mp4",540,960),
         "720p":rendition("best.mp4",1080,1920),
         "other":{"url":"https://evil.test/video.mp4","width":4096,"height":2160}
     }})
@@ -130,7 +132,9 @@ fn original_photos_and_whole_videos_use_real_dimensions_and_bounded_alternates()
         [
             "https://v1.pinimg.com/videos/best.mp4",
             "https://v1.pinimg.com/videos/expMp4/best_t2.mp4",
-            "https://v1.pinimg.com/videos/low.mp4"
+            "https://v1.pinimg.com/videos/expMp4/best_t1.mp4",
+            "https://v1.pinimg.com/videos/low.mp4",
+            "https://v1.pinimg.com/videos/low_t1.mp4"
         ]
     );
     assert_eq!(media[1].duration_seconds, Some(5));
@@ -172,6 +176,93 @@ fn story_pages_keep_order_skip_stickers_and_obey_the_shared_limit() {
     pin.data["story_pin_data"]["pages"][3]["blocks"][1] =
         json!({"video":{"video_list":{"HLS":rendition("stream.m3u8",1,2)}}});
     assert!(prepare(&pin, 0).is_err());
+}
+
+#[test]
+fn missing_story_pages_do_not_turn_the_cover_into_a_photo_pin() {
+    let mut pin = Pin {
+        data: image(0),
+        relay: Value::Null,
+    };
+    pin.data["story_pin_data"] = json!({"page_count":2});
+    assert_eq!(
+        prepare(&pin, 0).err().unwrap().code,
+        "upstream_extraction_error"
+    );
+    pin.data["story_pin_data"] = Value::Null;
+    pin.relay = json!({"storyPinData":{"pageCount":2,"pages":[]}});
+    assert!(prepare(&pin, 0).is_err());
+    pin.relay["storyPinData"]["pageCount"] = json!(0);
+    assert!(prepare(&pin, 0).is_ok());
+}
+
+#[tokio::test]
+async fn redux_can_complete_pin_media_without_losing_resource_metadata_or_returning_a_poster() {
+    for case in ["story", "video", "poster"] {
+        let server = Server::new(Router::new().fallback(move |req: Request| async move {
+            let mut data = image(0);
+            data["id"] = json!("123");
+            match req.uri().path() {
+                "/resource/PinResource/get/" => {
+                    data["reaction_counts"] = json!({"1":75});
+                    data["description"] = json!("Original caption");
+                    if case == "story" {
+                        data["story_pin_data"] = json!({"page_count":2});
+                    } else {
+                        data["videos"] = json!({"seo_view_count":901,"video_list":{
+                            "hls":rendition("main.m3u8",720,1280)
+                        }});
+                    }
+                    Json(json!({"resource_response":{"data":data}})).into_response()
+                }
+                "/pin/123/" => {
+                    if case == "story" {
+                        data["story_pin_data"] = json!({"pages":[
+                            {"blocks":[{"image":image(1)}]}, {"blocks":[{"image":image(2)}]}
+                        ]});
+                    } else if case == "video" {
+                        data["videos"] = video();
+                    }
+                    let props = json!({"initialReduxState":{"pins":{"123":data}}});
+                    format!(r#"<script id="__PWS_INITIAL_PROPS__">{props}</script>"#)
+                        .into_response()
+                }
+                _ => panic!("unexpected request"),
+            }
+        }))
+        .await;
+        let mut cfg = Config::fixture();
+        cfg.info_attempts = 1;
+        let service = test_support::proxy_service(cfg, &[&server.url]).await;
+        let result = service
+            .pinterest(
+                "https://pinterest.com/pin/123",
+                false,
+                &Operation::default(),
+            )
+            .await;
+        if case == "poster" {
+            assert_eq!(result.unwrap_err().code, "upstream_extraction_error");
+        } else {
+            let post = result.unwrap().post;
+            let Details::Pinterest { media, caption, .. } = &post.details else {
+                panic!()
+            };
+            assert_eq!(post.likes, Some(75));
+            assert_eq!(caption.as_deref(), Some("Original caption"));
+            if case == "story" {
+                assert_eq!(media.len(), 2);
+                for (idx, m) in media.iter().enumerate() {
+                    let src = service.assets.get_id(m.asset.asset_id).unwrap();
+                    assert!(src.urls[0].ends_with(&format!("/{}.jpg", idx + 1)));
+                }
+            } else {
+                assert_eq!(post.content_type, "video");
+                assert_eq!(post.views, Some(901));
+            }
+        }
+        test_support::close(&service).await;
+    }
 }
 
 #[test]

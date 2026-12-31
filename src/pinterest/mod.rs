@@ -350,13 +350,44 @@ impl Session {
             page.await?
         };
         pin.relay = extra.relay;
-        if primary.is_err() && !extra.data.is_null() {
-            pin.data = extra.data;
-        }
         match prepare(&pin, max) {
             Err(e) if e.retryable() && primary.is_ok() => primary,
+            Err(e) if !extra.data.is_null() && (e.retryable() || e.code == "no_media") => {
+                // Try PinResource + Relay first. Only use Redux to fill gaps
+                // if that pair still lacks playable media.
+                supplement(&mut pin.data, extra.data);
+                prepare(&pin, max)
+            }
             result => result,
         }
+    }
+}
+
+// Both inputs have already passed the ID and visibility checks. Preserve
+// PinResource metadata and video markers even if Redux only has a poster.
+// Story pages, blocks and carousel slots are positional, as in normalization.
+fn supplement(resource: &mut Value, redux: Value) {
+    match (resource, redux) {
+        (slot @ Value::Null, value) => *slot = value,
+        (Value::Object(target), Value::Object(fields)) => {
+            for (key, value) in fields {
+                let positional = matches!(key.as_str(), "pages" | "blocks" | "carousel_slots");
+                let field = target.entry(key).or_insert(Value::Null);
+                if positional || !field.is_array() {
+                    supplement(field, value);
+                }
+            }
+        }
+        (Value::Array(items), Value::Array(extra)) => {
+            for (index, item) in extra.into_iter().enumerate() {
+                if let Some(existing) = items.get_mut(index) {
+                    supplement(existing, item);
+                } else {
+                    items.push(item);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
