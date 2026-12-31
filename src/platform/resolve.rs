@@ -110,6 +110,7 @@ pub struct Resolver {
     clients: Vec<net::Transport>,
     next: AtomicUsize,
     gate: Gate,
+    comment_gate: Gate,
     cache: Memo<Resolution>,
     ttl: Duration,
     attempts: usize,
@@ -122,6 +123,9 @@ impl Resolver {
             clients,
             next: AtomicUsize::new(0),
             gate: Gate::new(cfg.connections, cfg.max_queue),
+            // Comments share the per-origin transport limit with www.tiktok.com
+            // redirects. Reserve at least half for required traffic and never queue.
+            comment_gate: Gate::new(cfg.connections / 2, 0),
             cache: Memo::new(cfg.cache_max, cfg.resolution_ttl),
             ttl: cfg.resolution_ttl,
             attempts: cfg.resolve_attempts,
@@ -166,7 +170,7 @@ impl Resolver {
     }
 
     async fn fetch_comment(&self, post_id: &str, comment_id: &str) -> Option<String> {
-        let _permit = self.gate.try_acquire()?;
+        let _permit = self.comment_gate.try_acquire()?;
         let client = self.next_client()?;
         let response = client
             .send(|c| {
@@ -456,6 +460,54 @@ pub fn instagram(raw: &str) -> Result<InstagramLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn stalled_comments_leave_room_for_same_origin_redirects() {
+        use crate::{operation::Operation, test_support::Server};
+        use axum::{Router, extract::Request, response::Redirect};
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let proxy = Server::new(Router::new().fallback(move |r: Request| {
+            let signal = signal.clone();
+            async move {
+                if r.uri().path() == "/api/comment/list/" {
+                    signal.notify_one();
+                    return std::future::pending().await;
+                }
+                Redirect::temporary("https://www.tiktok.com/@user/video/456")
+            }
+        }))
+        .await;
+        let mut cfg = Config::fixture();
+        cfg.connections = 2;
+        let mut client = net::Transport::open_media_single(&proxy.url, cfg.connections).unwrap();
+        client.mock_loopback_proxy();
+        let resolver = Resolver::new(&cfg, vec![client]);
+        let op = Operation::default();
+        let shared = "https://www.tiktok.com/@user/video/123?share_comment_id=789";
+        let stalled = resolver.resolve_share(shared, &op);
+        tokio::pin!(stalled);
+        tokio::select! {
+            _ = started.notified() => {}
+            _ = &mut stalled => panic!("comment request never reached the proxy"),
+        }
+        // A second lookup skips the optional request and both redirect permits remain available.
+        let second = timeout(Duration::from_secs(1), resolver.resolve_share(shared, &op))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(second.comment_text.is_none());
+        let _other_redirect = resolver.gate.try_acquire().unwrap();
+        let post = timeout(
+            Duration::from_secs(1),
+            resolver.resolve("https://www.tiktok.com/t/other", false, &op),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(post.source_id, "456");
+    }
+
     #[tokio::test]
     async fn inline_ids_use_original_decoded_path() {
         let r = Resolver::new(&Config::fixture(), vec![]);
