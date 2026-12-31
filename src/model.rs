@@ -106,7 +106,13 @@ impl Assets {
             .iter()
             .chain(post.music.iter().flat_map(|music| music.assets()));
         match &post.details {
-            Details::TikTok { media } => self.live(common.chain(media)),
+            Details::TikTok { media } => self.live(
+                common.chain(
+                    media
+                        .iter()
+                        .flat_map(|m| std::iter::once(&m.asset).chain(&m.live_photo)),
+                ),
+            ),
             Details::Instagram { media, .. }
             | Details::X { media, .. }
             | Details::Pinterest { media, .. } => self.live(
@@ -253,10 +259,18 @@ pub struct Post {
 }
 
 #[derive(Serialize, Debug)]
+pub struct TikTokMedia {
+    #[serde(flatten)]
+    pub asset: Arc<Asset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_photo: Option<Arc<Asset>>,
+}
+
+#[derive(Serialize, Debug)]
 #[serde(tag = "platform", rename_all = "lowercase")]
 pub enum Details {
     TikTok {
-        media: Vec<Arc<Asset>>,
+        media: Vec<TikTokMedia>,
     },
     Instagram {
         method: &'static str,

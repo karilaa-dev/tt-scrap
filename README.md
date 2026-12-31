@@ -33,6 +33,8 @@ Instagram posts can include music metadata and cover art. When that metadata is 
 
 For TikTok, Instagram, X and Pinterest, extraction and delivery include up to the first 50 photos and videos in source order. Telegram receives batches of up to 10 items.
 
+For a TikTok Live Photo, `media[].download_url` serves the still and `media[].live_photo.download_url` serves the motion clip. Telegram media delivery pairs them as one Live Photo, including in mixed albums. If the clip is missing, invalid, over 10 seconds or over 10 MB, delivery uses the still. Document mode sends only the still.
+
 Telegram albums can return HTTP 207 after partial delivery. A lost response after an upload commits can leave its outcome unknown. Check before resending. Clients that need a shared deadline and NDJSON progress can use the [TikTok operation protocol](docs/tiktok-operation.md).
 
 ### Pinterest

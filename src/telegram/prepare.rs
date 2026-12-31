@@ -17,6 +17,7 @@ use tokio::{sync::mpsc, time::timeout};
 pub(super) struct Prepared {
     pub kind: Kind,
     pub file: MediaFile,
+    pub motion: Option<MediaFile>,
     pub thumbnail: Option<MediaFile>,
     pub dimensions: Option<(u32, u32)>,
 }
@@ -43,6 +44,7 @@ impl Prepared {
         Self {
             kind,
             file,
+            motion: None,
             thumbnail,
             dimensions,
         }
@@ -136,9 +138,31 @@ impl Telegram {
         let download = batch.transfer(&item.source, op, max, false, None);
         let thumb =
             async { Ok::<_, Error>(self.thumbnail(item, document, Some((batch, op))).await) };
-        let (downloaded, thumbnail) = tokio::try_join!(download, thumb)?;
-        self.finish_item(downloaded, thumbnail, kind, document)
+        let motion = async {
+            let source = item.motion.as_ref()?;
+            let max = match self.item_limit(Kind::Video) {
+                0 => 10 << 20,
+                limit => limit.min(10 << 20),
+            };
+            // An unavailable clip must not trigger whole-album recovery or
+            // prevent a usable still from reaching Telegram.
+            let optional = op.optional();
+            let clip = timeout(
+                op.stall_limit(Duration::from_secs(10)),
+                Box::pin(batch.transfer(source, &optional, max, false, None)),
+            )
             .await
+            .ok()?
+            .ok()?;
+            Some(clip.file)
+        };
+        let (downloaded, thumbnail, motion) =
+            tokio::try_join!(download, thumb, async { Ok::<_, Error>(motion.await) })?;
+        let mut prepared = self
+            .finish_item(downloaded, thumbnail, kind, document)
+            .await?;
+        prepared.motion = motion;
+        Ok(prepared)
     }
 
     fn item_limit(&self, kind: Kind) -> u64 {
@@ -192,8 +216,13 @@ impl Telegram {
         for (route, indices) in groups {
             // Never hold more than one identity at once. Unordered completion
             // avoids head-of-line stalls, the index restores album order.
-            let sources: Vec<&crate::model::Source> =
-                indices.iter().map(|&i| &*plan.items[i].source).collect();
+            let sources: Vec<&crate::model::Source> = indices
+                .iter()
+                .flat_map(|&i| {
+                    let item = &plan.items[i];
+                    std::iter::once(item.source.as_ref()).chain(item.motion.as_deref())
+                })
+                .collect();
             let mut batch = self.dl.batch_for_sources(route, &sources).await?;
             let group = loop {
                 let lease = &batch;

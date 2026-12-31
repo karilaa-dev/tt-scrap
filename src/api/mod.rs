@@ -212,7 +212,7 @@ impl Api {
     ) -> Result<Reply> {
         let extraction = self.service.extract(platform, url, refresh, op).await?;
         let asset_id = match &extraction.post.details {
-            Details::TikTok { media } => media.get(index).map(|a| a.asset_id),
+            Details::TikTok { media } => media.get(index).map(|a| a.asset.asset_id),
             Details::Instagram { media, .. }
             | Details::X { media, .. }
             | Details::Pinterest { media, .. } => media.get(index).map(|m| m.asset.asset_id),

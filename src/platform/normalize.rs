@@ -13,7 +13,7 @@ use crate::{
     Error, Result,
     model::*,
     net,
-    tiktok::detail::{Aweme, PlayAddr, RawMusic, RawVideo},
+    tiktok::detail::{Aweme, LivePhoto, PlayAddr, RawMusic, RawVideo, UrlList},
 };
 
 #[inline]
@@ -221,6 +221,40 @@ pub fn tiktok_music(batch: &Batch<'_>, id: &str, value: &Value) -> Option<Arc<Mu
     }))
 }
 
+fn slide(
+    batch: &Batch<'_>,
+    id: &str,
+    i: usize,
+    still: Vec<String>,
+    clip: Option<LivePhoto>,
+    max_duration: i64,
+) -> TikTokMedia {
+    let asset = batch.register(still, Kind::Image, indexed_name(id, i + 1, ".jpg"), i, 0);
+    let live_photo = clip.and_then(|clip| {
+        // Check milliseconds before rounding so 10.001 seconds never reaches Telegram.
+        if !(1..=10_000).contains(&clip.duration)
+            || (max_duration > 0 && clip.duration > max_duration.saturating_mul(1000))
+        {
+            return None;
+        }
+        let urls = if clip.play_addr_h264.0.is_empty() {
+            clip.play_addr.0
+        } else {
+            clip.play_addr_h264.0
+        };
+        (!urls.is_empty()).then(|| {
+            batch.register(
+                urls,
+                Kind::Video,
+                indexed_name(id, i + 1, ".mp4"),
+                i,
+                (clip.duration + 999) / 1000,
+            )
+        })
+    });
+    TikTokMedia { asset, live_photo }
+}
+
 pub fn tiktok(batch: &Batch<'_>, id: &str, data: &Value, max_duration: i64) -> Result<Post> {
     let images = &data["image_post_info"];
     let (content_type, media, width, height, duration_seconds, cover) = if populated(images) {
@@ -235,12 +269,20 @@ pub fn tiktok(batch: &Batch<'_>, id: &str, data: &Value, max_duration: i64) -> R
                     &item["user_watermark_image"],
                 ]));
                 (!candidates.is_empty()).then(|| {
-                    batch.register(
-                        candidates,
-                        Kind::Image,
-                        indexed_name(id, i + 1, ".jpg"),
+                    slide(
+                        batch,
+                        id,
                         i,
-                        0,
+                        candidates,
+                        (item["live_photo_info"]["is_live_photo"] == true).then(|| {
+                            let clip = &item["live_photo_info"]["live_photo"];
+                            LivePhoto {
+                                duration: clip["duration"].as_i64().unwrap_or_default(),
+                                play_addr_h264: UrlList(urls(&clip["play_addr_h264"])),
+                                play_addr: UrlList(urls(&clip["play_addr"])),
+                            }
+                        }),
+                        max_duration,
                     )
                 })
             })
@@ -269,7 +311,10 @@ pub fn tiktok(batch: &Batch<'_>, id: &str, data: &Value, max_duration: i64) -> R
         );
         (
             "video",
-            vec![asset],
+            vec![TikTokMedia {
+                asset,
+                live_photo: None,
+            }],
             positive(best.width),
             positive(best.height),
             positive(seconds),
@@ -400,12 +445,15 @@ pub fn tiktok_aweme(
                         .or(item.user_watermark_image)
                         .unwrap_or_default();
                     (!candidates.is_empty()).then(|| {
-                        batch.register(
-                            candidates,
-                            Kind::Image,
-                            indexed_name(id, i + 1, ".jpg"),
+                        slide(
+                            batch,
+                            id,
                             i,
-                            0,
+                            candidates,
+                            item.live_photo_info
+                                .filter(|info| info.is_live_photo)
+                                .map(|info| info.live_photo),
+                            max_duration,
                         )
                     })
                 })
@@ -434,7 +482,10 @@ pub fn tiktok_aweme(
             let cover = batch.optional(cover_urls, Kind::Cover, suffix_name(id, "_cover.jpg"));
             (
                 "video",
-                vec![asset],
+                vec![TikTokMedia {
+                    asset,
+                    live_photo: None,
+                }],
                 positive(best.width),
                 positive(best.height),
                 positive(seconds),

@@ -279,14 +279,14 @@ fn streaming_tiktok_parser_matches_value_normalization_on_fixtures_and_edge_case
         let urls_v = match &p_val.details {
             Details::TikTok { media } => media
                 .iter()
-                .map(|m| assets_v.get_id(m.asset_id).unwrap().urls.clone())
+                .map(|m| assets_v.get_id(m.asset.asset_id).unwrap().urls.clone())
                 .collect::<Vec<_>>(),
             _ => unreachable!(),
         };
         let urls_s = match &p_str.details {
             Details::TikTok { media } => media
                 .iter()
-                .map(|m| assets_s.get_id(m.asset_id).unwrap().urls.clone())
+                .map(|m| assets_s.get_id(m.asset.asset_id).unwrap().urls.clone())
                 .collect::<Vec<_>>(),
             _ => unreachable!(),
         };
@@ -417,5 +417,54 @@ fn detail_shapes_preserve_numeric_ids_and_validate_after_a_match() {
         br#"{"aweme_details":[{"aweme_id":"42"}]} {}"#,
     ] {
         assert!(detail::parse_envelope_for(broken, "42").is_none());
+    }
+}
+
+#[test]
+fn tiktok_live_photos_keep_their_still_and_an_opaque_motion_asset() {
+    let assets = Assets::new(&Config::fixture());
+    let data = json!({"aweme_id":"123","image_post_info":{"images":[
+        {"display_image":"still", "live_photo_info":{"is_live_photo":true,"live_photo":{
+            "duration":3645, "play_addr_h264":{"url_list":["avc","backup"]}, "play_addr":"other"
+        }}},
+        {"display_image":"plain"},
+        {"display_image":"boundary","live_photo_info":{"is_live_photo":true,"live_photo":{"duration":10000,"play_addr":"fallback"}}},
+        {"display_image":"long","live_photo_info":{"is_live_photo":true,"live_photo":{"duration":10001,"play_addr":"long"}}},
+        {"display_image":"disabled","live_photo_info":{"is_live_photo":false,"live_photo":{"duration":1,"play_addr":"disabled"}}},
+        {"display_image":"malformed","live_photo_info":{"is_live_photo":true,"live_photo":42}},
+        {"display_image":"missing","live_photo_info":{"is_live_photo":true,"live_photo":{"duration":1000}}}
+    ]}});
+    let parsed = crate::tiktok::detail::parse_aweme(&serde_json::to_vec(&data).unwrap()).unwrap();
+    for post in [
+        tiktok(&assets.batch(Route::Legacy), "123", &data, 0).unwrap(),
+        tiktok_aweme(&assets.batch(Route::Legacy), "123", parsed, 0).unwrap(),
+    ] {
+        assert!(assets.post_live(&post));
+        let public = serde_json::to_value(post).unwrap();
+        let media = public["media"].as_array().unwrap();
+        assert_eq!(media.len(), 7);
+        for (index, slide) in media.iter().enumerate() {
+            assert_eq!(slide["kind"], "image");
+            assert_eq!(slide.get("live_photo").is_some(), matches!(index, 0 | 2));
+            if let Some(clip) = slide.get("live_photo") {
+                assert_eq!(clip["kind"], "video");
+                assert_eq!(clip["position"], index);
+                assert!(
+                    clip["download_url"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("/v1/assets/")
+                );
+                let src = assets.get(clip["asset_id"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    src.urls,
+                    if index == 0 {
+                        vec!["avc", "backup"]
+                    } else {
+                        vec!["fallback"]
+                    }
+                );
+            }
+        }
     }
 }

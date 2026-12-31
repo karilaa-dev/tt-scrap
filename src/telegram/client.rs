@@ -34,6 +34,7 @@ struct StandardUrls {
     send_video: Url,
     send_animation: Url,
     send_photo: Url,
+    send_live_photo: Url,
     send_document: Url,
     send_audio: Url,
     send_media_group: Url,
@@ -258,6 +259,7 @@ impl Client {
                 Some(StandardUrls {
                     send_animation: Url::parse(&format!("{base_url}sendAnimation")).ok()?,
                     send_video: Url::parse(&format!("{base_url}sendVideo")).ok()?,
+                    send_live_photo: Url::parse(&format!("{base_url}sendLivePhoto")).ok()?,
                     send_photo: Url::parse(&format!("{base_url}sendPhoto")).ok()?,
                     send_document: Url::parse(&format!("{base_url}sendDocument")).ok()?,
                     send_audio: Url::parse(&format!("{base_url}sendAudio")).ok()?,
@@ -348,6 +350,7 @@ impl Client {
             match method {
                 "sendAnimation" => return Ok(urls.send_animation.clone()),
                 "sendVideo" => return Ok(urls.send_video.clone()),
+                "sendLivePhoto" => return Ok(urls.send_live_photo.clone()),
                 "sendPhoto" => return Ok(urls.send_photo.clone()),
                 "sendDocument" => return Ok(urls.send_document.clone()),
                 "sendAudio" => return Ok(urls.send_audio.clone()),
