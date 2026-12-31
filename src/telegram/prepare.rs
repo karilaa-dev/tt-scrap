@@ -11,7 +11,22 @@ use crate::{
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, timeout, timeout_at},
+};
+
+const STILL_UPLOAD_RESERVE: Duration = Duration::from_secs(1);
+
+fn motion_deadline(op: &Operation) -> Option<Instant> {
+    let now = Instant::now();
+    let limit = now + op.stall_limit(Duration::from_secs(10));
+    let Some(deadline) = op.deadline else {
+        return Some(limit);
+    };
+    let cutoff = deadline.checked_sub(STILL_UPLOAD_RESERVE)?;
+    (cutoff > now).then_some(cutoff.min(limit))
+}
 
 #[derive(Clone)]
 pub(super) struct Prepared {
@@ -147,8 +162,8 @@ impl Telegram {
             // An unavailable clip must not trigger whole-album recovery or
             // prevent a usable still from reaching Telegram.
             let optional = op.optional();
-            let clip = timeout(
-                op.stall_limit(Duration::from_secs(10)),
+            let clip = timeout_at(
+                motion_deadline(op)?,
                 Box::pin(batch.transfer(source, &optional, max, false, None)),
             )
             .await

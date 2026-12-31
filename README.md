@@ -35,6 +35,8 @@ For TikTok, Instagram, X and Pinterest, extraction and delivery include up to th
 
 For a TikTok Live Photo, `media[].download_url` serves the still and `media[].live_photo.download_url` serves the motion clip. Telegram media delivery pairs them as one Live Photo, including in mixed albums. If the clip is missing, invalid, over 10 seconds or over 10 MB, delivery uses the still. Document mode sends only the still.
 
+The asset cache reserves at least 102 entries even with a small `CACHE_MAX_ENTRIES` setting. This fits 50 stills, 50 motion clips, a music track and its cover. For requests with a deadline, optional motion downloads stop one second before it so the still can finish processing and upload.
+
 Telegram albums can return HTTP 207 after partial delivery. A lost response after an upload commits can leave its outcome unknown. Check before resending. Clients that need a shared deadline and NDJSON progress can use the [TikTok operation protocol](docs/tiktok-operation.md).
 
 ### Pinterest
