@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 pub(super) struct Item {
     pub source: Arc<Source>,
+    pub motion: Option<Arc<Source>>,
     pub cover: Option<Arc<Asset>>,
     pub duration: Option<i64>,
 }
@@ -145,6 +146,7 @@ impl Plan {
             return Ok(Self {
                 items: vec![Item {
                     source,
+                    motion: None,
                     cover: music.cover.clone(),
                     duration: None,
                 }],
@@ -171,6 +173,7 @@ impl Plan {
         let item = |asset: &Asset, cover, duration| -> Result<Item> {
             Ok(Item {
                 source: s.assets.get_id(asset.asset_id)?,
+                motion: None,
                 cover,
                 duration,
             })
@@ -178,7 +181,14 @@ impl Plan {
         let items = match &post.details {
             Details::TikTok { media } => media
                 .iter()
-                .map(|asset| item(asset, post.cover.clone(), post.duration_seconds))
+                .map(|slide| {
+                    let mut planned =
+                        item(&slide.asset, post.cover.clone(), post.duration_seconds)?;
+                    if !document && let Some(clip) = &slide.live_photo {
+                        planned.motion = s.assets.get_id(clip.asset_id).ok();
+                    }
+                    Ok(planned)
+                })
                 .collect::<Result<Vec<_>>>()?,
             Details::Instagram { media, .. } => media
                 .iter()

@@ -185,6 +185,7 @@ impl Telegram {
             (Mode::Animation, _) => ("animation", "sendAnimation"),
             (Mode::Media, Kind::Video) => ("video", "sendVideo"),
             (Mode::Media, Kind::Audio) => ("audio", "sendAudio"),
+            (Mode::Media, Kind::Image) if item.motion.is_some() => ("photo", "sendLivePhoto"),
             _ => ("photo", "sendPhoto"),
         };
         let name = format!("{field}_file");
@@ -193,6 +194,13 @@ impl Telegram {
             field: name,
             file: item.file,
         }];
+        if let Some(file) = item.motion {
+            fields.insert("live_photo".into(), json!("attach://motion_file"));
+            files.push(Upload {
+                field: "motion_file".into(),
+                file,
+            });
+        }
         if matches!(field, "video" | "animation")
             && let Some((width, height)) = item.dimensions
             && !fields.contains_key("width")
@@ -312,6 +320,8 @@ impl Telegram {
                 let field = format!("media_{batch}_{i}");
                 let kind = if plan.mode == Mode::Document {
                     "document"
+                } else if item.motion.is_some() {
+                    "live_photo"
                 } else if item.kind == Kind::Image {
                     "photo"
                 } else {
@@ -319,7 +329,17 @@ impl Telegram {
                 };
                 let mut value = Fields::new();
                 value.insert("type".into(), json!(kind));
-                value.insert("media".into(), json!(format!("attach://{field}")));
+                if let Some(file) = item.motion {
+                    let motion = format!("motion_{batch}_{i}");
+                    value.insert("media".into(), json!(format!("attach://{motion}")));
+                    value.insert("photo".into(), json!(format!("attach://{field}")));
+                    uploads.push(Upload {
+                        field: motion,
+                        file,
+                    });
+                } else {
+                    value.insert("media".into(), json!(format!("attach://{field}")));
+                }
                 if plan.mixed_media && batch == 0 && i == 0 {
                     value.extend(first.clone());
                 }

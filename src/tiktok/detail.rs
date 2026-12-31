@@ -737,8 +737,24 @@ impl<'de> Deserialize<'de> for RawVideo {
     }
 }
 
+#[derive(Deserialize, Debug, Clone)]
+pub struct LivePhotoInfo {
+    pub is_live_photo: bool,
+    pub live_photo: LivePhoto,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct LivePhoto {
+    pub duration: i64,
+    #[serde(default)]
+    pub play_addr_h264: UrlList,
+    #[serde(default)]
+    pub play_addr: UrlList,
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct SlideItem {
+    pub live_photo_info: Option<LivePhotoInfo>,
     pub display_image: Option<Vec<String>>,
     pub owner_watermark_image: Option<Vec<String>>,
     pub user_watermark_image: Option<Vec<String>>,
@@ -756,6 +772,11 @@ impl<'de> Deserialize<'de> for SlideItem {
                 let mut item = SlideItem::default();
                 while let Some(key) = map.next_key::<Key<'de>>()? {
                     match key.0.as_ref() {
+                        "live_photo_info" => {
+                            // A malformed motion attachment must not lose the still or the album.
+                            let raw = map.next_value::<&RawValue>()?;
+                            item.live_photo_info = serde_json::from_str(raw.get()).ok();
+                        }
                         "display_image" => {
                             item.display_image = map.next_value::<FirstUrlList>()?.0.map(|u| u.0);
                         }

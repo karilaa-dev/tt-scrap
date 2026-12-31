@@ -1042,7 +1042,7 @@
           "tiktok"
         ],
         "summary": "Deliver Tiktok To Telegram",
-        "description": "Resolve, prepare, and upload TikTok media using the server's Telegram bot.\n\n`media` sends videos with metadata or slideshows as photo galleries;\n`document` sends original/file media without Telegram technical metadata; and\n`audio` sends the post's music. The caller supplies destination and optional\nTelegram parameters, but never multipart media fields or a bot token.\n\nA single Telegram call is returned byte-for-byte with Telegram's HTTP status.\nMultiple gallery batches use `TelegramMultiDeliveryResponse`; HTTP 207 means an\nearlier batch succeeded before a later one failed. Do not blindly retry the\nwhole request after timeouts or ambiguous upload failures because that can\nduplicate messages.",
+        "description": "Resolve, prepare, and upload TikTok media using the server's Telegram bot.\n\n`media` sends videos with metadata or slideshows as ordered photos and Live Photos;\n`document` sends original/file media without Telegram technical metadata; and\n`audio` sends the post's music. The caller supplies destination and optional\nTelegram parameters, but never multipart media fields or a bot token.\n\nA single Telegram call is returned byte-for-byte with Telegram's HTTP status.\nMultiple gallery batches use `TelegramMultiDeliveryResponse`; HTTP 207 means an\nearlier batch succeeded before a later one failed. Do not blindly retry the\nwhole request after timeouts or ambiguous upload failures because that can\nduplicate messages.",
         "operationId": "deliverTikTokToTelegram",
         "requestBody": {
           "content": {
@@ -3383,7 +3383,7 @@
           "chat_id"
         ],
         "title": "TelegramParameters",
-        "description": "Destination and caller-controlled Telegram Bot API parameters.\n\nExtra Telegram fields are forwarded when compatible with the selected method.\ntt-scrap owns all multipart media fields, so callers must not supply `video`,\n`audio`, `photo`, `document`, `media`, `thumbnail`, or `cover`. Fields supported\nby one Telegram method can be rejected for another delivery/media combination."
+        "description": "Destination and caller-controlled Telegram Bot API parameters.\n\nExtra Telegram fields are forwarded when compatible with the selected method.\ntt-scrap owns all multipart media fields, so callers must not supply `video`,\n`audio`, `photo`, `live_photo`, `document`, `media`, `thumbnail`, or `cover`. Fields supported\nby one Telegram method can be rejected for another delivery/media combination."
       },
       "TikTokExtractionRequest": {
         "properties": {
@@ -3528,7 +3528,18 @@
           },
           "media": {
             "items": {
-              "$ref": "#/components/schemas/AssetDescriptor"
+              "allOf": [
+                { "$ref": "#/components/schemas/AssetDescriptor" },
+                {
+                  "type": "object",
+                  "properties": {
+                    "live_photo": {
+                      "$ref": "#/components/schemas/AssetDescriptor",
+                      "description": "Optional motion video paired with this TikTok slideshow image. Both assets share the slide position."
+                    }
+                  }
+                }
+              ]
             },
             "type": "array",
             "title": "Media",

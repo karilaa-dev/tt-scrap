@@ -35,7 +35,10 @@ pub(crate) fn response_capacity(total: usize) -> usize {
 }
 
 pub(crate) fn asset_capacity(total: usize) -> usize {
-    total - RESPONSE_CACHES * response_capacity(total)
+    // A full TikTok slideshow can register one still and one motion clip per
+    // slide plus the music track and cover before its first liveness check.
+    let full_post = 2 * crate::model::MAX_POST_MEDIA + 2;
+    (total - RESPONSE_CACHES * response_capacity(total)).max(full_post)
 }
 
 /// Fast CSPRNG-backed RFC-4122 v4 UUID using thread-local ChaCha12 instead of

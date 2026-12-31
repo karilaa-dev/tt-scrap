@@ -502,3 +502,161 @@ async fn standalone_thumbnails_coalesce_concurrent_misses_and_account_spool_memo
     assert_eq!(dl.store.used(), 0);
     test_support::close(&s).await;
 }
+
+#[tokio::test]
+async fn tiktok_live_photos_upload_both_parts_and_keep_album_positions() {
+    let server = Server::new(Router::new().fallback(|req: Request| async move {
+        match req.uri().path() {
+            "/still" => jpeg(160, 90).into_response(),
+            "/clip" => mp4::fixture(5000).into_response(),
+            "/bad" => "not an MP4".into_response(),
+            "/botfixture/sendLivePhoto" => {
+                let fields = parts(req).await;
+                assert_eq!(fields["photo"], "attach://photo_file");
+                assert_eq!(fields["live_photo"], "attach://motion_file");
+                assert_eq!(fields["motion_file"], mp4::fixture(5000));
+                assert!(fields["photo_file"].starts_with(&[255, 216, 255]));
+                assert_eq!(fields["caption"], "single");
+                r#"{"ok":true,"result":{"message_id":1}}"#.into_response()
+            }
+            "/botfixture/sendMediaGroup" => {
+                let fields = parts(req).await;
+                let media: Value = serde_json::from_slice(&fields["media"]).unwrap();
+                assert_eq!(media, json!([
+                    {"type":"live_photo","media":"attach://motion_0_0","photo":"attach://media_0_0"},
+                    {"type":"photo","media":"attach://media_0_1"},
+                    {"type":"photo","media":"attach://media_0_2"}
+                ]));
+                assert_eq!(fields["motion_0_0"], mp4::fixture(5000));
+                assert!(fields["media_0_0"].starts_with(&[255, 216, 255]));
+                assert!(!fields.contains_key("motion_0_2"));
+                r#"{"ok":true,"result":[]}"#.into_response()
+            }
+            _ => panic!("unexpected request"),
+        }
+    })).await;
+    let mut cfg = crate::Config::fixture();
+    cfg.telegram_url = server.url.clone();
+    cfg.bot_token = "fixture".into();
+    let service = test_support::service(cfg, &server.url).await;
+    let tg = Telegram::new(Downloader::new(service.clone()).unwrap()).unwrap();
+    let still = format!("{}/still", server.url);
+    let live = |path: &str| {
+        json!({"display_image":still,"live_photo_info":{"is_live_photo":true,"live_photo":{
+            "duration":3645,"play_addr_h264":{"url_list":[format!("{}/{path}",server.url)]}
+        }}})
+    };
+    for (images, fields, method) in [
+        (
+            json!([live("clip")]),
+            json!({"chat_id":1,"caption":"single"}),
+            "sendLivePhoto",
+        ),
+        (
+            json!([live("clip"),{"display_image":still},live("bad")]),
+            json!({"chat_id":1}),
+            "sendMediaGroup",
+        ),
+    ] {
+        let batch = service.assets.batch(Route::Legacy);
+        let post = normalize::tiktok(
+            &batch,
+            "123",
+            &json!({"image_post_info":{"images":images}}),
+            0,
+        )
+        .unwrap();
+        let fields = fields.as_object().unwrap().clone();
+        let docs = Plan::from_post(&service, &post, fields.clone(), true).unwrap();
+        assert!(docs.items.iter().all(|item| item.motion.is_none()));
+        let plan = Plan::from_post(&service, &post, fields, false).unwrap();
+        let out = tg
+            .send(plan, &budget(), &mut Event::default())
+            .await
+            .unwrap();
+        assert_eq!(out.method, Some(method));
+    }
+    test_support::close(&service).await;
+}
+
+#[tokio::test]
+async fn live_photo_minimum_cache_holds_a_full_post_in_both_modes() {
+    let mut cfg = crate::Config::fixture();
+    cfg.cache_max = 100;
+    let service = test_support::service(cfg, "http://127.0.0.1:1").await;
+    let slide = json!({"display_image":"still","live_photo_info":{"is_live_photo":true,
+        "live_photo":{"duration":3645,"play_addr_h264":{"url_list":["clip"]}}}});
+    let count = crate::model::MAX_POST_MEDIA;
+    let data = json!({"aweme_id":"123","image_post_info":{"images":vec![slide;count]},
+        "music":{"play_url":"audio","cover_large":"cover"}});
+    let parsed = crate::tiktok::detail::parse_aweme(&serde_json::to_vec(&data).unwrap()).unwrap();
+    let batch = service.assets.batch(Route::Legacy);
+    let post = normalize::tiktok_aweme(&batch, "123", parsed, 0).unwrap();
+    let music = post.music.as_ref().unwrap();
+    assert!(music.audio.is_some() && music.cover.is_some());
+    assert!(service.assets.post_live(&post));
+    for document in [false, true] {
+        let plan = Plan::from_post(&service, &post, Fields::new(), document).unwrap();
+        assert_eq!(plan.items.len(), count);
+        assert!(
+            plan.items
+                .iter()
+                .all(|item| item.motion.is_some() != document)
+        );
+    }
+    test_support::close(&service).await;
+}
+
+#[tokio::test]
+async fn live_photo_deadline_leaves_time_to_send_the_still() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let server = Server::new(Router::new().fallback(move |req: Request| {
+        let observed = observed.clone();
+        async move {
+            match req.uri().path() {
+                "/still" => jpeg(160, 90).into_response(),
+                "/stall" => {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    std::future::pending().await
+                }
+                "/botfixture/sendPhoto" => {
+                    let fields = parts(req).await;
+                    assert!(fields.contains_key("photo_file"));
+                    assert!(!fields.contains_key("live_photo"));
+                    r#"{"ok":true,"result":{"message_id":1}}"#.into_response()
+                }
+                _ => panic!("unexpected request"),
+            }
+        }
+    }))
+    .await;
+    let mut cfg = crate::Config::fixture();
+    cfg.telegram_url = server.url.clone();
+    cfg.bot_token = "fixture".into();
+    let service = test_support::service(cfg, &server.url).await;
+    let tg = Telegram::new(Downloader::new(service.clone()).unwrap()).unwrap();
+    let data = json!({"image_post_info":{"images":[{"display_image":format!("{}/still",server.url),
+        "live_photo_info":{"is_live_photo":true,"live_photo":{"duration":3645,
+        "play_addr_h264":{"url_list":[format!("{}/stall",server.url)]}}}}]}});
+    let post = normalize::tiktok(&service.assets.batch(Route::Legacy), "123", &data, 0).unwrap();
+    for (remaining_ms, expected_attempts) in [(900, 0), (1500, 1)] {
+        let mut op = budget();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining_ms);
+        op.deadline = Some(deadline);
+        let plan = Plan::from_post(
+            &service,
+            &post,
+            json!({"chat_id":1}).as_object().unwrap().clone(),
+            false,
+        )
+        .unwrap();
+        let out = tokio::time::timeout_at(deadline, tg.send(plan, &op, &mut Event::default()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.method, Some("sendPhoto"));
+        assert_eq!(attempts.load(Ordering::Relaxed), expected_attempts);
+    }
+    test_support::close(&service).await;
+}

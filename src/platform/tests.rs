@@ -67,7 +67,7 @@ async fn tiktok_registration_and_shared_music_metadata() {
     // Evict the assets independently of the metadata. Aliases should join
     // the same refresh and publish only the usable replacement.
     let unrelated = s.assets.batch(Route::Legacy);
-    for _ in 0..100 {
+    for _ in 0..crate::cache::asset_capacity(s.cfg.cache_max) {
         unrelated.register(
             vec!["https://cdn.example/a".into()],
             crate::model::Kind::Image,

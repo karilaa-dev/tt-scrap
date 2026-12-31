@@ -224,7 +224,15 @@ fn is_object_field(key: &str) -> bool {
 fn is_reserved_field(key: &str) -> bool {
     matches!(
         key,
-        "animation" | "audio" | "cover" | "document" | "media" | "photo" | "thumbnail" | "video"
+        "animation"
+            | "audio"
+            | "cover"
+            | "document"
+            | "media"
+            | "live_photo"
+            | "photo"
+            | "thumbnail"
+            | "video"
     )
 }
 
@@ -404,6 +412,7 @@ mod tests {
         assert!(parse(&request, Platform::X).is_err());
         for (key, v) in [
             ("photo", Value::Null),
+            ("live_photo", json!("external")),
             ("caption", json!(2)),
             ("caption_entities", json!([1])),
             ("width", json!(1.5)),
