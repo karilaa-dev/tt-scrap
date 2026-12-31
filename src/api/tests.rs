@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod pinterest;
 mod x;
 
 const RESOLVE: &str = "/v1/tiktok/resolutions";

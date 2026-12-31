@@ -15,6 +15,7 @@ pub(crate) enum Policy {
     TikTokCdn,
     Instagram,
     X,
+    Pinterest,
 }
 
 impl Policy {
@@ -23,6 +24,7 @@ impl Policy {
             Self::Legacy => Error::new("upstream_network_error", "Media URL is invalid", 502),
             Self::TikTokCdn => Error::new("invalid_media_url", "Media URL is invalid", 502),
             Self::Instagram => Error::upstream("Invalid Instagram media URL"),
+            Self::Pinterest => Error::upstream("Invalid Pinterest media URL"),
             Self::X => Error::upstream("Invalid X media URL"),
         }
     }
@@ -30,7 +32,7 @@ impl Policy {
     fn require_https_after(self, url: &Url) -> bool {
         match self {
             Self::Legacy => url.scheme() == "https",
-            Self::TikTokCdn | Self::Instagram | Self::X => true,
+            Self::TikTokCdn | Self::Instagram | Self::X | Self::Pinterest => true,
         }
     }
 
@@ -42,10 +44,11 @@ impl Policy {
         wait: Duration,
         requests: usize,
     ) -> Result<MediaResponse> {
-        let mut https_only = matches!(self, Self::Instagram | Self::X);
+        let mut https_only = matches!(self, Self::Instagram | Self::X | Self::Pinterest);
         for _ in 0..requests {
             if matches!(self, Self::TikTokCdn) && is_app_host_name(&url)
                 || matches!(self, Self::X) && !crate::x::media_url(&url)
+                || matches!(self, Self::Pinterest) && !crate::pinterest::media_url(&url)
                 || !net::check_media_url(&url, https_only).await
             {
                 return Err(self.invalid_url());

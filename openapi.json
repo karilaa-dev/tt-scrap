@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "tt-scrap",
-    "description": "Authenticated extraction, download, and direct Telegram-delivery API for TikTok,\nInstagram and X.\n\n## Client integration\n\nUse the origin that served this document as the API base URL. Every `/v1/*` request\nrequires `Authorization: Bearer <TT_SCRAP_API_KEY>`. `/openapi.json`, `/docs`, and\nhealth endpoints are public. API errors use `ErrorResponse`; keep `error.request_id`\nfor diagnostics and branch on the stable `error.code` rather than message text.\nEvery response also includes `X-Request-ID` and `Server-Timing: app;dur=<milliseconds>`;\nsend a caller-generated `X-Request-ID` to correlate the response with server logs.\n\n### TikTok information and downloads\n\nCall `resolveTikTokUrl` to turn a short share URL into its full TikTok post URL and\nnumeric `source_id` without extracting metadata or downloading media. This lets a\nclient check its own database before doing any extraction work.\n\nCall `extractTikTok` with a public TikTok URL. The response contains metadata and\nopaque `AssetDescriptor.download_url` paths instead of upstream CDN URLs. Resolve a\nrelative download path against the tt-scrap base URL, send the bearer token again,\nand consume it before `expires_at`. TikTok metadata and `extraction_id` are cached\nbriefly (60 seconds by default); asset tokens normally live longer. A repeated URL\nwithin the metadata TTL reuses extraction work unless `refresh=true`.\n\nTikTok uses the Android app API. Video selection uses API metadata only: highest\npixel resolution, then frame rate, then bitrate, with no CDN quality probes.\nVideos include their audio; downloads and Telegram delivery preserve the selected\nfile without re-encoding.\n\n### Instagram\n\nCall `extractInstagram` with a post or reel URL to receive ordered image/video items,\nopaque asset paths, and available cover, dimensions, duration, engagement, music and\ncaption metadata. The Android app method is the default; the server can configure\nthe previous provider as `legacy` or as fallback. `method` identifies the successful\nmethod, and `source_id` remains the shortcode. Download media[].asset.download_url\nwith the API bearer token before expires_at. Its `extraction_id` can be passed\ndirectly to `deliverInstagramToTelegram` while cached, avoiding another Instagram\nAPI request.\n\n### X (Twitter)\n\nPass a public `x.com` or `twitter.com` status URL to `extractX`. The response\ncontains up to 50 items in source order. Use `media[].asset.download_url`\nfor each original photo or progressive MP4. Animated GIFs use MP4. Likes and\nviews belong to the post. Missing counters are null.\n\n`downloadX` takes a zero-based `index`. If omitted, a share URL ending in\n`/photo/N` or `/video/N` selects attachment N (one-based). With no selection,\nthe download returns the first attachment. Extraction and Telegram delivery\nuse the same ordered media list.\n\n### Direct Telegram delivery\n\nUse `deliverTikTokToTelegram`, `deliverInstagramToTelegram` or `deliverXToTelegram`. The Telegram bot token\nis configured on tt-scrap and must not be sent by the client. TikTok `source` accepts\nexactly one of `url`, a recent `extraction_id`, or `video_id`; `video_id` is valid only\nwith `delivery=\"audio\"`. For Instagram and X, `source` accepts either `url` or a recent\n`extraction_id`. `refresh=true` cannot be combined with `extraction_id`.\n\nDelivery modes:\n\n* `media`: video via `sendVideo`; one slideshow image via `sendPhoto`; multiple\n  slideshow images via one or more `sendMediaGroup` calls.\n* `document`: video via `sendDocument`; slideshow images as document media groups.\n  Original image bytes are preserved, except that WebP images are sent as full-size\n  JPEG because Telegram rejects WebP documents in media groups. Video/photo technical\n  metadata is omitted.\n* `audio`: TikTok music via `sendAudio`, with inferred title, performer, duration,\n  filename, and a converted thumbnail when available.\n\nInstagram and X support `media` and `document`. A mixed carousel is sent in source order\nas photo/video media groups; document mode sends every carousel item as a document.\n\n`telegram.chat_id` is required. Other Telegram fields are optional overrides. The\nclient must not provide managed multipart fields: `video`, `audio`, `photo`,\n`document`, `media`, `thumbnail`, or `cover`. Parameter validity depends on the\nchosen media and delivery mode; unsupported combinations return\n`telegram_parameter_not_supported`. A one-image TikTok slideshow accepts a caption\non its single photo or document; multi-image TikTok slideshows do not accept caption\nfields. Instagram and X carousel captions are attached to the first item of the first album\nbatch.\n\nFor one Telegram API call, tt-scrap returns Telegram's JSON and HTTP status directly,\nwith X-Telegram-Method identifying the actual Telegram method.\nFor several album batches, it returns `TelegramMultiDeliveryResponse` in order. HTTP\n207 means at least one earlier batch succeeded before a later failure. Do not\nautomatically retry an ambiguous delivery timeout or an entire partial delivery,\nbecause doing so can duplicate Telegram messages.\n\n### Slideshows and images\n\nFor all platforms, extraction and delivery include up to the first 50 media items per post.\nThe service prepares slideshows and carousels before the first\nTelegram call. It preserves source order and splits albums into groups of\n2-10 items. Static JPEG, PNG, and WebP pass through byte-for-byte. Only HEIC/HEIF\nphotos are converted asynchronously to baseline JPEG; other unsupported formats are\nrejected before upload. Document mode preserves original image formats, except WebP, which is converted to\nfull-size JPEG. Video and\naudio covers are normalized to Telegram-compatible JPEG thumbnails when possible.\n\n### Shared TikTok operation budget and progress\n\nOpt in with X-TT-Operation-Budget-Ms (1..15000 remaining milliseconds) and X-TT-Operation-Attempt (1..3 continued cursor). The bot owns one monotonic 15-second total deadline across calls. Accept: application/x-ndjson streams ordered real preparation retry events and one terminal outcome. The backend owns the shared retry allowance; do not multiply client and backend retries. Ordinary JSON bodies are unchanged. Missing terminal results on invoked deliveries are always ambiguous and must not be blindly retried. See docs/tiktok-operation.md for the full contract.",
+    "description": "Authenticated extraction, download, and direct Telegram-delivery API for TikTok,\nInstagram, X and Pinterest.\n\n## Client integration\n\nUse the origin that served this document as the API base URL. Every `/v1/*` request\nrequires `Authorization: Bearer <TT_SCRAP_API_KEY>`. `/openapi.json`, `/docs`, and\nhealth endpoints are public. API errors use `ErrorResponse`; keep `error.request_id`\nfor diagnostics and branch on the stable `error.code` rather than message text.\nEvery response also includes `X-Request-ID` and `Server-Timing: app;dur=<milliseconds>`;\nsend a caller-generated `X-Request-ID` to correlate the response with server logs.\n\n### TikTok information and downloads\n\nCall `resolveTikTokUrl` to turn a short share URL into its full TikTok post URL and\nnumeric `source_id` without extracting metadata or downloading media. This lets a\nclient check its own database before doing any extraction work.\n\nCall `extractTikTok` with a public TikTok URL. The response contains metadata and\nopaque `AssetDescriptor.download_url` paths instead of upstream CDN URLs. Resolve a\nrelative download path against the tt-scrap base URL, send the bearer token again,\nand consume it before `expires_at`. TikTok metadata and `extraction_id` are cached\nbriefly (60 seconds by default); asset tokens normally live longer. A repeated URL\nwithin the metadata TTL reuses extraction work unless `refresh=true`.\n\nTikTok uses the Android app API. Video selection uses API metadata only: highest\npixel resolution, then frame rate, then bitrate, with no CDN quality probes.\nVideos include their audio; downloads and Telegram delivery preserve the selected\nfile without re-encoding.\n\n### Instagram\n\nCall `extractInstagram` with a post or reel URL to receive ordered image/video items,\nopaque asset paths, and available cover, dimensions, duration, engagement, music and\ncaption metadata. The Android app method is the default; the server can configure\nthe previous provider as `legacy` or as fallback. `method` identifies the successful\nmethod, and `source_id` remains the shortcode. Download media[].asset.download_url\nwith the API bearer token before expires_at. Its `extraction_id` can be passed\ndirectly to `deliverInstagramToTelegram` while cached, avoiding another Instagram\nAPI request.\n\n### X (Twitter)\n\nPass a public `x.com` or `twitter.com` status URL to `extractX`. The response\ncontains up to 50 items in source order. Use `media[].asset.download_url`\nfor each original photo or progressive MP4. Animated GIFs use MP4. Likes and\nviews belong to the post. Missing counters are null.\n\n`downloadX` takes a zero-based `index`. If omitted, a share URL ending in\n`/photo/N` or `/video/N` selects attachment N (one-based). With no selection,\nthe download returns the first attachment. Extraction and Telegram delivery\nuse the same ordered media list.\n\n### Pinterest\n\nUse `extractPinterest` for public Pin URLs and pin.it shares. Share links resolve\nto a numeric Pin ID. Download `media[].asset.download_url` for the original photo\nor highest-resolution complete MP4. Video items include their thumbnail and\nduration when available. Missing likes and views are null. Use `downloadPinterest`\nwith a zero-based index to select a single item.\n\n### Direct Telegram delivery\n\nUse `deliverTikTokToTelegram`, `deliverInstagramToTelegram`, `deliverXToTelegram` or `deliverPinterestToTelegram`. The Telegram bot token\nis configured on tt-scrap and must not be sent by the client. TikTok `source` accepts\nexactly one of `url`, a recent `extraction_id`, or `video_id`; `video_id` is valid only\nwith `delivery=\"audio\"`. For Instagram, X and Pinterest, `source` accepts either `url` or a recent\n`extraction_id`. `refresh=true` cannot be combined with `extraction_id`.\n\nDelivery modes:\n\n* `media`: video via `sendVideo`; one slideshow image via `sendPhoto`; multiple\n  slideshow images via one or more `sendMediaGroup` calls.\n* `document`: video via `sendDocument`; slideshow images as document media groups.\n  Original image bytes are preserved, except that WebP images are sent as full-size\n  JPEG because Telegram rejects WebP documents in media groups. Video/photo technical\n  metadata is omitted.\n* `audio`: TikTok music via `sendAudio`, with inferred title, performer, duration,\n  filename, and a converted thumbnail when available.\n\nInstagram, X and Pinterest support `media` and `document`. A mixed carousel is sent in source order\nas photo/video media groups; document mode sends every carousel item as a document.\n\n`telegram.chat_id` is required. Other Telegram fields are optional overrides. The\nclient must not provide managed multipart fields: `video`, `audio`, `photo`,\n`document`, `media`, `thumbnail`, or `cover`. Parameter validity depends on the\nchosen media and delivery mode; unsupported combinations return\n`telegram_parameter_not_supported`. A one-image TikTok slideshow accepts a caption\non its single photo or document; multi-image TikTok slideshows do not accept caption\nfields. Instagram, X and Pinterest carousel captions are attached to the first item of the first album\nbatch.\n\nFor one Telegram API call, tt-scrap returns Telegram's JSON and HTTP status directly,\nwith X-Telegram-Method identifying the actual Telegram method.\nFor several album batches, it returns `TelegramMultiDeliveryResponse` in order. HTTP\n207 means at least one earlier batch succeeded before a later failure. Do not\nautomatically retry an ambiguous delivery timeout or an entire partial delivery,\nbecause doing so can duplicate Telegram messages.\n\n### Slideshows and images\n\nFor all platforms, extraction and delivery include up to the first 50 media items per post.\nThe service prepares slideshows and carousels before the first\nTelegram call. It preserves source order and splits albums into groups of\n2-10 items. Static JPEG, PNG, and WebP pass through byte-for-byte. Only HEIC/HEIF\nphotos are converted asynchronously to baseline JPEG; other unsupported formats are\nrejected before upload. Document mode preserves original image formats, except WebP, which is converted to\nfull-size JPEG. Video and\naudio covers are normalized to Telegram-compatible JPEG thumbnails when possible.\n\n### Shared TikTok operation budget and progress\n\nOpt in with X-TT-Operation-Budget-Ms (1..15000 remaining milliseconds) and X-TT-Operation-Attempt (1..3 continued cursor). The bot owns one monotonic 15-second total deadline across calls. Accept: application/x-ndjson streams ordered real preparation retry events and one terminal outcome. The backend owns the shared retry allowance; do not multiply client and backend retries. Ordinary JSON bodies are unchanged. Missing terminal results on invoked deliveries are always ambiguous and must not be blindly retried. See docs/tiktok-operation.md for the full contract.",
     "version": "1.3.5"
   },
   "paths": {
@@ -66,7 +66,7 @@
           "media"
         ],
         "summary": "Extract Media (Auto-Detect Platform)",
-        "description": "Detect whether the HTTPS URL targets TikTok, Instagram or X and return its normalized metadata extraction without downloading primary video/image media (video extractions may prefetch the cover thumbnail in the background when Telegram delivery is configured). Send X-TT-Operation-Budget-Ms to opt into the shared deadline. Request application/x-ndjson for progress.",
+        "description": "Detect whether the HTTPS URL targets TikTok, Instagram, X or Pinterest and return its normalized metadata extraction without downloading primary video/image media (video extractions may prefetch the cover thumbnail in the background when Telegram delivery is configured). Send X-TT-Operation-Budget-Ms to opt into the shared deadline. Request application/x-ndjson for progress.",
         "operationId": "extractMedia",
         "security": [
           {
@@ -98,6 +98,9 @@
                     },
                     {
                       "$ref": "#/components/schemas/XExtractionResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PinterestExtractionResponse"
                     }
                   ]
                 }
@@ -212,7 +215,7 @@
           "media"
         ],
         "summary": "Download Media (Auto-Detect Platform)",
-        "description": "Detect whether the HTTPS URL targets TikTok, Instagram or X, extract metadata, and stream the selected media item bytes directly in a single request.",
+        "description": "Detect whether the HTTPS URL targets TikTok, Instagram, X or Pinterest, extract metadata, and stream the selected media item bytes directly in a single request.",
         "operationId": "downloadMedia",
         "security": [
           {
@@ -357,7 +360,8 @@
                   "enum": [
                     "tiktok",
                     "instagram",
-                    "x"
+                    "x",
+                    "pinterest"
                   ]
                 }
               },
@@ -408,7 +412,7 @@
           "media"
         ],
         "summary": "Deliver Media to Telegram (Auto-Detect Platform)",
-        "description": "Detect whether the request targets TikTok, Instagram or X from source.url, a cached source.extraction_id, or source.video_id (TikTok audio), and deliver the media directly to Telegram. Send X-TT-Operation-Budget-Ms to opt into the shared deadline. Request application/x-ndjson for progress.",
+        "description": "Detect whether the request targets TikTok, Instagram, X or Pinterest from source.url, a cached source.extraction_id, or source.video_id (TikTok audio), and deliver the media directly to Telegram. Send X-TT-Operation-Budget-Ms to opt into the shared deadline. Request application/x-ndjson for progress.",
         "operationId": "deliverMediaToTelegram",
         "security": [
           {
@@ -2065,6 +2069,342 @@
           }
         ]
       }
+    },
+    "/v1/pinterest/extractions": {
+      "post": {
+        "tags": [
+          "pinterest"
+        ],
+        "summary": "Extract a Pinterest Pin",
+        "description": "Return up to 50 items from a public Pin in source order, including original photos, complete MP4 videos, thumbnails, duration and available engagement.",
+        "operationId": "extractPinterest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PinterestExtractionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PinterestExtractionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid tt-scrap bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request or a post without attached media",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Stable tt-scrap error envelope; inspect error.code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Post is private or restricted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Post is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Pinterest is rate-limiting the available routes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v1/pinterest/downloads": {
+      "post": {
+        "tags": [
+          "pinterest"
+        ],
+        "summary": "Download Pinterest media",
+        "description": "Download one item from a public Pin. The zero-based index defaults to the first item.",
+        "operationId": "downloadPinterest",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DownloadRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resolved media bytes; Content-Type reflects the detected format",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "video/mp4": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "Content-Length": {
+                "description": "Exact response size in bytes",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Content-Disposition": {
+                "description": "Attachment filename with a detected-format extension",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "Quoted SHA-256 digest",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Content-SHA256": {
+                "description": "Unquoted SHA-256 digest",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "Always private, no-store",
+                "schema": {
+                  "type": "string",
+                  "example": "private, no-store"
+                }
+              },
+              "X-Request-ID": {
+                "description": "Request correlation identifier",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Platform": {
+                "description": "Detected or requested source platform",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "pinterest"
+                  ]
+                }
+              },
+              "X-Source-ID": {
+                "description": "Canonical source post identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid tt-scrap bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Request validation or delivery-parameter error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Stable tt-scrap error envelope; inspect error.code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pinterest/telegram-deliveries": {
+      "post": {
+        "tags": [
+          "pinterest"
+        ],
+        "summary": "Deliver a Pinterest Pin to Telegram",
+        "description": "Send a public Pin by URL or cached extraction_id. Photos and videos retain their order in albums. Document mode sends files. Check the outcome before retrying partial or ambiguous deliveries.",
+        "operationId": "deliverPinterestToTelegram",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PinterestTelegramDeliveryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/TelegramAPIResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/TelegramMultiDeliveryResponse"
+                    }
+                  ],
+                  "title": "Response Deliverxtotelegram"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid tt-scrap bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Request validation or delivery-parameter error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "A raw Telegram Bot API failure or a stable tt-scrap error envelope. Do not automatically retry an ambiguous upload response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/TelegramAPIResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    }
+                  ],
+                  "title": "Response Default Deliverxtotelegram"
+                }
+              }
+            }
+          },
+          "207": {
+            "description": "Some earlier Telegram album batches succeeded before a failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TelegramMultiDeliveryResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -2862,7 +3202,7 @@
               }
             ],
             "title": "Caption",
-            "description": "Caption for single calls or the first item of an Instagram or X carousel. Multi-image TikTok slideshows reject captions."
+            "description": "Caption for single calls or the first item of an Instagram, X or Pinterest carousel. Multi-image TikTok slideshows reject captions."
           },
           "parse_mode": {
             "anyOf": [
@@ -3488,7 +3828,7 @@
             "type": "string",
             "format": "uri",
             "maxLength": 2083,
-            "description": "HTTPS TikTok, Instagram or X URL."
+            "description": "HTTPS TikTok, Instagram, X or Pinterest URL."
           },
           "refresh": {
             "type": "boolean",
@@ -3508,7 +3848,7 @@
             "type": "string",
             "format": "uri",
             "maxLength": 2083,
-            "description": "HTTPS TikTok, Instagram or X URL."
+            "description": "HTTPS TikTok, Instagram, X or Pinterest URL."
           },
           "index": {
             "type": "integer",
@@ -3538,7 +3878,7 @@
                 "minLength": 1,
                 "maxLength": 2083,
                 "format": "uri",
-                "description": "HTTPS TikTok, Instagram or X URL."
+                "description": "HTTPS TikTok, Instagram, X or Pinterest URL."
               }
             }
           },
@@ -3552,7 +3892,7 @@
               "extraction_id": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Recent TikTok, Instagram or X extraction_id."
+                "description": "Recent TikTok, Instagram, X or Pinterest extraction_id."
               }
             }
           },
@@ -4023,6 +4363,425 @@
             }
           }
         ]
+      },
+      "PinterestExtractionRequest": {
+        "properties": {
+          "url": {
+            "type": "string",
+            "maxLength": 2083,
+            "minLength": 1,
+            "format": "uri",
+            "title": "Url",
+            "description": "Public HTTPS Pinterest Pin URL or pin.it share link."
+          },
+          "refresh": {
+            "type": "boolean",
+            "title": "Refresh",
+            "description": "Bypass cached extraction and create a new extraction_id",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "title": "PinterestExtractionRequest",
+        "description": "Extract metadata and assets from a Pinterest Pin URL.",
+        "examples": [
+          {
+            "refresh": false,
+            "url": "https://www.pinterest.com/pin/664281013778109217/"
+          }
+        ]
+      },
+      "PinterestExtractionResponse": {
+        "properties": {
+          "extraction_id": {
+            "type": "string",
+            "title": "Extraction Id",
+            "description": "Cached extraction reference reusable by Pinterest Telegram delivery"
+          },
+          "platform": {
+            "type": "string",
+            "const": "pinterest",
+            "title": "Platform",
+            "default": "pinterest"
+          },
+          "source_id": {
+            "type": "string",
+            "title": "Source Id",
+            "description": "Decimal Pinterest Pin ID as a string"
+          },
+          "source_url": {
+            "type": "string",
+            "title": "Source Url"
+          },
+          "creator_username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Creator Username",
+            "description": "Pinterest handle of the author when available"
+          },
+          "content_type": {
+            "type": "string",
+            "enum": [
+              "video",
+              "image",
+              "carousel"
+            ],
+            "title": "Content Type",
+            "description": "Single media kind or an ordered mixed carousel"
+          },
+          "media": {
+            "items": {
+              "$ref": "#/components/schemas/PinterestMediaItem"
+            },
+            "type": "array",
+            "title": "Media",
+            "description": "Ordered extracted media items",
+            "minItems": 1,
+            "maxItems": 50
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Expires At",
+            "description": "Expiry time for the associated asset references"
+          },
+          "resolved_url": {
+            "type": "string",
+            "title": "Resolved Url",
+            "description": "Normalized canonical Pinterest URL."
+          },
+          "cover": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AssetDescriptor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "width": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Width"
+          },
+          "height": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Height"
+          },
+          "duration_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Seconds"
+          },
+          "likes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Likes",
+            "description": "Like reactions on the Pin, including zero when reported. Saves and other reactions are excluded."
+          },
+          "views": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Views",
+            "description": "Public view count when available, otherwise null."
+          },
+          "music": {
+            "type": "null",
+            "description": "Pinterest has no separate audio extraction."
+          },
+          "caption": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Caption",
+            "description": "Post caption when available."
+          },
+          "comments": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Comments",
+            "description": "Public comment count when available."
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At",
+            "description": "Post creation time when available."
+          }
+        },
+        "type": "object",
+        "required": [
+          "extraction_id",
+          "source_id",
+          "source_url",
+          "content_type",
+          "media",
+          "expires_at",
+          "resolved_url",
+          "platform",
+          "likes",
+          "views"
+        ],
+        "title": "PinterestExtractionResponse",
+        "description": "A public Pin and its ordered, temporary asset references. Missing metadata is null."
+      },
+      "PinterestMediaItem": {
+        "properties": {
+          "position": {
+            "type": "integer",
+            "title": "Position",
+            "description": "Zero-based source carousel order"
+          },
+          "media_type": {
+            "type": "string",
+            "enum": [
+              "video",
+              "image"
+            ],
+            "title": "Media Type",
+            "description": "Media type of the selected asset"
+          },
+          "quality": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quality",
+            "description": "Selected dimensions in WIDTHxHEIGHT format when known"
+          },
+          "asset": {
+            "$ref": "#/components/schemas/AssetDescriptor",
+            "description": "Temporary image or video asset"
+          },
+          "thumbnail": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AssetDescriptor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional preview of this image or video"
+          },
+          "width": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Width"
+          },
+          "height": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Height"
+          },
+          "duration_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Seconds",
+            "description": "Video duration rounded up to whole seconds, or null when unknown"
+          }
+        },
+        "type": "object",
+        "required": [
+          "position",
+          "media_type",
+          "asset"
+        ],
+        "title": "PinterestMediaItem",
+        "description": "One ordered Pinterest image or video, with its selected rendition dimensions, duration, and optional thumbnail. Unknown metadata is null."
+      },
+      "PinterestTelegramDeliveryRequest": {
+        "properties": {
+          "source": {
+            "$ref": "#/components/schemas/PinterestTelegramSource"
+          },
+          "delivery": {
+            "type": "string",
+            "enum": [
+              "media",
+              "document"
+            ],
+            "title": "Delivery",
+            "description": "Send the ordered post as photos and videos or as documents.",
+            "default": "media"
+          },
+          "refresh": {
+            "type": "boolean",
+            "title": "Refresh",
+            "description": "Refresh URL metadata. Cannot be combined with extraction_id.",
+            "default": false
+          },
+          "telegram": {
+            "$ref": "#/components/schemas/TelegramParameters"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source",
+          "telegram"
+        ],
+        "title": "PinterestTelegramDeliveryRequest",
+        "description": "Deliver up to 50 items from a Pinterest Pin in source order. Media mode supports mixed photo and video albums. Document mode sends every item as a file and converts WebP photos to full-size JPEG. The service supplies the Telegram bot token.",
+        "examples": [
+          {
+            "delivery": "media",
+            "refresh": false,
+            "source": {
+              "url": "https://www.pinterest.com/pin/664281013778109217/"
+            },
+            "telegram": {
+              "caption": "Optional caption",
+              "chat_id": 123456789
+            }
+          },
+          {
+            "delivery": "document",
+            "source": {
+              "extraction_id": "recent-extraction-id"
+            },
+            "telegram": {
+              "chat_id": 123456789
+            }
+          }
+        ]
+      },
+      "PinterestTelegramSource": {
+        "properties": {
+          "url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2083,
+                "minLength": 1,
+                "format": "uri"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url",
+            "description": "Public Pinterest Pin URL or pin.it share link"
+          },
+          "extraction_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extraction Id",
+            "description": "Cached Pinterest extraction ID"
+          }
+        },
+        "type": "object",
+        "title": "PinterestTelegramSource",
+        "description": "Exactly one Pinterest source selector for Telegram delivery.",
+        "oneOf": [
+          {
+            "required": [
+              "url"
+            ],
+            "properties": {
+              "url": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "required": [
+              "extraction_id"
+            ],
+            "properties": {
+              "extraction_id": {
+                "type": "string"
+              }
+            }
+          }
+        ]
       }
     },
     "securitySchemes": {
@@ -4039,7 +4798,7 @@
     },
     {
       "name": "media",
-      "description": "Platform-detecting metadata extraction, one-off downloads, and Telegram delivery for TikTok, Instagram and X URLs."
+      "description": "Platform-detecting metadata extraction, one-off downloads, and Telegram delivery for TikTok, Instagram, X and Pinterest URLs."
     },
     {
       "name": "tiktok",
@@ -4056,6 +4815,10 @@
     {
       "name": "assets",
       "description": "Authenticated streaming download of temporary opaque assets."
+    },
+    {
+      "name": "pinterest",
+      "description": "Extract, download and deliver public Pinterest Pins and pin.it shares."
     }
   ]
 }

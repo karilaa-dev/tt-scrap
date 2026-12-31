@@ -213,9 +213,9 @@ impl Api {
         let extraction = self.service.extract(platform, url, refresh, op).await?;
         let asset_id = match &extraction.post.details {
             Details::TikTok { media } => media.get(index).map(|a| a.asset_id),
-            Details::Instagram { media, .. } | Details::X { media, .. } => {
-                media.get(index).map(|m| m.asset.asset_id)
-            }
+            Details::Instagram { media, .. }
+            | Details::X { media, .. }
+            | Details::Pinterest { media, .. } => media.get(index).map(|m| m.asset.asset_id),
         }
         .ok_or_else(Error::missing_asset)?;
         let source = self.service.assets.get_id(asset_id)?;

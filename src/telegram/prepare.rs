@@ -72,7 +72,9 @@ impl Telegram {
             drop(tx);
             result
         };
-        let x_video = kind == Kind::Video && !document && matches!(*item.source.route, Route::X(_));
+        let measure_video = kind == Kind::Video
+            && !document
+            && matches!(*item.source.route, Route::X(_) | Route::Pinterest(_));
         let announcements = async {
             let (first, thumb) = {
                 let thumbnail = self.thumbnail(item, document, None);
@@ -80,9 +82,9 @@ impl Telegram {
                 tokio::select! {
                     thumb = &mut thumbnail => (rx.recv().await, thumb),
                     file = rx.recv() => {
-                        // X often serves a full-resolution JPEG. Fetching and
+                        // The cover may be a full-resolution JPEG. Fetching and
                         // resizing it can take longer than the first MP4 bytes.
-                        let wait = if x_video {
+                        let wait = if measure_video {
                             op.stall_limit(self.dl.service.cfg.thumbnail_wait)
                         } else {
                             Duration::from_millis(50)
@@ -105,9 +107,9 @@ impl Telegram {
                     } else {
                         None
                     };
-                    // A trailing MP4 transform can rotate the encoded X rendition.
+                    // A trailing MP4 transform can rotate the encoded rendition.
                     // Leave this attempt to finish_item if we cannot measure it yet.
-                    if !x_video || dimensions.is_some() {
+                    if !measure_video || dimensions.is_some() {
                         let _ = stream.send(Prepared::new(kind, file, thumb.clone(), dimensions));
                     }
                 }

@@ -49,7 +49,7 @@ fn video_id(path: &str) -> Option<String> {
         .map(|v| v.as_str().to_owned())
 }
 
-fn input_path(raw: &str) -> &str {
+pub(crate) fn input_path(raw: &str) -> &str {
     let url = raw.split(['?', '#']).next().unwrap_or_default();
     let authority = url.split_once("://").map_or("", |(_, s)| s);
     authority.find('/').map_or("/", |i| &authority[i..])
@@ -216,6 +216,7 @@ pub enum Platform {
     TikTok,
     Instagram,
     X,
+    Pinterest,
 }
 
 impl Platform {
@@ -224,6 +225,7 @@ impl Platform {
             Self::TikTok => "tiktok",
             Self::Instagram => "instagram",
             Self::X => "x",
+            Self::Pinterest => "pinterest",
         }
     }
 }
@@ -312,7 +314,7 @@ pub fn detect(raw: &str) -> Result<Platform> {
     let u = Url::parse(raw.trim()).map_err(|_| Error::link("Unsupported URL"))?;
     if !net::https(&u) {
         return Err(Error::link(
-            "Only HTTPS TikTok, Instagram or X URLs are accepted",
+            "Only HTTPS TikTok, Instagram, X or Pinterest URLs are accepted",
         ));
     }
     let domain = host(&u);
@@ -325,9 +327,11 @@ pub fn detect(raw: &str) -> Result<Platform> {
         Ok(Platform::Instagram)
     } else if x_host(&u) {
         Ok(Platform::X)
+    } else if crate::pinterest::link(raw.trim(), &u).is_some() {
+        Ok(Platform::Pinterest)
     } else {
         Err(Error::link(
-            "Only HTTPS TikTok, Instagram or X URLs are accepted",
+            "Only HTTPS TikTok, Instagram, X or Pinterest URLs are accepted",
         ))
     }
 }

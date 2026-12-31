@@ -3,6 +3,7 @@ use serde_json::{Map, Value};
 use std::sync::Arc;
 use url::Url;
 
+pub(crate) mod pinterest;
 mod x;
 pub use x::x;
 pub(crate) use x::x_tweet;

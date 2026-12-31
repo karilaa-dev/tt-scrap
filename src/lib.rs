@@ -22,6 +22,7 @@ mod test_support;
 pub mod api;
 pub mod download;
 pub mod media;
+mod pinterest;
 pub mod spool;
 pub mod telegram;
 pub mod validation;

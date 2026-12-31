@@ -1,6 +1,6 @@
 # tt-scrap
 
-tt-scrap is a Rust service that extracts TikTok, Instagram and X (Twitter) media, serves authenticated downloads, and delivers media to Telegram.
+tt-scrap is a Rust service that extracts TikTok, Instagram, X (Twitter) and Pinterest media, serves authenticated downloads, and delivers media to Telegram.
 
 ## Run
 
@@ -27,13 +27,31 @@ Instagram uses the app backend by default. Mount a private session manifest or d
 
 ## API
 
-Open `/docs` or `/redoc` on the running service for interactive documentation. Send `Authorization: Bearer <TT_SCRAP_API_KEY>` on versioned API requests, including downloads. Use `media[].download_url` for TikTok and `media[].asset.download_url` for Instagram and X. The complete [OpenAPI schema](openapi.json) is also available at `/openapi.json`.
+Open `/docs` or `/redoc` on the running service for interactive documentation. Send `Authorization: Bearer <TT_SCRAP_API_KEY>` on versioned API requests, including downloads. Use `media[].download_url` for TikTok and `media[].asset.download_url` for Instagram, X and Pinterest. The complete [OpenAPI schema](openapi.json) is also available at `/openapi.json`.
 
 Instagram posts can include music metadata and cover art. When that metadata is present, `music.audio` is always `null`. Clients should offer an audio download only when the extraction includes an audio asset. TikTok can supply one.
 
-For TikTok, Instagram and X, extraction and delivery include up to the first 50 photos and videos in source order. Telegram receives batches of up to 10 items.
+For TikTok, Instagram, X and Pinterest, extraction and delivery include up to the first 50 photos and videos in source order. Telegram receives batches of up to 10 items.
 
 Telegram albums can return HTTP 207 after partial delivery. A lost response after an upload commits can leave its outcome unknown. Check before resending. Clients that need a shared deadline and NDJSON progress can use the [TikTok operation protocol](docs/tiktok-operation.md).
+
+### Pinterest
+
+Send a public Pin URL such as `https://www.pinterest.com/pin/664281013778109217/` or a `pin.it` share URL. Regional Pinterest domains and links ending in `/sent/` work too. Use the automatic routes or the following platform-specific routes.
+
+| POST route | Request and result |
+| --- | --- |
+| `/v1/pinterest/extractions` | Send `{"url":"https://pin.it/3vYQ7zmM5"}`. The response includes `source_id` as a decimal string, `resolved_url` and ordered `media`. Set `refresh` to `true` to repeat the lookup. |
+| `/v1/pinterest/downloads` | Send the URL and an optional zero-based `index`. The first item is the default. |
+| `/v1/pinterest/telegram-deliveries` | Provide `source.url` or `source.extraction_id` and `telegram.chat_id`. Use `media` for playback or `document` for original files. |
+
+The [native extractor](src/pinterest/mod.rs) reads public Pin data and checks the matching Pin on the page when it needs a complete video, missing story pages or additional metadata. Story pages and carousel slots retain their order. Boards, private Pins, external players and videos without a progressive MP4 are outside the supported scope.
+
+The scraper prefers original photos and ranks progressive MP4 files by pixel area, bitrate and rendition tier. If the preferred file exceeds `MAX_ASSET_BYTES` or the Telegram upload limit, it tries the next available version within the request's retry and time limits. The delivered file may therefore be smaller than the dimensions reported at extraction. If a single video lacks a duration or may list the original dimensions of a resized encode, the scraper checks the first 64 KiB of the MP4 for those details. If that check fails, the scraper keeps the metadata Pinterest provided.
+
+`likes` counts Pinterest's heart reaction. `views` reports the public view count when available. Missing metrics are `null`. Saves and other reactions do not count as likes. For video, use `media[].thumbnail.download_url` and `media[].duration_seconds`. A single video also has top-level dimensions and duration. Durations round up to whole seconds.
+
+The client uses the saved proxy pool without a Pinterest account or third-party API key. A rate limit cools down that route for Pinterest only. Media and thumbnails follow the metadata route unless `PROXY_DATA_ONLY=true` sends CDN requests directly. `PINTEREST_REQUEST_TIMEOUT_SECONDS` defaults to 15 seconds per metadata attempt. The existing `VIDEO_INFO_MAX_RETRIES`, `URL_RESOLVE_MAX_RETRIES`, `URL_RESOLVE_TIMEOUT_SECONDS` and media limits apply.
 
 ### X (Twitter)
 

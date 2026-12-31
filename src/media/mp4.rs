@@ -71,7 +71,47 @@ fn read_memory(mem: &ReadyMemory) -> Option<Dimensions> {
     None
 }
 
-fn read(mut file: impl Read + Seek) -> Option<Dimensions> {
+pub(crate) struct VideoInfo {
+    pub dimensions: Dimensions,
+    pub duration_seconds: Option<u32>,
+}
+
+/// Inspect a bounded fast-start prefix. An incomplete movie is inconclusive.
+pub(crate) fn prefix_info(bytes: &[u8]) -> Option<VideoInfo> {
+    let movie = read_movie(std::io::Cursor::new(bytes))?;
+    Some(VideoInfo {
+        dimensions: movie_dimensions(&movie)?,
+        duration_seconds: movie_duration(&movie),
+    })
+}
+
+fn movie_duration(movie: &[u8]) -> Option<u32> {
+    let header = boxes(movie)?.find(|atom| atom.kind == b"mvhd")?.body;
+    // Version 1 widens the timestamps and duration to 64 bits. All ones
+    // is the ISO BMFF sentinel for an unknown duration in either version.
+    let (start, ticks) = match header.first()? {
+        0 => {
+            let n = u32::from_be_bytes(header.get(16..20)?.try_into().ok()?);
+            (12, u64::from((n != u32::MAX).then_some(n)?))
+        }
+        1 => {
+            let n = u64::from_be_bytes(header.get(24..32)?.try_into().ok()?);
+            (20, (n != u64::MAX).then_some(n)?)
+        }
+        _ => return None,
+    };
+    let scale = u32::from_be_bytes(header.get(start..start + 4)?.try_into().ok()?);
+    if scale == 0 || ticks == 0 {
+        return None;
+    }
+    ticks.div_ceil(u64::from(scale)).try_into().ok()
+}
+
+fn read(file: impl Read + Seek) -> Option<Dimensions> {
+    movie_dimensions(&read_movie(file)?)
+}
+
+fn read_movie(mut file: impl Read + Seek) -> Option<Vec<u8>> {
     let total = file.seek(SeekFrom::End(0)).ok()?;
     let mut offset = 0;
     let mut h = [0; 8];
@@ -96,7 +136,7 @@ fn read(mut file: impl Read + Seek) -> Option<Dimensions> {
             }
             let mut data = vec![0; (size - header) as usize];
             file.read_exact(&mut data).ok()?;
-            return movie_dimensions(&data);
+            return Some(data);
         }
         offset += size;
     }
@@ -356,6 +396,41 @@ fn video_with_track_header(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn movie_duration_checks_timescale_versions_and_unknown_length() {
+        let header = |version, scale: u32, ticks: u64| {
+            let mut body = vec![0; if version == 1 { 20 } else { 12 }];
+            body[0] = version;
+            body.extend(scale.to_be_bytes());
+            if version == 1 {
+                body.extend(ticks.to_be_bytes());
+            } else {
+                body.extend((ticks as u32).to_be_bytes());
+            }
+            atom(b"mvhd", &body)
+        };
+        for version in [0, 1] {
+            assert_eq!(movie_duration(&header(version, 1000, 8709)), Some(9));
+            assert_eq!(movie_duration(&header(version, 1000, 9000)), Some(9));
+            assert_eq!(movie_duration(&header(version, 1000, u64::MAX)), None);
+            assert_eq!(movie_duration(&header(version, 0, 42)), None);
+            assert_eq!(movie_duration(&header(version, 1000, 0)), None);
+        }
+        assert_eq!(movie_duration(&header(2, 1000, 10)), None);
+        assert_eq!(movie_duration(&atom(b"mvhd", &[0; 10])), None);
+        let mut prefix = video_fixture(100_000, 720, 1280, true);
+        // This fixture starts with a 12-byte ftyp followed by moov.
+        let duration = header(1, 1000, 8709);
+        let size = u32::from_be_bytes(prefix[12..16].try_into().unwrap());
+        prefix[12..16].copy_from_slice(&(size + duration.len() as u32).to_be_bytes());
+        prefix.splice(20..20, duration);
+        let info = prefix_info(&prefix[..65536]).unwrap();
+        assert_eq!(info.dimensions, (720, 1280));
+        assert_eq!(info.duration_seconds, Some(9));
+        assert!(prefix_info(&prefix[..32]).is_none());
+    }
+
     #[test]
     fn track_rotation_and_ambiguous_display_sizes() {
         let movie = video_fixture(0, 1280, 720, false);

@@ -1,5 +1,6 @@
 pub mod normalize;
 pub mod resolve;
+pub(crate) mod routes;
 
 use serde_json::Value;
 

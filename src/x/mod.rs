@@ -5,19 +5,11 @@ mod graphql;
 pub(crate) use detail::TweetResult;
 pub(crate) use graphql::unavailable;
 
+use crate::platform::routes::{Lookup, RouteState, Routes};
 use crate::{Config, Error, Result, identity, net, operation::Operation};
 use parking_lot::Mutex;
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
-use tokio::{
-    sync::Mutex as AsyncMutex,
-    time::{Instant, sleep, timeout},
-};
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
 const GUEST_TTL: Duration = Duration::from_secs(3 * 60 * 60);
 pub(crate) const IMAGES: &str = "pbs.twimg.com";
@@ -55,10 +47,6 @@ impl Session {
             let mut state = self.state.lock();
             state.cooldown = Some(state.cooldown.map_or(until, |previous| previous.max(until)));
         }
-    }
-
-    fn cooling_at(&self, now: Instant) -> bool {
-        self.state.lock().cooldown.is_some_and(|until| until > now)
     }
 
     #[cfg(test)]
@@ -137,47 +125,27 @@ impl Session {
 }
 
 pub(crate) struct Client {
-    sessions: Vec<Session>,
-    next: AtomicUsize,
+    routes: Routes<Session>,
 }
 
 fn limited() -> Error {
     Error::new("upstream_rate_limited", "X rate limit exceeded", 429)
 }
 
+impl RouteState for Session {
+    fn cooling_at(&self, now: Instant) -> bool {
+        self.state.lock().cooldown.is_some_and(|until| until > now)
+    }
+    fn limited() -> Error {
+        limited()
+    }
+}
+
 impl Client {
     pub(crate) fn new(pool: &identity::Pool) -> Self {
         Self {
-            sessions: (0..pool.proxy_count())
-                .map(|_| Session::default())
-                .collect(),
-            next: AtomicUsize::new(0),
+            routes: Routes::new(pool),
         }
-    }
-
-    fn select<'a>(
-        &self,
-        pool: &'a identity::Pool,
-        start: usize,
-    ) -> Result<(usize, &'a net::Transport)> {
-        let count = self.sessions.len();
-        if count == 0 {
-            return Err(Error::unavailable("No X proxy route is configured"));
-        }
-        let start = start % count;
-        let now = Instant::now();
-        for offset in 0..count {
-            let index = (start + offset) % count;
-            if self.sessions[index].cooling_at(now) {
-                continue;
-            }
-            match pool.shared_proxy(index) {
-                Ok(http) => return Ok((index, http)),
-                Err(e) if e.status == 429 => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(limited())
     }
 
     pub(crate) async fn detail(
@@ -187,73 +155,15 @@ impl Client {
         id: &str,
         op: &Operation,
     ) -> Result<(usize, Box<TweetResult>)> {
-        let mut last = Error::network();
-        // Rotate the first attempt globally. A retry advances from the route
-        // this request used, even if other requests have since rotated it.
-        let mut start = self.next.fetch_add(1, Ordering::Relaxed);
-        let (mut index, mut http) = self.select(pool, start)?;
-        let mut failed_routes = Vec::new();
-        for attempt in 0..cfg.info_attempts {
-            if attempt > 0 && !op.retry_with_error("extraction", Some(&last)) {
-                break;
-            }
-            let session = &self.sessions[index];
-            let mut wait = cfg.x_timeout;
-            if let Some(deadline) = op.deadline
-                && attempt + 1 < cfg.info_attempts
-                && self.sessions.len() > 1
-                && op.may_retry()
-                && let Ok((next, _)) = self.select(pool, index + 1)
-                && next != index
-            {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                wait = if failed_routes.contains(&next) {
-                    // Prefer the current route, but keep a small retry window
-                    // in case the previous failure was transient.
-                    let reserve = (remaining / 4).min(Duration::from_secs(2));
-                    wait.min(remaining - reserve)
-                } else {
-                    op.stall_limit(wait).min(remaining / 2)
-                };
-            }
-            last = match timeout(wait, session.lookup(http, id)).await {
-                Ok(Ok(value)) => return Ok((index, value)),
-                Ok(Err(error)) => error,
-                Err(_) => Error::timeout(),
-            };
-            if attempt + 1 == cfg.info_attempts || !last.retryable() || !op.check_may_retry(&last) {
-                break;
-            }
-            failed_routes.push(index);
-            start = index + 1;
-            let (next_index, next_http) = match self.select(pool, start) {
-                Ok(route) => route,
-                Err(e) if last.status == 429 && e.status == 429 => break,
-                Err(e) => return Err(e),
-            };
-            // Back off only when retrying the same route; failing over to a
-            // distinct healthy proxy should not wait on retry_delay.
-            if next_index == index {
-                if !cfg.retry_delay.is_zero() {
-                    if op
-                        .deadline
-                        .is_some_and(|deadline| Instant::now() + cfg.retry_delay >= deadline)
-                    {
-                        break;
-                    }
-                    sleep(cfg.retry_delay).await;
-                }
-                (index, http) = match self.select(pool, start) {
-                    Ok(route) => route,
-                    Err(e) if last.status == 429 && e.status == 429 => break,
-                    Err(e) => return Err(e),
-                };
-            } else {
-                index = next_index;
-                http = next_http;
-            }
-        }
-        Err(last)
+        self.routes
+            .run(
+                pool,
+                cfg,
+                op,
+                Lookup::Extract(cfg.x_timeout),
+                |session, http, _| session.lookup(http, id),
+            )
+            .await
     }
 }
 

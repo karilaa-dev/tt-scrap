@@ -61,6 +61,7 @@ pub enum Route {
     },
     Instagram(String),
     X(usize),
+    Pinterest(usize),
     Legacy,
 }
 
@@ -106,7 +107,9 @@ impl Assets {
             .chain(post.music.iter().flat_map(|music| music.assets()));
         match &post.details {
             Details::TikTok { media } => self.live(common.chain(media)),
-            Details::Instagram { media, .. } | Details::X { media, .. } => self.live(
+            Details::Instagram { media, .. }
+            | Details::X { media, .. }
+            | Details::Pinterest { media, .. } => self.live(
                 common.chain(
                     media
                         .iter()
@@ -261,6 +264,12 @@ pub enum Details {
         caption: Option<String>,
         created_at: Option<DateTime<Utc>>,
         third_party_download_eligible: Option<bool>,
+        media: Vec<MediaItem>,
+    },
+    Pinterest {
+        comments: Option<i64>,
+        caption: Option<String>,
+        created_at: Option<DateTime<Utc>>,
         media: Vec<MediaItem>,
     },
     X {
